@@ -688,6 +688,9 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
 
         slice.io.l2Flush.foreach(_ := io.l2Flush.getOrElse(false.B))
 
+        slice.io.pfTierBlocked := prefetcher.map(_.io.tierBlocked(i))
+          .getOrElse(VecInit(Seq.fill(7)(false.B)))
+
         slice.io.prefetch.zip(prefetcher).foreach {
           case (s, p) =>
             s.req.valid := p.io.req(i).valid
