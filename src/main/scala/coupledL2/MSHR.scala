@@ -402,6 +402,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_cboInval                                       -> MakeInvalid,
       req_acquirePerm                                    -> MakeUnique,
       req_needT                                          -> ReadUnique,
+      (req_prefetch && req.hermes.getOrElse(false.B))      -> PrefetchTgt,
       req_needB /* Default */                            -> ReadNotSharedDirty
     ))
     oa.size := log2Ceil(blockBytes).U
@@ -1208,7 +1209,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.dataRefill.valid := rxdat.valid && rxdatLastValid
   io.dataRefill.bits.isDemand := req_acquire || req_get
   io.dataRefill.bits.isPrefetch := req_prefetch
+  io.dataRefill.bits.hermes := req.hermes.getOrElse(false.B)
+  io.dataRefill.bits.hermesBypass := req.hermesBypass.getOrElse(false.B)
   io.dataRefill.bits.pfReqSrc := req.reqSource
+  io.dataRefill.bits.pc := req.pc.getOrElse(0.U)
   io.dataRefill.bits.addr := Cat(req.tag, req.set, 0.U(offsetBits.W))
   io.dataRefill.bits.latency := timer
 

@@ -119,6 +119,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.aliasTask.foreach(_ := false.B)
     task.useProbeData := false.B
     task.fromL2pft.foreach(_ := req.needAck)
+    task.hermes.foreach(_ := req.hermes)
+    task.hermesBypass.foreach(_ := req.hermesBypass)
     task.pfConf.foreach(_ := req.pfConf)
     task.pfConfValid.foreach(_ := req.pfConfValid)
     task.pfRawScore.foreach(_ := req.pfRawScore)
@@ -137,7 +139,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.reqSource := req.pfSource
     task.replTask := false.B
     task.vaddr.foreach(_ := req.vaddr.getOrElse(0.U))
-    task.pc.foreach(_ := 0.U)  
+    task.pc.foreach(_ := req.pc)
     task.isKeyword.foreach(_ := false.B)
     task.mergeA := false.B
     task.aMergeTask := 0.U.asTypeOf(new MergeTaskBundle)

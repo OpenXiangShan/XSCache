@@ -21,7 +21,10 @@ class ReplaceBundle()(implicit p: Parameters) extends L2Bundle {
 class DemandRefillBundle()(implicit p: Parameters) extends L2Bundle {
   val isDemand = Bool()
   val isPrefetch = Bool()
+  val hermes = Bool()
+  val hermesBypass = Bool()
   val pfReqSrc = UInt(MemReqSource.reqSourceBits.W)
+  val pc = UInt(fullVAddrBits.W)
   val addr = UInt(fullAddressBits.W)
   val latency = UInt(timestampBits.W)
 }

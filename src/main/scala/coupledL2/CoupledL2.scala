@@ -530,6 +530,30 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case BankBitsKey => bankBits
     }
     val prefetcher = prefetchOpt.map(_ => Module(new Prefetcher()(pftParams)))
+    val hermesTxReq = Wire(DecoupledIO(new CHIREQ))
+    val hermesTxnCounter = RegInit(0.U((TXNID_WIDTH - 2).W))
+    require(TXNID_WIDTH > 2)
+    hermesTxReq.valid := false.B
+    hermesTxReq.bits := 0.U.asTypeOf(new CHIREQ)
+    prefetcher.foreach { p =>
+      p.io.hermesReq.ready := hermesTxReq.ready
+      hermesTxReq.valid := p.io.hermesReq.valid
+      hermesTxReq.bits.opcode := PrefetchTgt
+      hermesTxReq.bits.addr := p.io.hermesReq.bits.addr
+      hermesTxReq.bits.tgtID := SAM(sam).lookup(p.io.hermesReq.bits.addr)
+      hermesTxReq.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W)
+      hermesTxReq.bits.txnID := Cat(3.U(2.W), hermesTxnCounter)
+      hermesTxReq.bits.qos := 1.U
+      hermesTxReq.bits.rsvdc := p.io.hermesReq.bits.hermesSourceCode
+      hermesTxReq.bits.memAttr := MemAttr(cacheable = true.B, allocate = true.B, device = false.B, ewa = true.B)
+      hermesTxReq.bits.snpAttr := true.B
+      hermesTxReq.bits.expCompAck := false.B
+      hermesTxReq.bits.allowRetry := true.B
+      hermesTxReq.bits.order := OrderEncodings.None
+    }
+    when (hermesTxReq.fire) {
+      hermesTxnCounter := hermesTxnCounter + 1.U
+    }
     val prefetchTrains = prefetchOpt.map(_ => Wire(Vec(banks, DecoupledIO(new PrefetchTrain()(pftParams)))))
     val prefetchResps = prefetchOpt.map(_ => Wire(Vec(banks, DecoupledIO(new PrefetchResp()(pftParams)))))
     val prefetchReqsReady = WireInit(VecInit(Seq.fill(banks)(false.B)))
@@ -554,7 +578,10 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case Some(x) =>
         prefetcher.get.io.recv_addr.valid := x.in.head._1.addr_valid
         prefetcher.get.io.recv_addr.bits.addr := x.in.head._1.addr
+        prefetcher.get.io.recv_addr.bits.pc := x.in.head._1.pc
         prefetcher.get.io.recv_addr.bits.pfSource := x.in.head._1.pf_source
+        prefetcher.get.io.recv_addr.bits.hermes := x.in.head._1.hermes
+        prefetcher.get.io.recv_addr.bits.hermesBypass := x.in.head._1.hermes
       case None =>
         prefetcher.foreach{
           p =>
@@ -737,9 +764,10 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       pf.io.stash_txreq.ready := req.ready
       req
     }
-    val txreqArbInputs = slices.map(_.io.out.tx.req) ++ Seq(mmio.io.tx.req) ++ stashTxReqOpt.toSeq
+    val txreqArbInputs = slices.map(_.io.out.tx.req) ++ Seq(mmio.io.tx.req) ++ stashTxReqOpt.toSeq :+ hermesTxReq
     val mmioTxReqIndex = slices.size
     val stashTxReqIndex = slices.size + 1
+    val hermesTxReqIndex = slices.size + 1 + stashTxReqOpt.size
     val txreq_arb = Module(new TwoLevelRRArbiter(new CHIREQ, txreqArbInputs.size))
     ArbPerf(txreq_arb, "txreq_arb")
     val txreq = Wire(DecoupledIO(new CHIREQ))
@@ -747,12 +775,13 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     txreq <> txreq_arb.io.out
     val txreqFromMMIO = txreq_arb.io.chosen === mmioTxReqIndex.U
     val txreqFromStashPrefetch = prefetchOpt.map(_ => txreq_arb.io.chosen === stashTxReqIndex.U).getOrElse(false.B)
+    val txreqFromHermes = prefetchOpt.map(_ => txreq_arb.io.chosen === hermesTxReqIndex.U).getOrElse(false.B)
     txreq.bits.txnID := Mux(
-      txreqFromStashPrefetch,
+      txreqFromStashPrefetch || txreqFromHermes,
       txreq_arb.io.out.bits.txnID,
       setSliceID(txreq_arb.io.out.bits.txnID, txreq_arb.io.chosen, txreqFromMMIO)
     )
-    when(txreq.valid && !txreqFromStashPrefetch && !txreqFromMMIO) {
+    when(txreq.valid && !txreqFromStashPrefetch && !txreqFromHermes && !txreqFromMMIO) {
       assert(
         txreq_arb.io.out.bits.txnID < (1 << stashPrefetchIdBits).U,
         "normal TxnID %d exceeds stash prefetch ID space (2^%d)",
@@ -789,7 +818,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       else VecInit(snNodeIds.map(_.U === srcID)).asUInt.orR
     }
     val rxrspIsStashPrefetch = isStashPrefetchID(rxrsp.bits.txnID)
-    val rxrspIsMMIO = rxrsp.bits.txnID.head(1).asBool && !rxrspIsStashPrefetch
+    val rxrspIsHermes = rxrsp.bits.txnID.head(2) === 3.U
+    val rxrspIsMMIO = rxrsp.bits.txnID.head(1).asBool && !rxrspIsStashPrefetch && !rxrspIsHermes
     val isPCrdGrant = rxrsp.valid && rxrsp.bits.opcode === PCrdGrant
 
     class EmptyBundle extends Bundle
@@ -864,16 +894,19 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case (s, i) => s.io.out.rx.rsp.ready && rxrspSliceID === i.U
     }).orR
     rxrsp.ready := rxrsp.bits.opcode === PCrdGrant || Mux(
-      rxrspIsStashPrefetch,
+      rxrspIsHermes,
+      true.B,
+      Mux(rxrspIsStashPrefetch,
       stashRxRspReady,
-      Mux(rxrspIsMMIO, mmio.io.rx.rsp.ready, rxrspSliceReady)
+        Mux(rxrspIsMMIO, mmio.io.rx.rsp.ready, rxrspSliceReady))
     )
 
     val rxdat = Wire(DecoupledIO(new CHIDAT))
     val rxdatIsStashPrefetch = isStashPrefetchID(rxdat.bits.txnID)
-    val rxdatIsMMIO = rxdat.bits.txnID.head(1).asBool && !rxdatIsStashPrefetch
+    val rxdatIsHermes = rxdat.bits.txnID.head(2) === 3.U
+    val rxdatIsMMIO = rxdat.bits.txnID.head(1).asBool && !rxdatIsStashPrefetch && !rxdatIsHermes
     val rxdatSliceID = getSliceID(rxdat.bits.txnID)
-    assert(!rxdat.valid || !rxdatIsStashPrefetch, "Stash prefetch should not receive RXDAT")
+    assert(!rxdat.valid || (!rxdatIsStashPrefetch && !rxdatIsHermes), "Speculative prefetch should not receive RXDAT")
     slices.zipWithIndex.foreach { case (s, i) =>
       s.io.out.rx.dat.valid := rxdat.valid && rxdatSliceID === i.U && !rxdatIsMMIO && !rxdatIsStashPrefetch
       s.io.out.rx.dat.bits := rxdat.bits
@@ -886,7 +919,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case (s, i) => s.io.out.rx.dat.ready && rxdatSliceID === i.U
     }).orR
     rxdat.ready := Mux(
-      rxdatIsStashPrefetch,
+      rxdatIsStashPrefetch || rxdatIsHermes,
       true.B,
       Mux(rxdatIsMMIO, mmio.io.rx.dat.ready, rxdatSliceReady)
     )

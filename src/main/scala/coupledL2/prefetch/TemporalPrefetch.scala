@@ -402,6 +402,8 @@ class TemporalPrefetch(implicit p: Parameters) extends TPModule {
   io.req.bits.pfPolicyScores := 0.U.asTypeOf(io.req.bits.pfPolicyScores)
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := MemReqSource.Prefetch2L2TP.id.U
+  io.req.bits.hermes := false.B
+  io.req.bits.hermesBypass := false.B
 
   io.resp.ready := true.B
   io.train.ready := resetFinish

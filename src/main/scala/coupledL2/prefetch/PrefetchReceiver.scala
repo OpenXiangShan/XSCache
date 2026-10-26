@@ -38,7 +38,9 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
     val enable = Input(Bool())
     val recv_addr = Flipped(ValidIO(new Bundle() {
       val addr = UInt(64.W)
+      val pc = UInt(64.W)
       val pfSource = UInt(MemReqSource.reqSourceBits.W)
+      val hermes = Bool()
     }))
     val req = DecoupledIO(new PrefetchReq)
    })
@@ -50,10 +52,13 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   io.req.valid := enable && io.recv_addr.valid
   io.req.bits.tag := parseFullAddress(io.recv_addr.bits.addr)._1
   io.req.bits.set := parseFullAddress(io.recv_addr.bits.addr)._2
+  io.req.bits.pc := io.recv_addr.bits.pc
   io.req.bits.vaddr.foreach(_ := 0.U)
   io.req.bits.needT := false.B
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := io.recv_addr.bits.pfSource
+  io.req.bits.hermes := io.recv_addr.bits.hermes
+  io.req.bits.hermesBypass := io.recv_addr.bits.hermes
   io.req.bits.pfConf := PfConfidence.TIER_MAX.U
   io.req.bits.pfConfValid := false.B
   io.req.bits.pfRawScore := 0.U

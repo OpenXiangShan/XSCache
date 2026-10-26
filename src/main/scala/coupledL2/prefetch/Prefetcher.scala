@@ -185,6 +185,7 @@ object PfConfidence {
 
 class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   val tag = UInt(fullTagBits.W)
+  val pc = UInt(fullVAddrBits.W)
   val set = UInt(setBits.W)
   // NOTE: the vaddr is the virtual address of prefetch paddr without offset bits.
   val vaddr = vaddrBitsOpt.map(_ => UInt(vaddrBitsOpt.get.W))
@@ -200,12 +201,26 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   val pfEvent512Score = UInt(PfPolicy.ScoreWidth.W)
   val pfEvent512Valid = Bool()
   val pfPolicyScores = Vec(PfPolicy.PolicyCount, UInt(PfPolicy.ScoreWidth.W))
+  val hermes = Bool()
+  val hermesBypass = Bool()
 
   // CDP
   val cdpPfDepth = if (hasCDP) Some(UInt(cdpPfDepthBits.get.W)) else None
 
   def addr: UInt = Cat(tag, set, 0.U(offsetBits.W))
   def setaddr: UInt = Cat(tag, set)
+  def hermesSourceCode: UInt = MuxLookup(pfSource, 15.U)(Seq(
+    MemReqSource.Prefetch2L2Stream.id.U  -> 0.U,
+    MemReqSource.Prefetch2L2Stride.id.U  -> 1.U,
+    MemReqSource.Prefetch2L2Berti.id.U   -> 2.U,
+    MemReqSource.Prefetch2L2SMS.id.U     -> 3.U,
+    MemReqSource.Prefetch2L2NL.id.U      -> 4.U,
+    MemReqSource.Prefetch2L2BOP.id.U     -> 5.U,
+    MemReqSource.Prefetch2L2PBOP.id.U    -> 6.U,
+    MemReqSource.Prefetch2L2TP.id.U      -> 7.U,
+    MemReqSource.Prefetch2L2CDP.id.U     -> 8.U,
+    MemReqSource.CPULoadData.id.U        -> 9.U
+  ))
   def isBOP:Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U
   def isPBOP:Bool = pfSource === MemReqSource.Prefetch2L2PBOP.id.U
   def isSMS:Bool = pfSource === MemReqSource.Prefetch2L2SMS.id.U
@@ -316,7 +331,10 @@ class PrefetchIO(implicit p: Parameters) extends PrefetchBundle {
   val resp = Flipped(DecoupledIO(new PrefetchResp))
   val recv_addr = Flipped(ValidIO(new Bundle() {
     val addr = UInt(64.W)
+    val pc = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
+    val hermes = Bool()
+    val hermesBypass = Bool()
   }))
 }
 
@@ -324,6 +342,7 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val train = Vec(banks, Flipped(DecoupledIO(new PrefetchTrain)))
   val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
   val req = Vec(banks, DecoupledIO(new PrefetchReq))
+  val hermesReq = DecoupledIO(new PrefetchReq)
   val stash_txreq = DecoupledIO(new CHIREQ)
   val stash_rxrsp = Flipped(DecoupledIO(new CHIRSP))
   val hnCBusy = Input(Vec(1 << bankBits, UInt(3.W)))
@@ -337,7 +356,10 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val resp = Vec(banks, Flipped(DecoupledIO(new PrefetchResp)))
   val recv_addr = Flipped(ValidIO(new Bundle() {
     val addr = UInt(64.W)
+    val pc = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
+    val hermes = Bool()
+    val hermesBypass = Bool()
   }))
   val l3_recv = Input(new PrefetchRecv)
 }
@@ -580,6 +602,27 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   fastArb(io.train, train, Some("prefetch_train"))
   fastArb(io.resp, resp, Some("prefetch_resp"))
 
+  val hermesL2Enable = Constantin.createRecord(
+    s"hermesL2Enable${cacheParams.hartId}", initValue = 1
+  )
+  val hermesDemandQ = Module(new Queue(new PrefetchReq, entries = 4))
+  val hermesDemandMiss = hermesL2Enable.orR && train.valid &&
+    MemReqSource.isCPUReq(train.bits.reqsource) && !train.bits.hit
+  hermesDemandQ.io.enq.valid := hermesDemandMiss
+  hermesDemandQ.io.enq.bits := 0.U.asTypeOf(new PrefetchReq)
+  hermesDemandQ.io.enq.bits.tag := train.bits.tag
+  hermesDemandQ.io.enq.bits.set := train.bits.set
+  hermesDemandQ.io.enq.bits.pc := train.bits.pc.getOrElse(0.U)
+  hermesDemandQ.io.enq.bits.needT := train.bits.needT
+  hermesDemandQ.io.enq.bits.source := train.bits.source
+  hermesDemandQ.io.enq.bits.pfSource := MemReqSource.CPULoadData.id.U
+  hermesDemandQ.io.enq.bits.pfConf := PfConfidence.TIER_MAX.U
+  hermesDemandQ.io.enq.bits.pfConfValid := true.B
+  hermesDemandQ.io.enq.bits.hermes := false.B
+  hermesDemandQ.io.enq.bits.hermesBypass := false.B
+  XSPerfAccumulate("hermes_l2_demand_miss_candidate", hermesDemandMiss)
+  XSPerfAccumulate("hermes_l2_demand_miss_drop", hermesDemandQ.io.enq.valid && !hermesDemandQ.io.enq.ready)
+
   prefetchController.io.isDemandTrain := train.valid && (
     MemReqSource.isCPUReq(train.bits.reqsource) || MemReqSource.isL1Prefetch(train.bits.reqsource)
   )
@@ -617,7 +660,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   if (hasReceiver) {
     pfRcv.get.io.enable := pfRcv_en
     pfRcv.get.io.recv_addr := ValidIODelay(io.recv_addr, 2)
-    assert(!pfRcv.get.io.req.valid ||
+    assert(!pfRcv.get.io.req.valid || pfRcv.get.io.req.bits.hermesBypass ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stream.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stride.id.U ||
@@ -676,8 +719,14 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   /* prefetchers -> pftQueue -> pipe -> Slices.SinkA */
   private val SRC_NUM = 6
   private val Seq(rcv_idx, nl_idx, vbop_idx, pbop_idx, tp_idx, cdp_idx) = (0 until SRC_NUM).toSeq
+
+  val receiverArb = Module(new Arbiter(new PrefetchReq, 2))
+  receiverArb.io.in(0).valid := false.B
+  receiverArb.io.in(0).bits := 0.U.asTypeOf(new PrefetchReq)
+  pfRcv.foreach { receiver => receiverArb.io.in(0) <> receiver.io.req }
+  receiverArb.io.in(1) <> hermesDemandQ.io.deq
   val reqs = Seq(
-    if (hasReceiver) Some(pfRcv.get.io.req) else None,
+    Some(receiverArb.io.out),
     if (hasNLPrefetcher) Some(nl.get.io.req) else None,
     if (hasBOP) Some(vbop.get.io.req) else None,
     if (hasBOP) Some(pbop.get.io.req) else None,
@@ -784,10 +833,17 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   policyReqsBits := VecInit(reqsBits)
   val policyScores = Wire(Vec(SRC_NUM, Vec(PfPolicy.PolicyCount, UInt(PfPolicy.ScoreWidth.W))))
   policyScores := 0.U.asTypeOf(policyScores)
-  for (req <- policyReqsBits) {
+  for ((req, idx) <- policyReqsBits.zipWithIndex) {
     req.pfPolicyScores := 0.U.asTypeOf(Vec(PfPolicy.PolicyCount, UInt(PfPolicy.ScoreWidth.W)))
     req.pfEvent512Score := 0.U
     req.pfEvent512Valid := false.B
+    if (idx == rcv_idx) {
+      req.hermes := reqsBits(idx).hermes
+      req.hermesBypass := reqsBits(idx).hermesBypass
+    } else {
+      req.hermes := false.B
+      req.hermesBypass := false.B
+    }
   }
   val receiverLabel = policyCalibrator.io.label(
     PfPolicy.sourceIndex(policyReqsBits(rcv_idx).pfSource)
@@ -812,6 +868,24 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     policyReqsBits(reqIdx).pfEvent512Valid :=
       policyCalibrator.io.label(port).event512Valid
   }
+  val hermesL2 = Module(new HermesL2Filter(SRC_NUM))
+  hermesL2.io.enable := hermesL2Enable.orR
+  hermesL2.io.candidateValid := VecInit(reqsValid)
+  hermesL2.io.candidateAddr := VecInit(policyReqsBits.map(_.addr))
+  hermesL2.io.candidatePc := VecInit(policyReqsBits.map(_.pc))
+  hermesL2.io.candidateSource := VecInit(policyReqsBits.map(_.pfSource))
+  hermesL2.io.candidateBypass := VecInit(policyReqsBits.map(_.hermesBypass))
+  hermesL2.io.feedback := pfFeedbackVec
+  for (i <- 0 until SRC_NUM) {
+    policyReqsBits(i).hermes := hermesL2.io.hermes(i)
+  }
+  val hermesReqQ = Module(new Queue(new PrefetchReq, entries = 8))
+  val hermesReqVec = VecInit(reqsValid.zip(policyReqsBits).map { case (valid, req) => valid && req.hermes })
+  val hermesReqOH = PriorityEncoderOH(hermesReqVec.asUInt)
+  hermesReqQ.io.enq.valid := hermesReqVec.asUInt.orR
+  hermesReqQ.io.enq.bits := ParallelPriorityMux(hermesReqOH.asBools, policyReqsBits)
+  io.hermesReq <> hermesReqQ.io.deq
+  l2ToL1PfCtrl.hermesFeedback := hermesL2.io.l1Feedback
   val reqsSetAddr = policyReqsBits.map(_.setaddr)
   val pftQueue = Seq.tabulate(banks) { _ =>
     Module(new OverwriteQueue(
@@ -846,14 +920,16 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
       throttleActive(b.pfSource) && !event512Ready(b.pfSource, b.pfEvent512Valid) &&
         b.pfConfValid && b.pfConf < PfConfidence.minTierOf(nocTier(i), confMinTier)
     }
-    val admitVec = policyReqsBits.map(b => policyAdmit(
+    val admitVec = policyReqsBits.zip(hermesL2.io.admit).map { case (b, hermesAdmit) =>
+      policyAdmit(
       b.pfSource, b.pfConf, b.pfConfValid, b.pfEvent512Score, b.pfEvent512Valid, i
-    ))
-    select(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).map {
-      case (((valid, addr), allowed), admit) => valid && allowed && admit && bank_eq(addr, i, bankBits)
+      ) && hermesAdmit
+    }
+    select(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).zip(policyReqsBits).map {
+      case ((((valid, addr), allowed), admit), req) => valid && !req.hermes && allowed && admit && bank_eq(addr, i, bankBits)
     })
-    dropVecAll(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).map {
-      case (((valid, addr), allowed), admit) => valid && allowed && !admit && bank_eq(addr, i, bankBits)
+    dropVecAll(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).zip(policyReqsBits).map {
+      case ((((valid, addr), allowed), admit), req) => valid && !req.hermes && allowed && !admit && bank_eq(addr, i, bankBits)
     })
     val event512Drop = reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(event512ReadyVec).zip(event512AdmitVec).map {
       case ((((valid, addr), allowed), event512Ready), event512Admit) =>
@@ -1041,7 +1117,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     reqOpt.foreach { req =>
       val enqAck = (0 until banks).map(i => selectOH(i)(j)).reduce(_ || _)
       val dropAck = (0 until banks).map(i => dropVecAll(i)(j)).reduce(_ || _)
-      req.ready := enqAck || dropAck
+      val hermesAck = hermesReqOH(j) && hermesReqQ.io.enq.ready
+      req.ready := hermesAck || enqAck || dropAck
     }
   }
 
