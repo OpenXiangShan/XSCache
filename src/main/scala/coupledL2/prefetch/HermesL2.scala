@@ -6,6 +6,10 @@ import org.chipsalliance.cde.config.Parameters
 import utility._
 import xscache.coupledL2._
 
+class HermesOutcome extends HermesFeedback {
+  val refill = Bool()
+}
+
 /**
   * L2 Hermes gate.
   *
@@ -38,6 +42,7 @@ class HermesL2Filter(candidateCount: Int)(implicit p: Parameters) extends Prefet
   val io = IO(new Bundle {
     val enable = Input(Bool())
     val candidateValid = Input(Vec(candidateCount, Bool()))
+    val candidateFire = Input(Vec(candidateCount, Bool()))
     val candidateAddr = Input(Vec(candidateCount, UInt(fullAddressBits.W)))
     val candidatePc = Input(Vec(candidateCount, UInt(fullVAddrBits.W)))
     val candidateSource = Input(Vec(candidateCount, UInt(MemReqSource.reqSourceBits.W)))
@@ -57,10 +62,11 @@ class HermesL2Filter(candidateCount: Int)(implicit p: Parameters) extends Prefet
   val hitAge = RegInit(VecInit(Seq.fill(RecentEntries)(0.U(8.W))))
   val inflightValid = RegInit(VecInit(Seq.fill(RecentEntries)(false.B)))
   val inflightAddr = Reg(Vec(RecentEntries, UInt(fullAddressBits.W)))
-  val inflightPc = Reg(Vec(RecentEntries, UInt(fullVAddrBits.W)))
-  val inflightSource = Reg(Vec(RecentEntries, UInt(MemReqSource.reqSourceBits.W)))
   val inflightBypass = Reg(Vec(RecentEntries, Bool()))
-  val inflightAge = RegInit(VecInit(Seq.fill(RecentEntries)(0.U(8.W))))
+  val inflightAge = RegInit(VecInit(Seq.fill(RecentEntries)(0.U(16.W))))
+  val inflightIndices = Reg(Vec(RecentEntries, Vec(5, UInt(TableBits.W))))
+  val inflightScore = Reg(Vec(RecentEntries, SInt(ScoreBits.W)))
+  val inflightPrediction = Reg(Vec(RecentEntries, Bool()))
 
   def fold(value: UInt): UInt = {
     value(7, 0) ^ value(15, 8) ^ value(23, 16) ^ value(31, 24)
@@ -85,138 +91,149 @@ class HermesL2Filter(candidateCount: Int)(implicit p: Parameters) extends Prefet
       Mux(value < (-16).S, (-16).S(WeightBits.W), value))
   }
 
+  val inflightFree = VecInit(inflightValid.map(valid => !valid))
+  val candidateIndices = io.candidateAddr.indices.map(i =>
+    indices(io.candidateAddr(i), io.candidatePc(i), io.candidateSource(i)))
+  val candidateScores = VecInit(candidateIndices.map(indexes => score(indexes)(ScoreBits - 1, 0).asSInt))
+  val candidateMatch = VecInit(io.candidateAddr.map { addr =>
+    VecInit(inflightValid.zip(inflightAddr).map {
+      case (valid, pendingAddr) => valid && pendingAddr === addr
+    }).asUInt.orR
+  })
   for (i <- 0 until candidateCount) {
-    val candidateIndices = indices(io.candidateAddr(i), io.candidatePc(i), i.U)
-    val candidateScore = score(candidateIndices)
     val hitMatch = VecInit(hitValid.zip(hitAddr).map {
       case (valid, addr) => valid && addr === io.candidateAddr(i)
     }).asUInt.orR
-    val inflightMatch = VecInit(inflightValid.zip(inflightAddr).map {
-      case (valid, addr) => valid && addr === io.candidateAddr(i)
-    }).asUInt.orR
-    val predictedOffchip = candidateScore > ActivationThreshold
+    val predictedOffchip = candidateScores(i) > ActivationThreshold
     io.admit(i) := !io.candidateValid(i) || io.candidateBypass(i) || !io.enable ||
-      (predictedOffchip && !hitMatch && !inflightMatch)
+      (predictedOffchip && !hitMatch && !candidateMatch(i) && inflightFree.asUInt.orR)
     io.hermes(i) := io.candidateValid(i) &&
       (io.candidateBypass(i) || (io.enable && io.admit(i)))
   }
 
-  val hermesRefillValid = VecInit(io.feedback.map(feedback =>
-    feedback.dataRefill.valid && feedback.dataRefill.bits.hermes &&
-      !feedback.dataRefill.bits.hermesBypass
-  ))
-  val anyRefillValid = VecInit(io.feedback.map(_.dataRefill.valid))
-  val hitFeedbackValid = VecInit(io.feedback.map { feedback =>
-    feedback.dirResult.valid && feedback.dirResult.bits.hit
+  // Each slice reports addresses with bank bits removed. Capture all event
+  // classes independently before arbitration, restoring the full line key.
+  val feedbackArb = Module(new RRArbiter(new HermesOutcome, banks * 3))
+  val feedbackDrops = collection.mutable.ArrayBuffer.empty[Bool]
+  for (bank <- 0 until banks) {
+    val fb = io.feedback(bank)
+    val refill = Wire(Valid(new HermesOutcome))
+    refill.valid := fb.dataRefill.valid && fb.dataRefill.bits.isDemand
+    refill.bits.addr := restoreAddress(fb.dataRefill.bits.addr, bank)
+    refill.bits.offchip := fb.dataRefill.bits.latency >= LatencyThreshold
+    refill.bits.merged := false.B
+    refill.bits.refill := true.B
+    val hit = Wire(Valid(new HermesOutcome))
+    hit.valid := fb.dirResult.valid && fb.dirResult.bits.hit &&
+      MemReqSource.isCPUReq(fb.dirResult.bits.replacerInfo.reqSource)
+    hit.bits.addr := restoreAddress(
+      Cat(fb.dirResult.bits.tag, fb.dirResult.bits.set, 0.U(offsetBits.W)), bank)
+    hit.bits.offchip := false.B
+    hit.bits.merged := false.B
+    hit.bits.refill := false.B
+    val merged = Wire(Valid(new HermesOutcome))
+    merged.valid := fb.pfStatInMSHR.hermesMerge.valid
+    merged.bits.addr := restoreAddress(fb.pfStatInMSHR.hermesMerge.bits, bank)
+    merged.bits.offchip := false.B
+    merged.bits.merged := true.B
+    merged.bits.refill := false.B
+    for ((event, kind) <- Seq(refill, hit, merged).zipWithIndex) {
+      val queue = Module(new Queue(new HermesOutcome, entries = 8))
+      queue.io.enq.valid := event.valid
+      queue.io.enq.bits := event.bits
+      feedbackDrops += event.valid && !queue.io.enq.ready
+      feedbackArb.io.in(bank * 3 + kind) <> queue.io.deq
+    }
+  }
+  feedbackArb.io.out.ready := true.B
+  val feedbackValid = feedbackArb.io.out.fire
+  val outcome = feedbackArb.io.out.bits
+  io.l1Feedback.valid := feedbackValid
+  io.l1Feedback.bits.addr := outcome.addr
+  io.l1Feedback.bits.offchip := outcome.offchip
+  io.l1Feedback.bits.merged := outcome.merged
+
+  val selectedMatchVec = VecInit(inflightValid.zip(inflightAddr).map {
+    case (valid, addr) => valid && addr === outcome.addr
   })
-  val feedbackValid = anyRefillValid.asUInt.orR || hitFeedbackValid.asUInt.orR
-  val selectedRefill = anyRefillValid.asUInt.orR
-  val selectedBank = PriorityEncoder(
-    Mux(selectedRefill, anyRefillValid.asUInt, hitFeedbackValid.asUInt)
-  )
-  val selectedFeedback = io.feedback(selectedBank)
-  val selectedAddr = Mux(
-    selectedRefill,
-    selectedFeedback.dataRefill.bits.addr,
-    Cat(selectedFeedback.dirResult.bits.tag, selectedFeedback.dirResult.bits.set, 0.U(offsetBits.W))
-  )
-  val selectedInflightMatchVec = VecInit(inflightValid.zip(inflightAddr).map {
-    case (valid, addr) => valid && addr === selectedAddr
-  })
-  val selectedInflightMatch = selectedInflightMatchVec.asUInt.orR
-  val selectedInflightIndex = PriorityEncoder(selectedInflightMatchVec.asUInt)
-  val selectedPc = Mux(
-    selectedRefill,
-    selectedFeedback.dataRefill.bits.pc,
-    Mux(selectedInflightMatch, inflightPc(selectedInflightIndex), 0.U)
-  )
-  val selectedSource = Mux(
-    selectedRefill,
-    selectedFeedback.dataRefill.bits.pfReqSrc,
-    Mux(selectedInflightMatch, inflightSource(selectedInflightIndex), MemReqSource.NoWhere.id.U)
-  )
-  val selectedMerged = selectedFeedback.pfStatInMSHR.pfLate ||
-    selectedFeedback.pfStatInMSHR.hitPf
-  val selectedOffchip = selectedRefill &&
-    selectedFeedback.dataRefill.bits.latency >= LatencyThreshold && !selectedMerged
-  val selectedHermesRefill = selectedRefill && selectedFeedback.dataRefill.bits.hermes &&
-    !selectedFeedback.dataRefill.bits.hermesBypass
-  val selectedHermesHit = !selectedRefill && selectedInflightMatch &&
-    !inflightBypass(selectedInflightIndex)
-  val selectedHermes = selectedHermesRefill || selectedHermesHit
-  val hermesOffchip = selectedHermes && selectedOffchip
-  val selectedScore = score(indices(
-    selectedAddr,
-    selectedPc,
-    selectedSource
-  ))(ScoreBits - 1, 0).asSInt
-  val selectedPrediction = selectedScore > ActivationThreshold
+  val selectedMatch = feedbackValid && selectedMatchVec.asUInt.orR
+  val selectedIndex = PriorityEncoder(selectedMatchVec.asUInt)
+  val selectedOffchip = outcome.offchip && !outcome.merged
+  val selectedL2Hermes = selectedMatch && !inflightBypass(selectedIndex)
+  val selectedScore = inflightScore(selectedIndex)
+  val selectedPrediction = inflightPrediction(selectedIndex)
   val selectedWrong = selectedPrediction =/= selectedOffchip
   val selectedInWindow = selectedScore >= TrainingNegativeThreshold &&
     selectedScore <= TrainingPositiveThreshold
-
-  io.l1Feedback.valid := feedbackValid
-  io.l1Feedback.bits.addr := selectedAddr
-  io.l1Feedback.bits.offchip := selectedOffchip
-  io.l1Feedback.bits.merged := selectedMerged
-
-  val updateValid = selectedHermes
-  val doWeightUpdate = updateValid && (selectedWrong || selectedInWindow)
-  val updateIndices = indices(selectedAddr, selectedPc, selectedSource)
+  val doWeightUpdate = selectedL2Hermes && (selectedWrong || selectedInWindow)
   for (table <- 0 until 5) {
     when (doWeightUpdate) {
-      val next = weights(table)(updateIndices(table)) +
+      val index = inflightIndices(selectedIndex)(table)
+      val next = weights(table)(index) +
         Mux(selectedOffchip, 1.S(WeightBits.W), (-1).S(WeightBits.W))
-      weights(table)(updateIndices(table)) := clampWeight(next)
+      weights(table)(index) := clampWeight(next)
     }
   }
 
   for (i <- 0 until RecentEntries) {
     when (hitValid(i)) {
-      hitAge(i) := Mux(hitAge(i) === 0.U, 0.U, hitAge(i) - 1.U)
       when (hitAge(i) === 0.U) {
         hitValid(i) := false.B
+      }.otherwise {
+        hitAge(i) := hitAge(i) - 1.U
       }
     }
     when (inflightValid(i)) {
-      inflightAge(i) := Mux(inflightAge(i) === 0.U, 0.U, inflightAge(i) - 1.U)
       when (inflightAge(i) === 0.U) {
         inflightValid(i) := false.B
+      }.otherwise {
+        inflightAge(i) := inflightAge(i) - 1.U
       }
     }
-    when (feedbackValid && inflightValid(i) && inflightAddr(i) === selectedAddr) {
+    when (selectedMatch && selectedMatchVec(i)) {
       inflightValid(i) := false.B
     }
   }
 
   val hitFree = VecInit(hitValid.map(valid => !valid))
-  when (hitFeedbackValid.asUInt.orR) {
+  when (feedbackValid && !outcome.offchip && !outcome.merged && hitFree.asUInt.orR) {
     val slot = PriorityEncoder(hitFree.asUInt)
-    when (hitFree.asUInt.orR) {
-      hitValid(slot) := true.B
-      hitAddr(slot) := selectedAddr
-      hitAge(slot) := 255.U
-    }
+    hitValid(slot) := true.B
+    hitAddr(slot) := outcome.addr
+    hitAge(slot) := 255.U
   }
 
-  val inflightFree = VecInit(inflightValid.map(valid => !valid))
-  val hermesReq = io.hermes
-  when (hermesReq.asUInt.orR && inflightFree.asUInt.orR) {
-    val request = PriorityEncoder(hermesReq.asUInt)
+  // Training admission is distinct from speculative issue: retain negative
+  // predictions and use the original prediction-time indices/score on return.
+  val trackCandidates = VecInit((0 until candidateCount).map(i =>
+    io.enable && io.candidateValid(i) && io.candidateFire(i) && !candidateMatch(i)))
+  when (trackCandidates.asUInt.orR && inflightFree.asUInt.orR) {
+    val request = PriorityEncoder(trackCandidates.asUInt)
     val slot = PriorityEncoder(inflightFree.asUInt)
     inflightValid(slot) := true.B
     inflightAddr(slot) := io.candidateAddr(request)
-    inflightPc(slot) := io.candidatePc(request)
-    inflightSource(slot) := io.candidateSource(request)
     inflightBypass(slot) := io.candidateBypass(request)
-    inflightAge(slot) := 255.U
+    inflightIndices(slot) := VecInit(candidateIndices.map(VecInit(_)))(request)
+    inflightScore(slot) := candidateScores(request)
+    inflightPrediction(slot) := candidateScores(request) > ActivationThreshold
+    inflightAge(slot) := 65535.U
   }
 
-  XSPerfAccumulate("hermes_l2_filter_admit", PopCount(hermesReq))
-  XSPerfAccumulate("hermes_l2_filter_cache_hit", PopCount(hitFeedbackValid))
-  XSPerfAccumulate("hermes_l2_filter_refill", PopCount(hermesRefillValid))
-  XSPerfAccumulate("hermes_l2_filter_offchip", hermesOffchip)
-  XSPerfAccumulate("hermes_l2_filter_merge", selectedMerged)
+  XSPerfAccumulate("hermes_l2_filter_admit", PopCount(io.hermes))
+  XSPerfAccumulate("hermes_l2_filter_cache_hit", PopCount(io.feedback.map(f =>
+    f.dirResult.valid && f.dirResult.bits.hit)))
+  XSPerfAccumulate("hermes_l2_filter_refill", selectedL2Hermes && outcome.refill)
+  XSPerfAccumulate("hermes_l2_filter_offchip", selectedL2Hermes && selectedOffchip)
+  XSPerfAccumulate("hermes_l2_filter_merge", feedbackValid && outcome.merged)
+  XSPerfAccumulate("hermes_l2_training_feedback", selectedL2Hermes)
+  XSPerfAccumulate("hermes_l2_true_positive", selectedL2Hermes && selectedPrediction && selectedOffchip)
+  XSPerfAccumulate("hermes_l2_false_positive", selectedL2Hermes && selectedPrediction && !selectedOffchip)
+  XSPerfAccumulate("hermes_l2_true_negative", selectedL2Hermes && !selectedPrediction && !selectedOffchip)
+  XSPerfAccumulate("hermes_l2_false_negative", selectedL2Hermes && !selectedPrediction && selectedOffchip)
   XSPerfAccumulate("hermes_l2_training_update", doWeightUpdate)
-  XSPerfAccumulate("hermes_l2_training_skip", updateValid && !doWeightUpdate)
+  XSPerfAccumulate("hermes_l2_training_skip", selectedL2Hermes && !doWeightUpdate)
+  XSPerfAccumulate("hermes_l2_feedback_drop", PopCount(feedbackDrops.toSeq))
+  XSPerfAccumulate("hermes_l2_pending_full", trackCandidates.asUInt.orR && !inflightFree.asUInt.orR)
+  XSPerfAccumulate("hermes_l2_pending_timeout", PopCount(inflightValid.indices.map(i =>
+    inflightValid(i) && inflightAge(i) === 0.U)))
 }

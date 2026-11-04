@@ -402,7 +402,6 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_cboInval                                       -> MakeInvalid,
       req_acquirePerm                                    -> MakeUnique,
       req_needT                                          -> ReadUnique,
-      (req_prefetch && req.hermes.getOrElse(false.B))      -> PrefetchTgt,
       req_needB /* Default */                            -> ReadNotSharedDirty
     ))
     oa.size := log2Ceil(blockBytes).U

@@ -446,6 +446,12 @@ class PrefetchCtrlFromCore extends Bundle {
   val l2_pf_delay_latency = UInt(10.W)
 }
 
+class HermesRequest extends Bundle {
+  val addr = UInt(64.W)
+  val pc = UInt(64.W)
+  val source = UInt(MemReqSource.reqSourceBits.W)
+}
+
 class PrefetchRecv extends Bundle {
   val addr = UInt(64.W)
   val pc = UInt(64.W)
