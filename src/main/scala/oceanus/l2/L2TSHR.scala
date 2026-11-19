@@ -482,7 +482,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   tshr_inactive_rbe := !rbeEVT.io.valid && !rbeSNP.io.valid && !rbeEVB.io.valid && !rbeREQ.io.valid &&
                        !rbeEVT.io.in.valid && !rbeSNP.io.in.valid && !rbeEVB.io.in.valid && !rbeREQ.io.in.valid
 
-  val dirResult_with_fastpath = if (paramL2.hitFastPathDirRespFlow) {
+  val dirResult_flowable = if (paramL2.hitFastPathDirRespFlow) {
     val dirRdResp_for_me = io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId
     val dirReq_fire_fastpath = dirRdResp_for_me && rbeREQ.io.out.fire
     Mux(dirReq_fire_fastpath, io.fromDir.META, dirResult)
@@ -562,7 +562,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   // connections between TSHR local / RX and Snoop Agent
   snoopAgent.io.tshr_paddr := tshr_paddr
-  snoopAgent.io.tshr_dirResult := Mux(vPipeREQ.io.prefill_active, prefillDirResult, dirResult_with_fastpath)
+  snoopAgent.io.tshr_dirResult := Mux(vPipeREQ.io.prefill_active, prefillDirResult, dirResult_flowable)
   snoopAgent.io.UpRXRSP := io.UpRXRSP
   snoopAgent.io.UpRXDAT := io.UpRXDAT
 
@@ -632,7 +632,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   // connections between TSHR local and REQ vPipe
   vPipeREQ.io.tshr_paddr := tshr_paddr
-  vPipeREQ.io.tshr_dirResult := dirResult_with_fastpath
+  vPipeREQ.io.tshr_dirResult_flowable := dirResult_flowable
+  vPipeREQ.io.tshr_dirResult := dirResult
   vPipeREQ.io.snp_meta_write_en := vPipeSNP.io.tshr_meta_write_en
   vPipeREQ.io.snp_meta_write_meta := vPipeSNP.io.tshr_meta_write_meta
   vPipeREQ.io.evt_meta_write_en := vPipeEVT.io.tshr_meta_write_en
