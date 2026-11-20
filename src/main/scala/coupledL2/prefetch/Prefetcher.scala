@@ -27,6 +27,26 @@ import xscache.coupledL2.utils._
 import freechips.rocketchip.tilelink.LFSR64
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes, MPAM, MemAttr, OrderEncodings, SAM}
 
+class DecoupledBusyGate[T <: Data](gen: T) extends Module {
+  val io = IO(new Bundle {
+    val in = Flipped(Decoupled(gen.cloneType))
+    val out = Decoupled(gen.cloneType)
+    val busy = Input(Bool())
+  })
+
+  private val presented = RegInit(false.B)
+  private val enabled = !io.busy || presented
+  io.out.valid := io.in.valid && enabled
+  io.out.bits := io.in.bits
+  io.in.ready := io.out.ready && enabled
+
+  when(io.out.fire) {
+    presented := false.B
+  }.elsewhen(io.out.valid) {
+    presented := true.B
+  }
+}
+
 /* virtual address */
 trait HasPrefetcherHelper extends HasCircularQueuePtrHelper with HasCoupledL2Parameters with HasPrefetchParameters {
   // filter
@@ -884,6 +904,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     policyReqsBits(i).hermes := hermesL2.io.hermes(i)
   }
   val hermesReqQ = Module(new Queue(new PrefetchReq, entries = 8))
+  val hermesReqGate = Module(new DecoupledBusyGate(new PrefetchReq))
+  hermesReqGate.io.busy := io.snCBusy(1, 0) >= 2.U
   val hermesReqVec = VecInit(reqsValid.zip(policyReqsBits).map { case (valid, req) => valid && req.hermes })
   val hermesReqOH = PriorityEncoderOH(hermesReqVec.asUInt)
   val hermesArb = Module(new RRArbiter(new PrefetchReq, 2))
@@ -899,7 +921,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   hermesArb.io.in(1).valid := hermesReqVec.asUInt.orR
   hermesArb.io.in(1).bits := ParallelPriorityMux(hermesReqOH.asBools, policyReqsBits)
   hermesReqQ.io.enq <> hermesArb.io.out
-  io.hermesReq <> hermesReqQ.io.deq
+  hermesReqGate.io.in <> hermesReqQ.io.deq
+  io.hermesReq <> hermesReqGate.io.out
   val hermesCandidateFire = VecInit((0 until SRC_NUM).map { j =>
     hermesReqOH(j) && hermesArb.io.in(1).fire
   })
