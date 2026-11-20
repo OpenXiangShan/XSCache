@@ -483,7 +483,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val pbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pbop_en
   val vbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_vbop_en
   val tp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_tp_en
-  val cdp_en = false.B
+  val cdp_en = pfCtrlFromCore.l2_cdp_en
   val delay_latency = pfCtrlFromCore.l2_pf_delay_latency
 
   /**
