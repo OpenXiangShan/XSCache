@@ -905,7 +905,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   val hermesReqQ = Module(new Queue(new PrefetchReq, entries = 8))
   val hermesReqGate = Module(new DecoupledBusyGate(new PrefetchReq))
-  hermesReqGate.io.busy := io.snCBusy(1, 0) >= 2.U
+  val hermesCBusyGateEnable = Constantin.createRecord("hermesCBusyGateEnable", initValue = true)
+  hermesReqGate.io.busy := hermesCBusyGateEnable.orR && io.snCBusy(1, 0) >= 2.U
   val hermesReqVec = VecInit(reqsValid.zip(policyReqsBits).map { case (valid, req) => valid && req.hermes })
   val hermesReqOH = PriorityEncoderOH(hermesReqVec.asUInt)
   val hermesArb = Module(new RRArbiter(new PrefetchReq, 2))
