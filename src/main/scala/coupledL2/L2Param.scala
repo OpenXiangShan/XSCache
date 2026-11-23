@@ -78,6 +78,8 @@ case class L2Param(
   replacement: String = "drrip",
   mshrs: Int = 16,
   releaseData: Int = 3,
+  enableStreamStore: Boolean = false,
+  streamPutEntries: Int = 2,
   /* 0 for dirty alone
    * 1 for dirty and accessed
    * 2 for all except prefetch & !accessed
@@ -153,6 +155,7 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
+  require(streamPutEntries > 0)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

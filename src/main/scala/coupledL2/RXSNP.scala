@@ -58,7 +58,7 @@ class RXSNP(
   val reqBlockSnpMask = VecInit(io.msInfo.map(s =>
       s.valid && s.bits.set === task.set && s.bits.reqTag === task.tag && (
       s.bits.w_grantfirst || // See [2], [3] above with 's.bits.blockRefill'
-      s.bits.aliasTask.getOrElse(false.B) && !s.bits.w_rprobeacklast // See [5] above
+      (s.bits.isPut || s.bits.aliasTask.getOrElse(false.B)) && !s.bits.w_rprobeacklast // See [5] above
     ) && (s.bits.blockRefill || s.bits.w_releaseack) && !s.bits.willFree
   )).asUInt
   val reqBlockSnp = reqBlockSnpMask.orR

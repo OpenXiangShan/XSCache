@@ -359,6 +359,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       supportsGet = access,
       supportsPutFull = access,
       supportsPutPartial = access,
+      mayDenyPut = cacheParams.enableStreamStore,
       supportsHint = access,
       fifoId = None
     )),
@@ -387,6 +388,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
           putPartial = if (m.supportsAcquireT) access else TransferSizes.none,
           hint = access
         ),
+        mayDenyPut = m.mayDenyPut || cacheParams.enableStreamStore,
         fifoId = None
       )
     },
