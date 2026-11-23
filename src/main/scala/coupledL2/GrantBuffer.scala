@@ -92,7 +92,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     d.sink := grant_id
     d.denied := task.denied
     d.data := data
-    d.corrupt := task.corrupt || task.denied
+    d.corrupt := task.hasData && (task.corrupt || task.denied)
     d.echo.lift(IsKeywordKey).foreach(_ := false.B)
     d
   }

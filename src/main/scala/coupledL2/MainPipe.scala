@@ -76,6 +76,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* read C-channel Release Data and write into DS */
     val bufResp = Input(new PipeBufferResp)
 
+    /* transfer SinkA Put data to the allocated MSHR */
+    val sinkAPutResp_s3 = Flipped(ValidIO(new DSBlock))
+    val putBufWrite = ValidIO(new MSHRBufWrite)
+    val putRelease = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W))
+    val putBufResp_s3 = Flipped(ValidIO(new DSBlock))
+
     /* get ReleaseBuffer and RefillBuffer read result */
     val refillBufResp_s3 = Flipped(ValidIO(new DSBlock))
     val releaseBufResp_s3 = Flipped(ValidIO(new DSBlock))
@@ -174,6 +180,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val req_acquire_s3            = sinkA_req_s3 && (req_s3.opcode === AcquireBlock || req_s3.opcode === AcquirePerm)
   val req_acquireBlock_s3       = sinkA_req_s3 && req_s3.opcode === AcquireBlock
   val req_prefetch_s3           = sinkA_req_s3 && req_s3.opcode === Hint
+  val req_put_s3                = cacheParams.enableStreamStore.B && sinkA_req_s3 && req_s3.opcode === PutFullData
   val req_get_s3                = sinkA_req_s3 && req_s3.opcode === Get
   val req_cbo_clean_s3          = sinkA_req_s3 && req_s3.opcode === CBOClean
   val req_cbo_flush_s3          = sinkA_req_s3 && req_s3.opcode === CBOFlush && !cmoHitInvalid
@@ -206,7 +213,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   val meta_has_clients_s3       = meta_s3.clients.orR
   val metaOnHit_has_clients_s3    = metaOnHit_s3.clients.orR
-  val req_needT_s3              = needT(req_s3.opcode, req_s3.param)
+  val req_needT_s3              = req_put_s3 || needT(req_s3.opcode, req_s3.param)
 
   val cmo_cbo_retention_s3      = req_cbo_clean_s3 || req_cbo_flush_s3
   val cmo_cbo_s3                = req_cbo_clean_s3 || req_cbo_flush_s3 || req_cbo_inval_s3
@@ -234,7 +241,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val dataError_s3              = meta_s3.dataErr
   val l2Error_s3                = io.dirResp_s3.error
 
-  val mshr_refill_s3 = mshr_accessackdata_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
+  val mshr_put_s3 = cacheParams.enableStreamStore.B && mshr_req_s3 && req_s3.putCommit
+  val mshr_refill_s3 = mshr_put_s3 || mshr_accessackdata_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
   val replResp_valid_hold = io.replResp.bits.validHold
   val retry = replResp_valid_hold && io.replResp.bits.retry
   val need_repl = replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID && req_s3.replTask
@@ -242,7 +250,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
-  val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3
+  // TODO: handle STREAM Put input, directory and data errors.
+  when(task_s3.valid && req_put_s3) {
+    assert(!req_s3.corrupt && !tagError_s3 && !dataError_s3,
+      "STREAM Put directory/data error handling is not implemented")
+  }
+
+  val acquire_on_miss_s3 = req_put_s3 || req_acquire_s3 || req_prefetch_s3 || req_get_s3
   val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
   val need_acquire_s3_a = req_s3.fromA && (Mux(
     dirResult_s3.hit,
@@ -250,6 +264,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     acquire_on_miss_s3
   ) || cmo_cbo_s3)
   val need_probe_s3_a = dirResult_s3.hit && metaOnHit_has_clients_s3 && (
+    req_put_s3 ||
     req_get_s3 && (metaOnHit_s3.state === TRUNK) ||
     req_cbo_clean_s3 && (metaOnHit_s3.state === TRUNK) ||
     req_cbo_flush_s3 ||
@@ -313,10 +328,23 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.toMSHRCtl.mshr_alloc_s3.bits.task match { case task =>
     task := req_s3
     task.bufIdx := 0.U(bufIdxBits.W)
+    task.putBufIdx := 0.U // The MSHR owns putBuf[mshrId], not the SinkA receive slot.
     task.mshrTask := false.B
     task.aliasTask.foreach(_ := cache_alias)
     task.wayMask := 0.U(cacheParams.ways.W)
     // TODO
+  }
+
+  // Initial Put data either move to the allocated MSHR or write DS directly; both free the receive slot.
+  io.putBufWrite.valid := io.toMSHRCtl.mshr_alloc_s3.valid && req_put_s3
+  io.putBufWrite.bits.id := io.fromMSHRCtl.mshr_alloc_ptr
+  io.putBufWrite.bits.data := io.sinkAPutResp_s3.bits
+  io.putBufWrite.bits.beatMask := Fill(beatSize, true.B)
+  // TODO: revisit how to express receive-slot release; S3 currently guarantees a DS write or MSHR data handoff.
+  io.putRelease.valid := task_s3.valid && req_put_s3
+  io.putRelease.bits := req_s3.putBufIdx
+  when(io.putRelease.valid) {
+    assert(io.sinkAPutResp_s3.valid, "Put processing requires the received SinkA data")
   }
 
   /* ======== Resps to SinkA/B/C Reqs ======== */
@@ -488,6 +516,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val need_data_cmo = cmo_cbo_s3 && nestable_dirResult_s3.hit && nestable_meta_s3.dirty
   val ren = need_data_a || need_data_b || need_data_mshr_repl || need_data_cmo
 
+  val wen_a = req_put_s3 && !need_mshr_s3_a
   val wen_c = sinkC_req_s3 && isParamFromT(req_s3.param) && req_s3.opcode(0) && dirResult_s3.hit
   val wen_mshr = req_s3.dsWen && (
     mshr_snpRespX_s3 || mshr_snpRespDataX_s3 ||
@@ -495,7 +524,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3 ||
     mshr_refill_s3 && !need_repl && !retry
   )
-  val wen = wen_c || wen_mshr
+  val wen = wen_a || wen_c || wen_mshr
 
   io.toDS.en_s3 := task_s3.valid && (ren || wen)
   io.toDS.req_s3.valid := io.toDS.en_s3
@@ -507,14 +536,21 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.toDS.req_s3.bits.set := req_s3.set
   io.toDS.req_s3.bits.wen := wen
   io.toDS.wdata_s3.data := Mux(
-    !mshr_req_s3,
-    c_releaseData_s3,
+    req_s3.usePutData,
+    io.putBufResp_s3.bits.data,
     Mux(
-      req_s3.useProbeData,
-      io.releaseBufResp_s3.bits.data,
-      io.refillBufResp_s3.bits.data
+      !mshr_req_s3,
+      Mux(req_put_s3, io.sinkAPutResp_s3.bits.data, c_releaseData_s3),
+      Mux(
+        req_s3.useProbeData,
+        io.releaseBufResp_s3.bits.data,
+        io.refillBufResp_s3.bits.data
+      )
     )
   )
+  when(task_s3.valid && wen && req_s3.usePutData) {
+    assert(io.putBufResp_s3.valid, "Put commit requires the owning MSHR putBuf data")
+  }
 
   /* ======== Read DS and store data in Buffer ======== */
   // A: need_write_releaseBuf indicates that DS should be read and the data will be written into ReleaseBuffer
@@ -547,15 +583,15 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   require(clientBits == 1)
 
   val metaW_s3_a_alias = Mux(
-    req_get_s3 || req_prefetch_s3,
+    req_put_s3 || req_get_s3 || req_prefetch_s3,
     metaOnHit_s3.alias.getOrElse(0.U),
     req_s3.alias.getOrElse(0.U)
   )
 
   val metaW_s3_a = MetaEntry(
-    dirty = metaOnHit_s3.dirty,
-    state = Mux(req_needT_s3 || sink_resp_s3_a_promoteT, TRUNK, metaOnHit_s3.state),
-    clients = Fill(clientBits, Mux(l2Error_s3, false.B, true.B)),
+    dirty = metaOnHit_s3.dirty || req_put_s3,
+    state = Mux(req_put_s3, TIP, Mux(req_needT_s3 || sink_resp_s3_a_promoteT, TRUNK, metaOnHit_s3.state)),
+    clients = Fill(clientBits, !req_put_s3 && !l2Error_s3),
     alias = Some(metaW_s3_a_alias),
     pfsrc = meta_s3.prefetchSrc.getOrElse(0.U),
     accessed = true.B,
@@ -1068,6 +1104,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   arb(txreq, io.toTXREQ, Some("toTXREQ"))
   arb(txrsp, io.toTXRSP, Some("toTXRSP"))
   arb(txdat, io.toTXDAT, Some("toTXDAT"))
+
+  // TODO: recover STREAM Put transactions when a target/victim DS read fails.
+  when(cacheParams.enableStreamStore.B && task_s5.valid && ren_s5 &&
+    (task_s5.bits.putCommit || task_s5.bits.usePutData ||
+      !task_s5.bits.mshrTask && task_s5.bits.fromA && task_s5.bits.opcode === PutFullData)) {
+    assert(!io.toDS.error_s5, "STREAM Put DataStorage error handling is not implemented")
+  }
 
   io.error.valid := task_s5.valid
   io.error.bits.valid := l2Error_s5 // if not enableECC, should be false

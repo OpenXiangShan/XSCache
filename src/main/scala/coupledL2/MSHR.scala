@@ -160,15 +160,16 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val meta_pft = meta.prefetch.getOrElse(false.B)
   val meta_no_client = !meta.clients.orR
 
-  val req_needT = needT(req.opcode, req.param)
+  val req_put = cacheParams.enableStreamStore.B && req.fromA && req.opcode === PutFullData
+  val req_needT = req_put || needT(req.opcode, req.param)
   val req_needB = needB(req.opcode, req.param)
   val req_acquire = req.opcode === AcquireBlock && req.fromA || req.opcode === AcquirePerm // AcquireBlock and Probe share the same opcode
   val req_acquirePerm = req.opcode === AcquirePerm
   val req_get = req.opcode === Get
   val req_prefetch = req.opcode === Hint
-  val req_isDemandOrPrefetch = req_acquire || req_get || req_prefetch
+  val req_isDemandOrPrefetch = req_put || req_acquire || req_get || req_prefetch
 
-  val req_mayRepl = req_acquire || req_get || req_prefetch
+  val req_mayRepl = req_put || req_acquire || req_get || req_prefetch
 
   val req_chiOpcode = req.chiOpcode.get
 
@@ -283,6 +284,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val mp_release_valid = release_valid1
   val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
+  // Put uses normal refill response timing; replacement keeps the MSHR and putBuf live after AccessAck.
   val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
     state.w_grantlast && state.w_grant && state.w_rprobeacklast
   val mp_grant_valid = pending_grant_valid && (retryTimes < backoffThreshold.U || backoffTimer === backoffCycles.U)
@@ -388,7 +390,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_cboClean                                       -> CleanShared,
       req_cboFlush                                       -> CleanInvalid,
       req_cboInval                                       -> MakeInvalid,
-      req_acquirePerm                                    -> MakeUnique,
+      (req_acquirePerm || req_put)                       -> MakeUnique,
       req_needT                                          -> ReadUnique,
       req_needB /* Default */                            -> ReadNotSharedDirty
     ))
@@ -490,6 +492,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_release.tagWen := false.B
     // write refillData to DS on refill, write releaseData to DS on CMO
     // When refillBuf has no valid data, it should be avoided to write data of RefillBuf to DS which is MCP2
+    mp_release.usePutData := req_put
     mp_release.dsWen := !req_acquirePerm
     mp_release.replTask := true.B
     mp_release.cmoTask := cmo_cbo
@@ -735,7 +738,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.isKeyword.foreach(_ := req.isKeyword.getOrElse(false.B))
     mp_grant.opcode := odOpGen(req.opcode)
     mp_grant.param := Mux(
-      req_get || req_prefetch,
+      req_put || req_get || req_prefetch,
       0.U, // Get -> AccessAckData
       MuxLookup( // Acquire -> Grant
         req.param,
@@ -749,6 +752,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     )
     mp_grant.size := 0.U(msgSizeBits.W)
     mp_grant.bufIdx := 0.U(bufIdxBits.W)
+    mp_grant.putCommit := req_put
+    mp_grant.usePutData := req_put
     mp_grant.needProbeAckData := false.B
     mp_grant.denied := denied
     mp_grant.corrupt := corrupt
@@ -764,15 +769,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // Exception case when multi-core: if aliasTask is AcquireBlock NtoT and self_state is Branch, 
     // and there is a nested Probe toN from L3 (means the data Granted from L3 in the future may be a new data),
     // useProbeData will be set false to use data in RefillBuffer
-    mp_grant.useProbeData := (dirResult.hit && req_get) || 
-      (req.aliasTask.getOrElse(false.B) && 
-        !(dirResult.meta.state === BRANCH && req_needT) 
-      )
+    mp_grant.useProbeData := !req_put && ((dirResult.hit && req_get) ||
+      (req.aliasTask.getOrElse(false.B) &&
+        !(dirResult.meta.state === BRANCH && req_needT)
+      ))
     mp_grant.readProbeDataDown := false.B
     mp_grant.dirty := false.B
 
     mp_grant.meta := MetaEntry(
-      dirty = gotDirty || dirResult.hit && meta.dirty,
+      dirty = req_put || gotDirty || dirResult.hit && meta.dirty,
       state = Mux(
         req_get,
         Mux( // Get
@@ -780,26 +785,27 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
           Mux(isT(meta.state), TIP, BRANCH),
           Mux(req_promoteT, TIP, BRANCH)
         ),
-        Mux( // Acquire
+        Mux( // Acquire/Put
           req_promoteT || req_needT,
-          Mux(req_prefetch, TIP, TRUNK),
+          Mux(req_put || req_prefetch, TIP, TRUNK),
           BRANCH
         )
       ),
       clients = Mux(
         req_prefetch,
         Mux(dirResult.hit, meta.clients, Fill(clientBits, false.B)),
-        Fill(clientBits, !(req_get && (!dirResult.hit || meta_no_client)))
+        Fill(clientBits, !req_put && !(req_get && (!dirResult.hit || meta_no_client)))
       ),
-      alias = Some(aliasFinal),
-      prefetch = req_prefetch || dirResult.hit && meta_pft,
-      pfsrc = PfSource.fromMemReqSource(req.reqSource),
-      accessed = req_acquire || req_get,
-      cdpPfDepth = req.cdpPfDepth.getOrElse(0.U)
+      alias = Some(Mux(req_put, meta.alias.getOrElse(0.U), aliasFinal)),
+      prefetch = !req_put && (req_prefetch || dirResult.hit && meta_pft),
+      pfsrc = Mux(req_put, PfSource.NoWhere.id.U, PfSource.fromMemReqSource(req.reqSource)),
+      accessed = req_put || req_acquire || req_get,
+      cdpPfDepth = Mux(req_put, 0.U, req.cdpPfDepth.getOrElse(0.U))
     )
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
-    mp_grant.dsWen := (gotGrantData || probeDirty && (req_get || req.aliasTask.getOrElse(false.B))) && !denied
+    mp_grant.dsWen := (req_put || gotGrantData || probeDirty &&
+      (req_get || req.aliasTask.getOrElse(false.B))) && !denied
     mp_grant.fromL2pft.foreach(_ := req.fromL2pft.get)
     mp_grant.needHint.foreach(_ := false.B)
     mp_grant.replTask := !dirResult.hit && !state.w_replResp && !denied
@@ -843,6 +849,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
 
     mp_grant
+  }
+
+  when(io.tasks.mainpipe.fire && req_put && (mp_grant_valid || mp_release_valid)) {
+    assert(gotT || dirResult.hit && isT(meta.state), "Put commit requires unique permission")
+    assert(!dirResult.hit || !meta.clients.orR, "Put commit requires upper copies to be invalidated")
   }
 
   val mp_dct_task = {
@@ -1092,6 +1103,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val rxdat = io.resps.rxdat
   // Probe core response
   when (c_resp.valid) {
+    // TODO: recover STREAM Put target/victim state after a failed Probe.
+    when(req_valid && req_put) {
+      assert(!c_resp.bits.denied && !c_resp.bits.corrupt,
+        "STREAM Put Probe error handling is not implemented")
+    }
+
     when (c_resp.bits.opcode === ProbeAck || c_resp.bits.opcode === ProbeAckData) {
       state.w_rprobeackfirst := true.B
       state.w_rprobeacklast := state.w_rprobeacklast || c_resp.bits.last
@@ -1142,6 +1159,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   // RXDAT
   val rxdatLastValid = WireInit(false.B)
   when (rxdat.valid) {
+    // TODO: handle CHI data errors associated with a STREAM Put.
+    when(req_valid && req_put) {
+      assert(rxdat.bits.respErr.getOrElse(OK) === OK && !rxdat.bits.corrupt,
+        "STREAM Put CHI data error handling is not implemented")
+    }
+
     val nderr = rxdat.bits.respErr.getOrElse(OK) === NDERR
     val derr = rxdat.bits.respErr.getOrElse(OK) === DERR
     val rxdatCorrupt = rxdat.bits.corrupt
@@ -1190,6 +1213,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   // RXRSP
   when (rxrsp.valid) {
+    // TODO: handle STREAM Put permission and victim writeback response errors.
+    when(req_valid && req_put) {
+      assert(rxrsp.bits.respErr.getOrElse(OK) === OK,
+        "STREAM Put CHI response error handling is not implemented")
+    }
+
     val nderr = rxrsp.bits.respErr.getOrElse(OK) === NDERR
     ifAfterIssueC {
       when (rxrsp.bits.chiOpcode.get === RespSepData) {
@@ -1266,6 +1295,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     backoffTimer := 0.U
   }
   when (io.replResp.valid && !replResp.retry) {
+    // TODO: handle a STREAM Put replacement victim with recorded ECC errors.
+    when(req_valid && req_put) {
+      assert(!replResp.meta.tagErr && !replResp.meta.dataErr,
+        "STREAM Put replacement error handling is not implemented")
+    }
+
     state.w_replResp := true.B
 
     // update meta (no need to update hit/set/error/replacerInfo of dirResult)
@@ -1349,6 +1384,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.meta := meta
   io.msInfo.bits.meta.dirty := meta.dirty
   io.msInfo.bits.willFree := will_free
+  io.msInfo.bits.isPut := req_put
   io.msInfo.bits.isAcqOrPrefetch := req_acquire || req_prefetch
   io.msInfo.bits.isPrefetch := req_prefetch
   io.msInfo.bits.param := req.param

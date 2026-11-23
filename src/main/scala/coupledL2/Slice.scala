@@ -57,6 +57,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val dataStorage = Module(new DataStorage())
   val refillBuf = Module(new MSHRBuffer(wPorts = 2))
   val releaseBuf = Module(new MSHRBuffer(wPorts = 3))
+  val putBuf = Option.when(cacheParams.enableStreamStore)(Module(new MSHRBuffer(wPorts = 1)))
 
   val reqArb = Module(new RequestArb())
   val mainPipe = Module(new MainPipe())
@@ -121,6 +122,9 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.hint_s1QueueFull := mainPipe.io.hint_s1QueueFull
   mainPipe.io.fromReqArb.status_s1 := reqArb.io.status_s1
   mainPipe.io.bufResp := sinkC.io.bufResp
+  sinkA.io.putRead := reqArb.io.sinkAPutRead_s2
+  mainPipe.io.sinkAPutResp_s3 := sinkA.io.putResp
+  sinkA.io.putRelease := mainPipe.io.putRelease
   mainPipe.io.dirResp_s3 := directory.io.resp.bits
   mainPipe.io.replResp := directory.io.replResp
   mainPipe.io.metaOnHit_s3 := directory.io.metaOnHit
@@ -172,6 +176,15 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
     sinkCWriteReleaseBuf,
     mpWriteReleaseBuf
   ))
+
+  /* Read and write MSHR-owned Put buffer */
+  mainPipe.io.putBufResp_s3 := 0.U.asTypeOf(mainPipe.io.putBufResp_s3)
+  putBuf.foreach { buffer =>
+    buffer.io.r := reqArb.io.putBufRead_s2
+    buffer.io.w(0) := mainPipe.io.putBufWrite
+    mainPipe.io.putBufResp_s3.valid := RegNext(buffer.io.r.valid, false.B)
+    mainPipe.io.putBufResp_s3.bits := buffer.io.resp.data
+  }
 
   /* Read and write refill buffer */
   refillBuf.io.r := reqArb.io.refillBufRead_s2
