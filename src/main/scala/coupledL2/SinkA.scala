@@ -32,11 +32,18 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
+    // Read and release the receive slot when MainPipe writes DS or transfers data to putBuf.
+    val putRead = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
+    val putResp = ValidIO(new DSBlock)
+    val putRelease = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
   })
-  assert(!(io.a.valid && (io.a.bits.opcode === PutFullData ||
-                          io.a.bits.opcode === PutPartialData)),
-    "no Put");
+  assert(!(io.a.valid && io.a.bits.opcode === PutPartialData), "cached PutPartialData is unsupported")
+  if (!cacheParams.enableStreamStore) {
+    assert(!(io.a.valid && io.a.bits.opcode === PutFullData), "STREAM Put is disabled")
+  }
+  io.putResp := 0.U.asTypeOf(io.putResp)
+  val putBusy = WireDefault(false.B)
 
   // flush L2 all control defines
   val set = Option.when(cacheParams.enableL2Flush)(RegInit(0.U(setBits.W))) 
@@ -132,19 +139,44 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.aMergeTask := 0.U.asTypeOf(new MergeTaskBundle)
     task
   }
-  if (prefetchOpt.nonEmpty) {
-    io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
-    io.task.bits := Mux(
-      io.a.valid || cmoAllValid,
-      fromTLAtoTaskBundle(io.a.bits),
-      fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
-    ))
-    io.a.ready := io.task.ready && !cmoAllBlock
-    io.prefetchReq.get.ready := io.task.ready && !io.a.valid
+
+  if (cacheParams.enableStreamStore) {
+    val puts = Module(new StreamPutBuffer)
+    val isPut = io.a.bits.opcode === PutFullData
+    puts.io.a.valid := io.a.valid && isPut && !cmoAllBlock
+    puts.io.a.bits := io.a.bits
+    puts.io.header := fromTLAtoTaskBundle(io.a.bits)
+    puts.io.read := io.putRead
+    puts.io.release := io.putRelease
+    io.putResp := puts.io.resp
+    putBusy := puts.io.busy || puts.io.a.fire
+
+    val tasks = Module(new RRArbiter(new TaskBundle, 2 + prefetchOpt.size))
+    tasks.io.in(0).valid := io.a.valid && !isPut && !cmoAllBlock || cmoAllValid
+    tasks.io.in(0).bits := fromTLAtoTaskBundle(io.a.bits)
+    tasks.io.in(1) <> puts.io.task
+    io.prefetchReq.foreach { req =>
+      tasks.io.in(2).valid := req.valid && !cmoAllBlock
+      tasks.io.in(2).bits := fromPrefetchReqtoTaskBundle(req.bits)
+      req.ready := tasks.io.in(2).ready && !cmoAllBlock
+    }
+    io.task <> tasks.io.out
+    io.a.ready := !cmoAllBlock && Mux(isPut, puts.io.a.ready, tasks.io.in(0).ready)
   } else {
-    io.task.valid := io.a.valid && !cmoAllBlock || cmoAllValid
-    io.task.bits := fromTLAtoTaskBundle(io.a.bits) 
-    io.a.ready := io.task.ready && !cmoAllBlock
+    if (prefetchOpt.nonEmpty) {
+      io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
+      io.task.bits := Mux(
+        io.a.valid || cmoAllValid,
+        fromTLAtoTaskBundle(io.a.bits),
+        fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
+      ))
+      io.a.ready := io.task.ready && !cmoAllBlock
+      io.prefetchReq.get.ready := io.task.ready && !io.a.valid
+    } else {
+      io.task.valid := io.a.valid && !cmoAllBlock || cmoAllValid
+      io.task.bits := fromTLAtoTaskBundle(io.a.bits)
+      io.a.ready := io.task.ready && !cmoAllBlock
+    }
   }
 
   /*
@@ -165,7 +197,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
   val mshrValid = io.cmoAll.map(_.mshrValid).getOrElse(false.B)
   val cmoLineDone = io.cmoAll.map(_.cmoLineDone).getOrElse(false.B)
 
-  when (stateVal === sIDLE && l2Flush && !mshrValid) {
+  when (stateVal === sIDLE && l2Flush && !mshrValid && !putBusy) {
     state.foreach { _ := sCMOREQ }
   }
   when (stateVal === sCMOREQ && io.task.fire) {

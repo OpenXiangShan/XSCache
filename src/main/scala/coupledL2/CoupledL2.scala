@@ -359,6 +359,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       supportsGet = access,
       supportsPutFull = access,
       supportsPutPartial = access,
+      mayDenyPut = cacheParams.enableStreamStore,
       supportsHint = access,
       fifoId = None
     )),
@@ -387,6 +388,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
           putPartial = if (m.supportsAcquireT) access else TransferSizes.none,
           hint = access
         ),
+        mayDenyPut = m.mayDenyPut || cacheParams.enableStreamStore,
         fifoId = None
       )
     },
