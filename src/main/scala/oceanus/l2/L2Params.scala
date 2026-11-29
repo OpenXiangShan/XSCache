@@ -64,7 +64,7 @@ case class L2Params(
     // DRRIP release-type updates use the arbitrated DirRel operation issued
     // when the EVT vPipe accepts an Evict/WriteBackFull.
     enableDRRIPReleaseUpdate: Boolean = true,
-    dirRelArbitration: String = "rr",
+    dirRelArbitration: String = "dirrel-high",
     dirRelSingleCycle: Boolean = true,
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     hitFastPathDsRespFlow: Boolean = true,

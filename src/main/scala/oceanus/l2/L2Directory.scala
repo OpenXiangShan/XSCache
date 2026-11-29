@@ -11,6 +11,10 @@ import org.chipsalliance.cde.config.{Field, Parameters}
 import xscache.oceanus.compactchi.HasCCHIParameters
 
 case object L2DirectoryBlockRefillFaultModeKey extends Field[Int](0)
+case object L2DirectoryTwoEntryPipelineKey extends Field[Boolean](true)
+case object L2DirectoryRelQueueDepthKey extends Field[Int](0)
+case object L2DirectoryEarlyRelQueueReleaseKey extends Field[Boolean](false)
+case object L2DirectoryDirRelThrottleLimitKey extends Field[Int](0)
 
 object L2DirectoryBlockRefillFaultMode {
   val NeverUnlock = 2
@@ -69,6 +73,66 @@ object L2Directory {
       Mux(mask.orR, anyFirst, startOneHot))
   }
 
+  def hierarchicalFirstOne(mask: UInt, n: Int): UInt = {
+    require(n > 0 && mask.getWidth == n)
+    val groupCount = (n + 7) / 8
+    val groups = (0 until groupCount).map { g =>
+      val groupWidth = math.min(8, n - g * 8)
+      val group = mask(g * 8 + groupWidth - 1, g * 8)
+      if (groupWidth == 8) group else Cat(0.U((8 - groupWidth).W), group)
+    }
+    val groupOH = PriorityEncoderOH(VecInit(groups.map(_.orR)).asUInt)
+    val laneOH = groups.map(group => PriorityEncoderOH(group))
+    val selectedGroups = (0 until groupCount).map { g =>
+      laneOH(g) & Fill(8, groupOH(g))
+    }
+    Cat(selectedGroups.reverse)(n - 1, 0)
+  }
+
+  def thermometerRoundRobinOneHot(upperMask: UInt, mask: UInt, n: Int): UInt = {
+    require(n > 0 && upperMask.getWidth == n && mask.getWidth == n)
+    val upper = mask & upperMask
+    val upperFirst = hierarchicalFirstOne(upper, n)
+    val anyFirst = hierarchicalFirstOne(mask, n)
+    Mux(upper.orR, upperFirst, Mux(mask.orR, anyFirst, 0.U(n.W)))
+  }
+
+  def thermometerUpperNext(winner: UInt): UInt = {
+    val n = winner.getWidth
+    val widenedWinner = Cat(0.U(1.W), winner)
+    val nextUpper = (~(widenedWinner - 1.U)) << 1
+    nextUpper(n - 1, 0)
+  }
+
+  def thermometerUpperNextGrouped(winner: UInt): UInt = {
+    val n = winner.getWidth
+    require(n > 0)
+    val groupCount = (n + 7) / 8
+    val groups = (0 until groupCount).map { g =>
+      val groupWidth = math.min(8, n - g * 8)
+      val group = winner(g * 8 + groupWidth - 1, g * 8)
+      if (groupWidth == 8) group else Cat(0.U((8 - groupWidth).W), group)
+    }
+    val groupValid = groups.map(_.orR)
+    val nextBits = groups.zipWithIndex.flatMap { case (group, g) =>
+      val lowerGroups = if (g == 0) {
+        false.B
+      } else {
+        VecInit((0 until g).map(groupValid)).asUInt.orR
+      }
+      (0 until 8).map { lane =>
+        val index = g * 8 + lane
+        if (index >= n) {
+          false.B
+        } else {
+          val withinLower = if (lane == 0) false.B else group(lane - 1, 0).orR
+          withinLower || lowerGroups
+        }
+      }
+    }
+    VecInit(nextBits).asUInt
+  }
+
   // Refill lock table entry: one slot per TSHR (indexed by TSHR ID), holding the
   // victim (set,way) picked by that TSHR's in-flight refill until its fill
   // commit lands. A TSHR holds at most one outstanding lock by construction
@@ -81,7 +145,12 @@ object L2Directory {
     val valid = Bool()
     val set = UInt(setBits.W)
     val way = UInt(wayBits.W)
+    val wayOH = UInt(paramL2.ways.W)
+    val camIndex = UInt(log2Ceil(paramL2.mshrSize).W)
+    val camOH = UInt(paramL2.mshrSize.W)
     val hitHold = Bool()
+    // Preserves older refill ownership across a same-slot hit-hold handoff.
+    val refillOwned = Bool()
   }
 
   object MetaState {
@@ -177,15 +246,34 @@ object L2Directory {
 
   // A valid entry represents one active set and caches its complete replacement
   // row. RRIP entries hold two RRPV bits per way; full-SRAM mode also holds one
-  // origin bit per way. ownerCount tracks outstanding refill locks only: DirRd
-  // hits and DirRel updates share an entry without becoming owners.
+  // origin bit per way. Refill ownership is derived from the per-TSHR lock table.
   class ReplCAMEntry(val replBits: Int, val includeOrigin: Boolean)(implicit val p: Parameters)
       extends Bundle with HasL2Params {
     val valid = Bool()
     val set = UInt(setBits.W)
     val repl = UInt(replBits.W)
     val origin = if (includeOrigin) Some(UInt(paramL2.ways.W)) else None
+  }
+
+  class DebugReplCAMEntry(val replBits: Int, val includeOrigin: Boolean)(implicit val p: Parameters)
+      extends Bundle with HasL2Params {
+    val valid = Bool()
+    val set = UInt(setBits.W)
+    val repl = UInt(replBits.W)
+    val origin = if (includeOrigin) Some(UInt(paramL2.ways.W)) else None
     val ownerCount = UInt(log2Ceil(paramL2.ways + 1).W)
+  }
+
+  class DirRelQueueEntry(val queueDepth: Int)(implicit val p: Parameters) extends Bundle with HasL2Params {
+    val state = UInt(2.W)
+    val age = UInt(log2Ceil(queueDepth + 1).W)
+    val tshr = UInt(mshrIndexWidth.W)
+    val set = UInt(setBits.W)
+    val way = UInt(wayBits.W)
+    val localValid = Bool()
+    val prefetch = Bool()
+    val camHit = Bool()
+    val camIndex = UInt(log2Ceil(paramL2.mshrSize).W)
   }
 
   class PathToDirectoryUOPs extends Bundle {
@@ -275,7 +363,8 @@ object PLRU4 {
 //
 // ArbComp: DirRd/ReplRd/DirWb completion is asserted at the grant cycle.
 // Responses are driven at S4 and routed one-to-one to fromDir(s4_tshr).
-// DirRel instead completes at its W cycle, after replacement and metadata writes.
+// DirRel normally completes at W; the optional queue early-release mode instead
+// acknowledges proxy insertion while retaining the later actual W update.
 //
 // replStall protects the FF S4-write/S1-read window for both ReplRd and DirRd.
 // SRAM mode uses CAM-entry initialization, direct-backing, and CAM-commit
@@ -327,7 +416,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       None
     }
     val debugReplCAM = if (enableDirPlruProbe) {
-      Some(Output(Vec(nMSHR, new L2Directory.ReplCAMEntry(replBits, true))))
+      Some(Output(Vec(nMSHR, new L2Directory.DebugReplCAMEntry(replBits, true))))
     } else {
       None
     }
@@ -387,6 +476,61 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
           val dir_rd_block_inflight = Bool()
           val dir_wb_block_inflight = Bool()
           val repl_rd_block_inflight = Bool()
+          val initialized = Bool()
+          val commit_set = UInt(setBits.W)
+          val commit_way = UInt(wayBits.W)
+          val commit_tshr = UInt(mshrIndexWidth.W)
+          val commit_local_valid = Bool()
+          val commit_prefetch = Bool()
+          val commit_base = UInt(replBits.W)
+          val commit_origin_base = UInt(paramL2.ways.W)
+          val commit_next_state = UInt(replBits.W)
+          val commit_next_origin = UInt(paramL2.ways.W)
+          val commit_cam_hit = Bool()
+          val repl_write_valid = Bool()
+          val repl_write_row = UInt(replBits.W)
+          val repl_write_set = UInt(setBits.W)
+          val repl_write_mask = UInt(paramL2.ways.W)
+          val origin_write_valid = Bool()
+          val origin_write_row = UInt(paramL2.ways.W)
+          val origin_write_set = UInt(setBits.W)
+          val origin_write_mask = UInt(paramL2.ways.W)
+          val tag_write_valid = Bool()
+          val meta_write_valid = Bool()
+          val meta_write_mask = UInt(new L2Directory.MetaWriteMask().getWidth.W)
+          val origin_launch = Bool()
+          val origin_response = Bool()
+          val origin_issued = Bool()
+          val origin_hold_valid = Bool()
+          val grant_tshr = UInt(mshrIndexWidth.W)
+          val grant_set = UInt(setBits.W)
+          val grant_second = Bool()
+          val queue_valid = UInt(2.W)
+          val queue_origin_issued = UInt(2.W)
+          val queue_origin_hold_valid = UInt(2.W)
+          val second_retry = Bool()
+          val origin_second_launch = Bool()
+          val origin_second_response = Bool()
+          val normal_grant = Bool()
+          val normal_grant_tshr = UInt(mshrIndexWidth.W)
+          val normal_grant_repl = Bool()
+          val normal_grant_dir_rd = Bool()
+          val normal_grant_dir_wb = Bool()
+          val meta_write_prefetch = Bool()
+          val head_retry = Bool()
+          val relq_enqueue = Bool()
+          val relq_enqueue_tshr = UInt(mshrIndexWidth.W)
+          val relq_full = Bool()
+          val relq_full_stall = Bool()
+          val relq_enqueue_limited = Bool()
+          val relq_w_block = Bool()
+          val relq_occupancy = UInt(4.W)
+          val relq_states = UInt(16.W)
+          val relq_ages = UInt(32.W)
+          val relq_early_mode = Bool()
+          val relq_early_ack = Bool()
+          val relq_duplicate_stall = Bool()
+          val relq_normal_set_block = Bool()
         }
       }))
     } else {
@@ -420,6 +564,14 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   ))
   val useRRIPSram = useRRIP && paramL2.drripUseSRAM
   val useOriginSram = useRRIPSram && paramL2.originUseSRAM
+  val twoEntryDirRel = p(L2DirectoryTwoEntryPipelineKey) && useOriginSram && !paramL2.dirRelSingleCycle
+  val dirRelQueueDepth = p(L2DirectoryRelQueueDepthKey)
+  require(Seq(0, 4, 8).contains(dirRelQueueDepth),
+    s"Directory: DirRel queue depth must be 0, 4, or 8, got $dirRelQueueDepth")
+  require(dirRelQueueDepth == 0 || (useRRIPRelease && useOriginSram && !paramL2.dirRelSingleCycle),
+    "Directory: DirRel queue requires full-SRAM two-cycle release update mode")
+  val useDirRelQueue = dirRelQueueDepth > 0
+  val earlyDirRelQueueRelease = p(L2DirectoryEarlyRelQueueReleaseKey) && useDirRelQueue
   val replFF = if (!useRRIPSram) {
     Some(RegInit(VecInit(Seq.fill(sets)(0.U(replBits.W)))))
   } else {
@@ -473,15 +625,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   //    lock is not yet visible. There is no extra stall for forwarding.
   // 3. Successful S4 operations modify the CAM row when resident, or use masked
   //    backing writes otherwise. An allocating ReplRd retry invalidates its entry.
-  // 4. A successful refill-lock acquisition increments ownerCount. DirRd hit
-  //    updates and DirRel never acquire ownership and never increment the count.
-  // 5. A matching fill-commit DirWb decrements ownerCount at grant and schedules
-  //    the existing one-cycle-later lock release. A non-final owner leaves the
-  //    entry valid and shared.
+  // 4. A successful refill-lock acquisition sets per-TSHR refill ownership.
+  //    DirRd hit updates and DirRel never acquire ownership.
+  // 5. A matching fill-commit DirWb retires refill ownership and releases its
+  //    lock at grant. A non-final owner leaves the entry valid and shared.
   // 6. A final owner is grantable only when its complete commit is safe. That
-  //    grant writes RRPV plus origin when present, decrements to zero, and
-  //    invalidates the entry at one edge, with no post-grant drain. The separate
-  //    pendClear path releases the refill lock on the following edge.
+  //    grant writes RRPV plus origin when present, retires the last owner, and
+  //    invalidates the entry at one edge, with no post-grant drain.
   // 7. An unrelated zero-owner entry may also write back and invalidate in an
   //    eligible DirWb window. CAM-full is an assertion on new-set allocation,
   //    not a backpressure mechanism; capacity must be bounded by the TSHRs.
@@ -518,9 +668,23 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val readLaunchIsRepl_s1 = RegInit(false.B)
   val readLaunchIsDirRd_s1 = RegInit(false.B)
   val readLaunchSet_s1 = RegInit(0.U(setBits.W))
-  val readLaunchReplCAMUse_s1 = RegInit(false.B)
-  val readLaunchReplCAMAlloc_s1 = RegInit(false.B)
-  val readLaunchReplCAMIndex_s1 = RegInit(0.U(idxW.W))
+  val readLaunchReplCAMHit_s1 = Wire(Bool())
+  val readLaunchReplCAMUse_s1 = Wire(Bool())
+  val readLaunchReplCAMAlloc_s1 = Wire(Bool())
+  val readLaunchReplCAMIndex_s1 = Wire(UInt(idxW.W))
+  val readLaunchReplCAMHitLane_s1 = RegInit(false.B)
+  val readLaunchDirCAMHitLane_s1 = RegInit(false.B)
+  val readLaunchReplCAMUseLane_s1 = RegInit(false.B)
+  val readLaunchDirCAMUseLane_s1 = RegInit(false.B)
+  val readLaunchReplCAMAllocLane_s1 = RegInit(false.B)
+  val readLaunchReplCAMIndexLane_s1 = RegInit(0.U(idxW.W))
+  val readLaunchDirCAMIndexLane_s1 = RegInit(0.U(idxW.W))
+  val readLaunchReplCAMReplLane_s1 = RegInit(0.U(replBits.W))
+  val readLaunchDirCAMReplLane_s1 = RegInit(0.U(replBits.W))
+  val readLaunchReplCAMOriginLane_s1 = RegInit(0.U(ways.W))
+  val readLaunchDirCAMOriginLane_s1 = RegInit(0.U(ways.W))
+  val readLaunchReplNeedReplSRAM_s1 = RegInit(false.B)
+  val readLaunchDirNeedReplSRAM_s1 = RegInit(false.B)
   val originReadValidLaunch_s1 = RegInit(false.B)
   val originReadResponseValid_s1 = RegInit(false.B)
   val writeLaunchPending = WireDefault(false.B)
@@ -534,6 +698,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val s4_replCAMAlloc = WireDefault(false.B)
   val s4_set = Wire(UInt(setBits.W))
 
+  val initActive = RegInit(true.B)
   val relActive = RegInit(false.B)
   val relSet = Reg(UInt(setBits.W))
   val relWay = Reg(UInt(wayBits.W))
@@ -541,17 +706,129 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val relLocalValid = Reg(Bool())
   val relPrefetch = Reg(Bool())
   val relReplCAMHit = Reg(Bool())
+  val relCAMIndex = Reg(UInt(idxW.W))
+  val relOriginReadIssued = if (useOriginSram) Some(RegInit(false.B)) else None
+  val relOriginHold = if (useOriginSram) Some(Reg(UInt(ways.W))) else None
+  val relOriginHoldValid = if (useOriginSram) Some(RegInit(false.B)) else None
+  val rel2Valid = if (twoEntryDirRel) Some(RegInit(false.B)) else None
+  val rel2Set = if (twoEntryDirRel) Some(Reg(UInt(setBits.W))) else None
+  val rel2Way = if (twoEntryDirRel) Some(Reg(UInt(wayBits.W))) else None
+  val rel2Tshr = if (twoEntryDirRel) Some(Reg(UInt(mshrIndexWidth.W))) else None
+  val rel2LocalValid = if (twoEntryDirRel) Some(Reg(Bool())) else None
+  val rel2Prefetch = if (twoEntryDirRel) Some(Reg(Bool())) else None
+  val rel2ReplCAMHit = if (twoEntryDirRel) Some(Reg(Bool())) else None
+  val rel2CAMIndex = if (twoEntryDirRel) Some(Reg(UInt(idxW.W))) else None
+  val rel2OriginReadIssued = if (twoEntryDirRel) Some(RegInit(false.B)) else None
+  val rel2OriginHold = if (twoEntryDirRel) Some(Reg(UInt(ways.W))) else None
+  val rel2OriginHoldValid = if (twoEntryDirRel) Some(RegInit(false.B)) else None
+  val rel2Active = if (twoEntryDirRel) rel2Valid.get else false.B
+  val relAnyActive = relActive || rel2Active
+
+  val relQEmpty = 0.U(2.W)
+  val relQWaitingState = 1.U(2.W)
+  val relQHeadState = 2.U(2.W)
+  val relQSecondState = 3.U(2.W)
+  val relQ = if (useDirRelQueue) {
+    Some(RegInit(VecInit(Seq.fill(dirRelQueueDepth)(0.U.asTypeOf(
+      new L2Directory.DirRelQueueEntry(dirRelQueueDepth))))))
+  } else {
+    None
+  }
+  val relQAllocated = if (useDirRelQueue) {
+    VecInit(relQ.get.map(_.state =/= relQEmpty)).asUInt
+  } else {
+    0.U(1.W)
+  }
+  val relQFree = if (useDirRelQueue) {
+    VecInit(relQ.get.map(_.state === relQEmpty)).asUInt
+  } else {
+    0.U(1.W)
+  }
+  val relQWaiting = if (useDirRelQueue) {
+    VecInit(relQ.get.map(_.state === relQWaitingState)).asUInt
+  } else {
+    0.U(1.W)
+  }
+  val relQSelectOH = if (useDirRelQueue) {
+    val oldestAge = Mux(relActive, 1.U, 0.U)
+    VecInit(relQ.get.map(entry => entry.state === relQWaitingState && entry.age === oldestAge)).asUInt
+  } else {
+    0.U(1.W)
+  }
+  val relQSelected = if (useDirRelQueue) Some(Mux1H(relQSelectOH, relQ.get.toSeq)) else None
+  val relQDuplicateVec = if (useDirRelQueue) {
+    VecInit(io.toDir.map { req =>
+      balancedOr(relQ.get.map(entry => entry.state =/= relQEmpty && entry.tshr === req.TSHRID))
+    })
+  } else {
+    VecInit(Seq.fill(nMSHR)(false.B))
+  }
+  val relQEnqueueCandidates = if (useDirRelQueue) {
+    VecInit(io.toDir.indices.map { i =>
+      io.toDir(i).DirRel && !initActive && !relQDuplicateVec(i)
+    }).asUInt
+  } else {
+    0.U(1.W)
+  }
+  val relQEnqueueOH = if (useDirRelQueue) PriorityEncoderOH(relQEnqueueCandidates) else 0.U(1.W)
+  val relQEnqueueReq = if (useDirRelQueue) Some(Mux1H(relQEnqueueOH, io.toDir.toSeq)) else None
+  val relQEnqueueIndex = if (useDirRelQueue) PriorityEncoder(relQFree) else 0.U(1.W)
+  val relQEnqueueRequested = if (useDirRelQueue) relQEnqueueCandidates.orR && relQFree.orR else false.B
+  val relQEnqueueFire = WireDefault(false.B)
+  val relQFull = if (useDirRelQueue) !relQFree.orR else false.B
+  val relQFullStall = if (useDirRelQueue) relQEnqueueCandidates.orR && !relQFree.orR else false.B
+  val relQEnqueueLimited = if (useDirRelQueue) {
+    PopCount(relQEnqueueCandidates) > 1.U && relQFree.orR
+  } else {
+    false.B
+  }
+  val relQDuplicateStall = if (earlyDirRelQueueRelease) {
+    balancedOr(io.toDir.indices.map(i => io.toDir(i).DirRel && relQDuplicateVec(i)))
+  } else {
+    false.B
+  }
+  val relQEarlyNormalBlockVec = if (earlyDirRelQueueRelease) {
+    VecInit(io.toDir.map { request =>
+      val set = requestSet(request)
+      val queuedMatch = balancedOr(relQ.get.map(entry =>
+        entry.state =/= relQEmpty && entry.tshr === request.TSHRID && entry.set === set))
+      val enqueueMatch = relQEnqueueRequested && relQEnqueueReq.get.TSHRID === request.TSHRID &&
+        requestSet(relQEnqueueReq.get) === set
+      queuedMatch || enqueueMatch
+    })
+  } else {
+    VecInit(Seq.fill(nMSHR)(false.B))
+  }
+  val relQOccupancy = if (useDirRelQueue) PopCount(relQAllocated) else 0.U(4.W)
+  val relQStatesDebug = if (useDirRelQueue) {
+    Cat(relQ.get.map(_.state).reverse)
+  } else {
+    0.U(16.W)
+  }
+  val relQAgesDebug = if (useDirRelQueue) {
+    Cat(relQ.get.map(_.age.pad(4)).reverse)
+  } else {
+    0.U(32.W)
+  }
+
   // Refill lock table: one slot per TSHR, indexed directly by TSHR ID. CAM
   // ownership retires at the DirWb grant; pendClear only delays the lock clear.
+  // refillOwned survives a hit-hold handoff until that older refill commits.
   // The pending refill bypass makes the registered commit visible before the
   // physical table update, without overriding a newer same-slot hit lock.
+  // Its one-hot identity is registered so current-cycle conflicts avoid a
+  // binary TSHR decoder on the effective-lock fanout.
   val lockTable = RegInit(VecInit(Seq.fill(nMSHR)(0.U.asTypeOf(new L2Directory.RefillLockEntry))))
   val refillPending_s4 = RegInit(false.B)
   val refillPendingTshr_s4 = RegInit(0.U(idxW.W))
+  val refillPendingOH_s4 = RegInit(0.U(nMSHR.W))
   val refillPendingSet_s4 = RegInit(0.U(setBits.W))
   val refillPendingWay_s4 = RegInit(0.U(wayBits.W))
+  val refillPendingWayOH_s4 = RegInit(0.U(ways.W))
+  val refillPendingCAMIndex_s4 = RegInit(0.U(idxW.W))
+  val refillPendingCAMOH_s4 = RegInit(0.U(nMSHR.W))
   val refillThisEntryVec = VecInit((0 until nMSHR).map { i =>
-    refillPending_s4 && refillPendingTshr_s4 === i.U
+    refillPending_s4 && refillPendingOH_s4(i)
   })
   val effectiveLockTable = Wire(Vec(nMSHR, new L2Directory.RefillLockEntry))
   for (i <- 0 until nMSHR) {
@@ -559,12 +836,15 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     effectiveLockTable(i).hitHold := Mux(refillThisEntryVec(i), false.B, lockTable(i).hitHold)
     effectiveLockTable(i).set := Mux(refillThisEntryVec(i), refillPendingSet_s4, lockTable(i).set)
     effectiveLockTable(i).way := Mux(refillThisEntryVec(i), refillPendingWay_s4, lockTable(i).way)
+    effectiveLockTable(i).wayOH := Mux(refillThisEntryVec(i), refillPendingWayOH_s4, lockTable(i).wayOH)
+    effectiveLockTable(i).camIndex := Mux(refillThisEntryVec(i), refillPendingCAMIndex_s4, lockTable(i).camIndex)
+    effectiveLockTable(i).camOH := Mux(refillThisEntryVec(i), refillPendingCAMOH_s4, lockTable(i).camOH)
+    effectiveLockTable(i).refillOwned := lockTable(i).refillOwned
   }
   val pendClearValid = RegInit(false.B)
   val pendClearIdx = RegInit(0.U(idxW.W))
   val dirWbCommitBlocked = WireDefault(false.B)
   val pendClearApply = WireDefault(false.B)
-  val initActive = RegInit(true.B)
   val initSet = RegInit(0.U(setBits.W))
   val initMeta = Wire(new L2Directory.Meta)
   initMeta.state := L2Directory.MetaState.I
@@ -614,25 +894,70 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   }
   // ReplRd must see the older refill lock before choosing a victim. A CAM-resident
   // DirRd instead uses S4-to-S3/S2 forwarding and needs no allocation-specific stall.
-  val replRdVec = VecInit(io.toDir.map(req => req.ReplRd && !replCAMReadBlocked(req)))
+  val replRdVec = VecInit(io.toDir.indices.map(i => io.toDir(i).ReplRd && !io.tshrIdle(i)))
+  val replPipeNextOlderBlockVec = VecInit(io.toDir.map { request =>
+    val set = requestSet(request)
+    (readLaunchValid_s1 && readLaunchReplCAMAlloc_s1 && readLaunchSet_s1 === set) ||
+    (s2_valid && s2_replCAMAlloc && s2_set === set) ||
+    (s3_valid && s3_replCAMAlloc && s3_set === set)
+  })
+  val replPipeAValid = RegInit(false.B)
+  val replPipeAOH = RegInit(0.U(nMSHR.W))
+  val replPipeBValid = RegInit(false.B)
+  val replPipeBOH = RegInit(0.U(nMSHR.W))
+  val replPipeBSet = RegInit(0.U(setBits.W))
+  val replPipeBCAMHit = RegInit(false.B)
+  val replPipeBCAMIndex = RegInit(0.U(idxW.W))
   val dirWbVec  = VecInit(io.toDir.map(_.DirWb))
   val dirWbUnlockVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
     val lock = effectiveLockTable(i)
     req.DirWb && req.TAG_WEN && lock.valid &&
-      lock.set === requestSet(req) && lock.way === req.WAY(wayBits - 1, 0)
+      lock.set === requestSet(req) && (lock.wayOH & UIntToOH(req.WAY(wayBits - 1, 0), ways)).orR
   })
   val requestReplCAMMatchVec = VecInit(io.toDir.map(req => replCAMMatch(requestSet(req))))
-  val requestReplCAMSelOHVec = VecInit(requestReplCAMMatchVec.map(matches => PriorityEncoderOH(matches)))
-  val dirWbReplCAMIndexVec = VecInit(requestReplCAMMatchVec.map(matches => PriorityEncoder(matches)))
+  val dirWbReplCAMIndexVec = VecInit(requestReplCAMMatchVec.map(matches => oneHotToIndex(matches, nMSHR)))
+  if (useRRIPSram) {
+    for (matches <- requestReplCAMMatchVec) {
+      assert(PopCount(matches) <= 1.U, "RRIP CAM set match is not unique")
+    }
+  }
   // Candidate decode precedes the winner so final-commit readiness can gate the
   // DirWb grant without a combinational path from the grant back to itself.
-  // The one-hot row is the same priority-selected entry as the binary index;
-  // ownerCount==1 is evaluated per row instead of after a dynamic binary read.
-  val dirWbFinalVec = if (useRRIPSram) {
-    val replCAMOwnerOneBits = VecInit(replCAM.get.map(_.ownerCount === 1.U)).asUInt
+  // Registered one-hot CAM handles avoid a binary dynamic-row read or a
+  // 32-way equality decoder in final-owner and commit-safety control.
+  val dirWbOwnerRowOHVec = if (useRRIPSram) {
     VecInit(io.toDir.indices.map { i =>
-      dirWbUnlockVec(i) &&
-        (requestReplCAMSelOHVec(i) & replCAMOwnerOneBits).orR
+      val lock = effectiveLockTable(i)
+      VecInit((0 until nMSHR).map { rowIndex =>
+        lock.camOH(rowIndex) && replCAM.get(rowIndex).valid &&
+          replCAM.get(rowIndex).set === requestSet(io.toDir(i))
+      }).asUInt
+    })
+  } else {
+    VecInit(Seq.fill(nMSHR)(0.U(nMSHR.W)))
+  }
+  // A retained owner remains associated with its registered CAM row even while
+  // a same-slot hit-hold lock is the valid lock-table reservation.
+  val derivedOwnerMaskVec = if (useRRIPSram) {
+    VecInit(replCAM.get.indices.map { rowIndex =>
+      val rowOwnerMatches = VecInit(effectiveLockTable.map { lock =>
+        lock.refillOwned && lock.camOH(rowIndex)
+      })
+      VecInit((0 until ways).map { way =>
+        balancedOr(effectiveLockTable.indices.map { lockIndex =>
+          rowOwnerMatches(lockIndex) && effectiveLockTable(lockIndex).wayOH(way)
+        })
+      }).asUInt
+    })
+  } else {
+    VecInit(Seq.fill(nMSHR)(0.U(ways.W)))
+  }
+  val dirWbFinalVec = if (useRRIPSram) {
+    val replCAMOwnerOneBits = VecInit(derivedOwnerMaskVec.map { mask =>
+      mask =/= 0.U && (mask & (mask - 1.U)) === 0.U
+    }).asUInt
+    VecInit(io.toDir.indices.map { i =>
+      dirWbUnlockVec(i) && (dirWbOwnerRowOHVec(i) & replCAMOwnerOneBits).orR
     })
   } else {
     VecInit(Seq.fill(nMSHR)(false.B))
@@ -642,34 +967,49 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val rawAnyReplRd = replRdVec.asUInt.orR
   val rawAnyDirWb  = dirWbVec.asUInt.orR
   val rawAnyDirRd  = dirRdVec.asUInt.orR
-  val anyReplRd = rawAnyReplRd && !initActive
+  val anyReplRd = Wire(Bool())
   val anyDirWb  = rawAnyDirWb && !initActive
   val anyDirRd  = rawAnyDirRd && !initActive
   val anyLevel2 = anyDirWb || anyDirRd
   val anyNormal = anyReplRd || anyLevel2
   val relVec = VecInit(io.toDir.map(_.DirRel))
   val anyRel = relVec.asUInt.orR && !initActive && useRRIPRelease.B
+  val dirRelClassPending = if (earlyDirRelQueueRelease) anyRel || relQAllocated.orR else anyRel
+  val dirRelThrottleLimit = p(L2DirectoryDirRelThrottleLimitKey)
+  require(dirRelThrottleLimit >= 0)
+  val dirRelThrottleCount = if (dirRelThrottleLimit > 0) {
+    Some(RegInit(0.U(log2Ceil(dirRelThrottleLimit + 1).W)))
+  } else {
+    None
+  }
+  val dirRelThrottleActive = if (dirRelThrottleLimit > 0 && paramL2.dirRelArbitration == "dirrel-high") {
+    dirRelThrottleCount.get >= dirRelThrottleLimit.U && anyNormal
+  } else {
+    false.B
+  }
   val lastGrantWasRel = if (paramL2.dirRelArbitration == "rr") {
     Some(RegInit(false.B))
   } else {
     None
   }
   val dirRelClassWins = paramL2.dirRelArbitration match {
-    case "dirrel-high" => anyRel
-    case "rr"          => anyRel && (!anyNormal || !lastGrantWasRel.get)
+    case "dirrel-high" => dirRelClassPending && !dirRelThrottleActive
+    case "rr"          => dirRelClassPending && (!anyNormal || !lastGrantWasRel.get)
     case _             => false.B
   }
   val dirRelClassBlock = if (paramL2.dirRelArbitration == "dirrel-low") {
     false.B
   } else {
-    relActive || dirRelClassWins
+    relAnyActive || dirRelClassWins
   }
-  val dirRelWinningBlock = dirRelClassBlock && !relActive && dirRelClassWins
-  val dirRelInflightBlock = dirRelClassBlock && relActive
+  val dirRelWinningBlock = dirRelClassBlock && !relAnyActive && dirRelClassWins
+  val dirRelInflightBlock = dirRelClassBlock && relAnyActive
 
   // Replacement-read and pipeline hazards are driven after S2/S3/S4 exist.
   val replStall = Wire(Bool())
   val pipelineBusy = WireDefault(false.B)
+  val normalOriginInFlight = WireDefault(false.B)
+  val relAdmissionRetire = WireDefault(false.B)
 
   // starvation counters for Level-2 groups
   val ageWb = RegInit(0.U(4.W))
@@ -678,21 +1018,26 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val rdStarved  = anyDirRd && (ageRd === MAX_AGE)
   val anyStarved = wbStarved || rdStarved
 
-  val wbWinsAge = anyDirWb && (!anyDirRd || (ageWb >= ageRd))
+  val dirWbWaitAge = RegInit(VecInit(Seq.fill(nMSHR)(0.U(4.W))))
+  val dirWbExpiredVec = VecInit(io.toDir.indices.map { i =>
+    io.toDir(i).DirWb && dirWbWaitAge(i) >= 8.U
+  })
+  val anyDirWbExpired = dirWbExpiredVec.asUInt.orR
+  val dirWbUseExpired = anyDirRd && anyDirWbExpired && !anyStarved
+  val wbWinsReadEscape = anyDirWb && (!anyDirRd || anyDirWbExpired)
   val level2WinIsWb = anyLevel2 && Mux(anyStarved,
     Mux(wbStarved && rdStarved, ageWb >= ageRd, wbStarved),
-    wbWinsAge)
+    wbWinsReadEscape)
 
   // ReplRd preempts Level-2 unless starved or blocked by a replacement/CAM hazard.
   // CAM commit eligibility never stalls normal Directory operations.
   val replRdWins = anyReplRd && !anyStarved && !replStall && !readWriteHazard
 
-  // round-robin pointers
-  val rrReplRd = RegInit(0.U(idxW.W))
-  val rrDirWb  = RegInit(0.U(idxW.W))
-  val rrDirRd  = RegInit(0.U(idxW.W))
+  val rrReplRdUpper = RegInit(((BigInt(1) << nMSHR) - 2).U(nMSHR.W))
+  val rrDirWbUpper = RegInit(((BigInt(1) << nMSHR) - 2).U(nMSHR.W))
+  val rrDirRdUpper = RegInit(((BigInt(1) << nMSHR) - 2).U(nMSHR.W))
 
-  import L2Directory.{hierarchicalRoundRobinOneHot, roundRobinOneHot}
+  import L2Directory.{hierarchicalRoundRobinOneHot, thermometerRoundRobinOneHot, thermometerUpperNext}
 
   def oneHotToIndex(oneHot: UInt, n: Int): UInt = {
     val w = log2Ceil(n)
@@ -710,12 +1055,28 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     }).asUInt
   }
 
-  val winReplRdOH = roundRobinOneHot(rrReplRd, replRdVec.asUInt, nMSHR)
-  val winDirWbOH = roundRobinOneHot(rrDirWb, dirWbVec.asUInt, nMSHR)
-  val winDirRdOH = roundRobinOneHot(rrDirRd, dirRdVec.asUInt, nMSHR)
+  val rawWinReplRdOH = Wire(UInt(nMSHR.W))
+  val winReplRdOH = replPipeBOH
+  val winDirWbExpiredOH = thermometerRoundRobinOneHot(rrDirWbUpper, dirWbExpiredVec.asUInt, nMSHR)
+  val winDirWbRegularOH = thermometerRoundRobinOneHot(rrDirWbUpper, dirWbVec.asUInt, nMSHR)
+  val winDirWbOH = Mux(dirWbUseExpired, winDirWbExpiredOH, winDirWbRegularOH)
+  val winDirRdOH = thermometerRoundRobinOneHot(rrDirRdUpper, dirRdVec.asUInt, nMSHR)
   val winReplRd = oneHotToIndex(winReplRdOH, nMSHR)
   val winDirWb = oneHotToIndex(winDirWbOH, nMSHR)
   val winDirRd = oneHotToIndex(winDirRdOH, nMSHR)
+  val replPipeBLiveRepl = balancedOr(io.toDir.indices.map { i =>
+    replPipeBOH(i) && replRdVec(i)
+  })
+  val replPipeBSetLive = balancedOneHotMux(
+    replPipeBOH,
+    io.toDir.toSeq.map(requestSet)
+  ) === replPipeBSet
+  val replPipeBLive = replPipeBValid && replPipeBLiveRepl
+  val replPipeBLaunchConflict = replPipeBLive && readLaunchValid_s1 &&
+    readLaunchReplCAMAlloc_s1 && readLaunchSet_s1 === replPipeBSet
+  val replPipeBEligible = replPipeBLive && !replPipeBLaunchConflict
+  val replPipeBInvalidate = replPipeBValid && (!replPipeBLive || replPipeBLaunchConflict)
+  anyReplRd := replPipeBEligible && !initActive
   val dirWbSelectedFinal = balancedOr(io.toDir.indices.map { i =>
     winDirWbOH(i) && dirWbFinalVec(i)
   })
@@ -726,12 +1087,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // A request admitted during a registered write cycle reaches the array in the
   // following cycle. Normal traffic can be pipelined without a blanket
   // writeLaunchPending admission bubble; current-cycle backing hazards still apply.
+  val relQEarlyReplBlock = balancedOr(io.toDir.indices.map(i => winReplRdOH(i) && relQEarlyNormalBlockVec(i)))
+  val relQEarlyWbBlock = balancedOr(io.toDir.indices.map(i => winDirWbOH(i) && relQEarlyNormalBlockVec(i)))
+  val relQEarlyRdBlock = balancedOr(io.toDir.indices.map(i => winDirRdOH(i) && relQEarlyNormalBlockVec(i)))
+  val relQEarlyNormalBlock = (anyReplRd && relQEarlyReplBlock) ||
+    (anyDirWb && relQEarlyWbBlock) || (anyDirRd && relQEarlyRdBlock)
   val normalReplRdGrantable = replRdWins && anyReplRd
-  val normalDirWbGrantable = !dirWbCommitBlocked && !replRdWins && anyLevel2 && level2WinIsWb && anyDirWb
+  val normalDirWbGrantable = !dirWbCommitBlocked && !replRdWins && anyLevel2 && level2WinIsWb && anyDirWb &&
+    !relQEarlyWbBlock
   // Full-FF DirRd must also observe every older S4 full-row update. SRAM
   // backends retain their existing CAM/direct interlocks instead of this stall.
   val normalDirRdGrantable = !replRdWins && anyLevel2 && !level2WinIsWb && anyDirRd &&
-    (useRRIPSram.B || !replStall) && !readWriteHazard
+    (useRRIPSram.B || !replStall) && !readWriteHazard && !relQEarlyRdBlock
   val grantReplRd = !dirRelClassBlock && normalReplRdGrantable
   val grantDirWb  = !dirRelClassBlock && normalDirWbGrantable
   val grantDirRd  = !dirRelClassBlock && normalDirRdGrantable
@@ -749,21 +1116,79 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val replRdBlockDirRel = replRdBlockDirRelWinning || replRdBlockDirRelInflight
   val normalBlockDirRel = dirRdBlockDirRel || dirWbBlockDirRel || replRdBlockDirRel
 
+  val anyNormalReadGrantable = normalReplRdGrantable || normalDirRdGrantable
+  val anyNormalGrantable = anyNormalReadGrantable || normalDirWbGrantable
   val winIdx   = Mux(grantReplRd, winReplRd, Mux(grantDirWb, winDirWb, winDirRd))
   val winOH = Mux(grantReplRd, winReplRdOH, Mux(grantDirWb, winDirWbOH, winDirRdOH))
   // Read snapshots do not consume a DirWb winner. Keeping that commit/grant
   // cone out of the snapshot selection preserves every valid read's identity.
-  val readSnapshotWinOH = Mux(grantReplRd, winReplRdOH, winDirRdOH)
-  val anyGrant = grantReplRd || grantDirWb || grantDirRd
+  val readSnapshotWinOH = Mux(replRdWins, winReplRdOH, winDirRdOH)
+  val anyGrant = !dirRelClassBlock && anyNormalGrantable
   val winReq   = io.toDir(winIdx)
 
-  when(grantReplRd) { rrReplRd := winReplRd }
-  when(grantDirWb)  { rrDirWb  := winDirWb  }
-  when(grantDirRd)  { rrDirRd  := winDirRd  }
+  val replPipeALive = replPipeAValid && balancedOr(io.toDir.indices.map { i =>
+    replPipeAOH(i) && replRdVec(i)
+  })
+  val replPipeANextBlock = balancedOr(io.toDir.indices.map { i =>
+    replPipeAOH(i) && replPipeNextOlderBlockVec(i)
+  })
+  val replPipeAEarlyBlock = balancedOr(io.toDir.indices.map { i =>
+    replPipeAOH(i) && relQEarlyNormalBlockVec(i)
+  })
+  val replPipeASet = balancedOneHotMux(replPipeAOH, io.toDir.toSeq.map(requestSet))
+  val requestReplCAMHitVec = VecInit(io.toDir.map { req =>
+    replCAMMatch(requestSet(req)).orR
+  })
+  val replPipeACAMHit = balancedOr(io.toDir.indices.map { i =>
+    replPipeAOH(i) && requestReplCAMHitVec(i)
+  })
+  val replPipeACAMIndex = balancedOneHotMux(replPipeAOH, dirWbReplCAMIndexVec.toSeq)
+  val replPipeBSlotFree = !replPipeBValid || replPipeBInvalidate || grantReplRd
+  val replPipeBAccept = replPipeAValid && replPipeALive && !replPipeANextBlock &&
+    !replPipeAEarlyBlock && replPipeBSlotFree && !replPipeBInvalidate
+  val replPipeASlotFree = !replPipeAValid || !replPipeALive || replPipeBAccept || replPipeBInvalidate
+  val replPipeExclude = VecInit(io.toDir.indices.map { i =>
+    (replPipeBEligible && replPipeBOH(i)) || (replPipeBAccept && replPipeAOH(i))
+  }).asUInt
+  val replPipeRawMask = replRdVec.asUInt & ~replPipeExclude
+  rawWinReplRdOH := thermometerRoundRobinOneHot(rrReplRdUpper, replPipeRawMask, nMSHR)
+  val replPipeACapture = replPipeASlotFree && replPipeRawMask.orR
+
+  when(replPipeBSlotFree) {
+    replPipeBValid := replPipeBAccept
+    when(replPipeBAccept) {
+      replPipeBOH := replPipeAOH
+      replPipeBSet := replPipeASet
+      replPipeBCAMHit := replPipeACAMHit
+      replPipeBCAMIndex := replPipeACAMIndex
+    }
+  }
+  when(replPipeASlotFree) {
+    replPipeAValid := replPipeACapture
+    when(replPipeACapture) {
+      replPipeAOH := rawWinReplRdOH
+    }
+  }
+
+  when(grantReplRd) {
+    assert(replPipeBSetLive, "Directory: prepared ReplRd PADDR set changed before grant")
+    assert(!replCAMReadBlocked(winReq), "Directory: pipelined ReplRd crossed an allocation hazard")
+    assert(!relQEarlyReplBlock, "Directory: pipelined ReplRd crossed the DirRel early-order guard")
+  }
+  when(grantReplRd) { rrReplRdUpper := L2Directory.thermometerUpperNextGrouped(winReplRdOH) }
+  when(grantDirWb)  { rrDirWbUpper := thermometerUpperNext(winDirWbOH) }
+  when(grantDirRd)  { rrDirRdUpper := thermometerUpperNext(winDirRdOH) }
 
   def incrCapped(x: UInt, cond: Bool): UInt = Mux(cond && (x < MAX_AGE), x + 1.U, x)
   ageWb := Mux(grantDirWb, 0.U, incrCapped(ageWb, anyDirWb))
   ageRd := Mux(grantDirRd, 0.U, incrCapped(ageRd, anyDirRd))
+  for (i <- 0 until nMSHR) {
+    when (!io.toDir(i).DirWb || (grantDirWb && winDirWbOH(i))) {
+      dirWbWaitAge(i) := 0.U
+    }.elsewhen (dirWbWaitAge(i) < MAX_AGE) {
+      dirWbWaitAge(i) := dirWbWaitAge(i) + 1.U
+    }
+  }
 
   // enableRRIPReleaseUpdate gates the DirRel request path for DRRIP/SRRIP when
   // the raw feature switch is enabled; BRRIP/PLRU omit the path in every module.
@@ -772,34 +1197,84 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // priority, and rr alternates the class turn when both classes are pending.
   // The normal group's internal ReplRd > DirRd/DirWb policy is unchanged.
   //
-  // Every DirRel grant requires an idle normal pipeline. In dirrel-low, a
-  // final-owner DirWb remains ungranted during relActive so its commit cannot
-  // intersect the accepted R/W turn. With dirRelSingleCycle=false, R captures
-  // the accepted request and relActive
+  // Every DirRel grant requires an idle normal pipeline. Full-SRAM two-cycle
+  // mode may instead accept a second R while DirRel-owned origin traffic is in
+  // flight. In dirrel-low, a final-owner DirWb remains ungranted during relActive
+  // so its commit cannot intersect the accepted R/W turn. With
+  // dirRelSingleCycle=false, R captures the accepted request and relActive
   // reserves the following W turn. R reads origin only when a full-SRAM set is
-  // not CAM-resident; mixed mode reads originFF directly. W commits RRPV, origin,
-  // and the metadata prefetch clear after same-set/CAM/port hazards have cleared,
-  // then acknowledges the request. No Tag/Meta read is allowed in either phase.
+  // not CAM-resident; mixed mode reads originFF directly. Only the oldest entry
+  // commits RRPV, origin, and the metadata prefetch clear after
+  // same-set/CAM/port hazards have cleared. W-only mode acknowledges here;
+  // early queue mode has already acknowledged insertion. No Tag/Meta read is
+  // allowed in either phase.
   //
   // Single-cycle mode is available only with RRIP SRAM and origin FF. It commits
   // and acknowledges from the current request at dirRelGrant without relActive,
   // but retains the idle-pipeline, RRIP/meta-port, and write-hazard guards. It
   // removes the separate R/W occupancy, not arbitration protection.
-  // DirRel never allocates a CAM entry or increments ownerCount in either mode.
+  // DirRel never allocates a CAM entry or acquires refill ownership in either mode.
   val dirRelGrant = WireDefault(false.B)
   val dirRelWinOH = WireDefault(0.U(nMSHR.W))
   val dirRelPath = if (useRRIPRelease) {
-    val rrRel  = RegInit(0.U(idxW.W))
-    val winRelOH = hierarchicalRoundRobinOneHot(rrRel, relVec.asUInt, nMSHR)
-    val winRel = oneHotToIndex(winRelOH, nMSHR)
-    dirRelWinOH := winRelOH
-    when(dirRelGrant) { rrRel := winRel }
-    Some((anyRel, io.toDir(winRel)))
+    if (useDirRelQueue) {
+      val queueReq = WireDefault(0.U.asTypeOf(new L2Directory.PathToDirectory))
+      queueReq.TSHRID := relQSelected.get.tshr
+      queueReq.PADDR := Cat(relQSelected.get.set, 0.U(offsetBits.W))
+      queueReq.WAY := relQSelected.get.way
+      queueReq.RRIP_LOCAL_VALID := relQSelected.get.localValid
+      queueReq.META.prefetch := relQSelected.get.prefetch
+      queueReq.DirRel := true.B
+      Some((relQWaiting.orR, queueReq))
+    } else {
+      val rrRel  = RegInit(0.U(idxW.W))
+      val winRelOH = hierarchicalRoundRobinOneHot(rrRel, relVec.asUInt, nMSHR)
+      val winRel = oneHotToIndex(winRelOH, nMSHR)
+      dirRelWinOH := winRelOH
+      when(dirRelGrant) { rrRel := winRel }
+      Some((anyRel, io.toDir(winRel)))
+    }
   } else {
     None
   }
-  dirRelGrant := dirRelPath.map(_._1).getOrElse(false.B) && useRRIPRelease.B &&
-    !relActive && !anyGrant && !pipelineBusy && !writeLaunchPending
+  val relAdmissionBusy = readLaunchValid_s1 || normalOriginInFlight || writePending_s4 ||
+    writeLaunchPending || s2_valid || s3_valid || s4_valid
+  val relSecondAdmission = twoEntryDirRel.B && relActive && !rel2Active && !relAdmissionRetire
+  val relAdmissionBlocked = if (twoEntryDirRel) {
+    Mux(relActive, relAdmissionBusy, pipelineBusy)
+  } else {
+    pipelineBusy
+  }
+  val dirRelCandidateTshr = dirRelPath.map(_._2.TSHRID).getOrElse(0.U(mshrIndexWidth.W))
+  val dirRelAlreadyQueued = if (useDirRelQueue) {
+    false.B
+  } else {
+    (relActive && dirRelCandidateTshr === relTshr) ||
+      (rel2Active && dirRelCandidateTshr === rel2Tshr.getOrElse(0.U(mshrIndexWidth.W)))
+  }
+  val activeNormalGrantBlock = if (paramL2.dirRelArbitration == "dirrel-low") anyGrant else false.B
+  val dirRelRequestReady = dirRelPath.map(_._1).getOrElse(false.B) && useRRIPRelease.B &&
+    !dirRelAlreadyQueued && !writeLaunchPending && !dirRelThrottleActive
+  val (dirRelGrantSecond, dirRelGrantFirst) = if (twoEntryDirRel) {
+    val first = WireDefault(false.B).suggestName("dirRelGrantFirst")
+    val second = WireDefault(false.B).suggestName("dirRelGrantSecond")
+    first := dirRelRequestReady && !relActive && !anyGrant && !pipelineBusy
+    second := dirRelRequestReady && relActive && !rel2Active && !relAdmissionRetire &&
+      !activeNormalGrantBlock && !relAdmissionBusy
+    dirRelGrant := first || second
+    (second, first)
+  } else {
+    dirRelGrant := dirRelRequestReady && (!relActive || relSecondAdmission) && !anyGrant &&
+      !relAdmissionBlocked
+    (dirRelGrant && relActive, dirRelGrant && !relActive)
+  }
+  if (dirRelThrottleLimit > 0) {
+    when (!dirRelClassPending || anyGrant) {
+      dirRelThrottleCount.get := 0.U
+    }.elsewhen (dirRelGrant && dirRelThrottleCount.get < dirRelThrottleLimit.U) {
+      dirRelThrottleCount.get := dirRelThrottleCount.get + 1.U
+    }
+  }
   if (paramL2.dirRelArbitration == "rr") {
     when(dirRelGrant) { lastGrantWasRel.get := true.B }
     when(anyGrant) { lastGrantWasRel.get := false.B }
@@ -812,69 +1287,111 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val isReplRd = grantReplRd
   val isDirRd  = grantDirRd
   val isDirWb  = grantDirWb
-  val isRead   = isReplRd || isDirRd
+  val isRead   = !dirRelClassBlock && anyNormalReadGrantable
 
   val reqSet = balancedOneHotMux(
     winOH,
     io.toDir.toSeq.map(req => requestSet(req))
   )
-  val reqTag = winReq.PADDR(paramL2.physicalAddrWidth - 1, offsetBits + setBits)
+  val readReqSet = balancedOneHotMux(
+    readSnapshotWinOH,
+    io.toDir.toSeq.map(req => requestSet(req))
+  )
+  val readReqTshr = balancedOneHotMux(
+    readSnapshotWinOH,
+    io.toDir.toSeq.map(_.TSHRID)
+  )
+  val readReqTag = balancedOneHotMux(
+    readSnapshotWinOH,
+    io.toDir.toSeq.map(req => req.PADDR(paramL2.physicalAddrWidth - 1, offsetBits + setBits))
+  )
   val dirWbTag = balancedOneHotMux(
     winDirWbOH,
     io.toDir.toSeq.map(req => req.PADDR(paramL2.physicalAddrWidth - 1, offsetBits + setBits))
   )
 
-  // Only a ReplRd CAM miss allocates an entry. S1 establishes valid/set and a
-  // zero ownerCount; the allocating request still takes the backing read at S2
+  // Only a ReplRd CAM miss allocates an entry. S1 establishes valid/set; the
+  // allocating request still takes the backing read at S2
   // because its registered s2_replCAMHit is false. Younger same-set DirRds may
   // encounter the valid entry before that allocation reaches S4, so the older
   // allocating S4 forwards its completed row into younger S3 and S2 stages. Same-set
   // ReplRd requests instead remain blocked until the allocation's lock outcome
   // is visible. CAM-full and duplicate-set allocation are assertions, not stalls.
-  val requestReplCAMHitVec = VecInit(io.toDir.map { req =>
-    replCAMMatch(requestSet(req)).orR
-  })
-  // Reuse the per-requester CAM index and prepare each complete row before the
-  // winner is known. After arbitration, balanced one-hot selection replaces a
-  // selected-set CAM comparison, priority encoder, and dynamic row read.
+  // ReplRd uses the registered B row handle. DirRd retains the per-requester
+  // combinational CAM index so its launch latency is unchanged.
   val requestReplCAMReplVec = VecInit(io.toDir.indices.map { i =>
     if (useRRIPSram) replCAM.get(dirWbReplCAMIndexVec(i)).repl else 0.U(replBits.W)
   })
   val requestReplCAMOriginVec = VecInit(io.toDir.indices.map { i =>
     if (useRRIPSram && useOriginSram) replCAM.get(dirWbReplCAMIndexVec(i)).origin.get else 0.U(ways.W)
   })
-  val s1ReplCAMHit = balancedOr(io.toDir.indices.map { i =>
-    readSnapshotWinOH(i) && requestReplCAMHitVec(i)
+  val s1ReplRdCAMHit = if (useRRIPSram) {
+    replPipeBCAMHit && replCAM.get(replPipeBCAMIndex).valid &&
+      replCAM.get(replPipeBCAMIndex).set === replPipeBSet
+  } else {
+    false.B
+  }
+  val s1DirRdCAMHit = balancedOr(io.toDir.indices.map { i =>
+    winDirRdOH(i) && requestReplCAMHitVec(i)
   })
-  val s1ReplCAMIndex = balancedOneHotMux(readSnapshotWinOH, dirWbReplCAMIndexVec.toSeq)
-  val s1ReplCAMAlloc = isReplRd && useRRIPSram.B && !s1ReplCAMHit
-  val s1ReplCAMIndexOrAlloc = Mux(s1ReplCAMHit, s1ReplCAMIndex, replCAMFreeIndex)
+  val s1ReplRdCAMIndex = replPipeBCAMIndex
+  val s1DirRdCAMIndex = balancedOneHotMux(winDirRdOH, dirWbReplCAMIndexVec.toSeq)
+  val s1ReplCAMHit = Mux(replRdWins, s1ReplRdCAMHit, s1DirRdCAMHit)
+  val s1ReplCAMAlloc = isReplRd && useRRIPSram.B && !s1ReplRdCAMHit
   if (useRRIPSram) {
     when (s1ReplCAMAlloc) {
       assert(!replCAMFull, "RRIP CAM full on a new ReplRd set allocation")
       assert(!replCAMMatch(reqSet).orR, "duplicate RRIP CAM set allocation")
       replCAM.get(replCAMFreeIndex).valid := true.B
       replCAM.get(replCAMFreeIndex).set := reqSet
-      replCAM.get(replCAMFreeIndex).ownerCount := 0.U
     }
   }
 
-  val dirRelSet = balancedOneHotMux(
-    dirRelWinOH,
-    io.toDir.toSeq.map(req => requestSet(req))
-  )
-  val dirRelReplCAMHit = balancedOr(io.toDir.indices.map { i =>
-    dirRelWinOH(i) && requestReplCAMHitVec(i)
-  })
-  val relNeedsOrigin = dirRelGrant && !dirRelReplCAMHit && useOriginSram.B
+  val dirRelSet = if (useDirRelQueue) {
+    relQSelected.get.set
+  } else {
+    balancedOneHotMux(
+      dirRelWinOH,
+      io.toDir.toSeq.map(req => requestSet(req))
+    )
+  }
+  val dirRelCAMIndex = if (useDirRelQueue) {
+    relQSelected.get.camIndex
+  } else {
+    balancedOneHotMux(dirRelWinOH, dirWbReplCAMIndexVec.toSeq)
+  }
+  val dirRelReplCAMHit = if (useDirRelQueue) {
+    relQSelected.get.camHit
+  } else {
+    balancedOr(io.toDir.indices.map { i =>
+      dirRelWinOH(i) && requestReplCAMHitVec(i)
+    })
+  }
+  val normalOriginRead = isRead && (useOriginSram.B || !s1ReplCAMHit)
+  val registeredRelOrigin = useOriginSram && !paramL2.dirRelSingleCycle
+  val rel2SameSetConflict = twoEntryDirRel.B && rel2Active && relActive && rel2Set.getOrElse(0.U(setBits.W)) === relSet
+  val relHeadNeedsOrigin = relActive && !relReplCAMHit && !relOriginReadIssued.getOrElse(false.B)
+  val relSecondNeedsOrigin = twoEntryDirRel.B && rel2Active && !rel2ReplCAMHit.getOrElse(false.B) &&
+    !rel2OriginReadIssued.getOrElse(false.B) && !rel2SameSetConflict
+  val relOriginDemand = if (registeredRelOrigin) {
+    relHeadNeedsOrigin || relSecondNeedsOrigin
+  } else {
+    dirRelGrant && !dirRelReplCAMHit && useOriginSram.B
+  }
+  val relNeedsOrigin = relOriginDemand && !normalOriginRead
+  val relOriginSecond = registeredRelOrigin.B && !relHeadNeedsOrigin && relSecondNeedsOrigin
 
   readLaunchValid_s1 := isRead
   readLaunchIsRepl_s1 := isReplRd
   readLaunchIsDirRd_s1 := isDirRd
-  readLaunchSet_s1 := reqSet
-  readLaunchReplCAMUse_s1 := s1ReplCAMHit || s1ReplCAMAlloc
-  readLaunchReplCAMAlloc_s1 := s1ReplCAMAlloc
-  readLaunchReplCAMIndex_s1 := s1ReplCAMIndexOrAlloc
+  readLaunchSet_s1 := readReqSet
+  readLaunchReplCAMHit_s1 := Mux(readLaunchIsRepl_s1,
+    readLaunchReplCAMHitLane_s1, readLaunchDirCAMHitLane_s1)
+  readLaunchReplCAMUse_s1 := Mux(readLaunchIsRepl_s1,
+    readLaunchReplCAMUseLane_s1, readLaunchDirCAMUseLane_s1)
+  readLaunchReplCAMAlloc_s1 := readLaunchIsRepl_s1 && readLaunchReplCAMAllocLane_s1
+  readLaunchReplCAMIndex_s1 := Mux(readLaunchIsRepl_s1,
+    readLaunchReplCAMIndexLane_s1, readLaunchDirCAMIndexLane_s1)
 
   val tagReadData_s2 = tagArray.io.r(readLaunchValid_s1, readLaunchSet_s1).resp.data
   val metaReadData_s2 = metaArray.io.r(readLaunchValid_s1, readLaunchSet_s1).resp.data
@@ -884,22 +1401,65 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     dirReadData_s2(w).meta := metaReadData_s2(w)
   }
 
-  val s1ReplCAMRepl = balancedOneHotMux(readSnapshotWinOH, requestReplCAMReplVec.toSeq)
-  val s1ReplCAMOrigin = balancedOneHotMux(readSnapshotWinOH, requestReplCAMOriginVec.toSeq)
+  val s1ReplRdCAMRepl = if (useRRIPSram) replCAM.get(replPipeBCAMIndex).repl else 0.U(replBits.W)
+  val s1DirRdCAMRepl = balancedOneHotMux(winDirRdOH, requestReplCAMReplVec.toSeq)
+  val s1ReplRdCAMOrigin = if (useRRIPSram && useOriginSram) {
+    replCAM.get(replPipeBCAMIndex).origin.get
+  } else {
+    0.U(ways.W)
+  }
+  val s1DirRdCAMOrigin = balancedOneHotMux(winDirRdOH, requestReplCAMOriginVec.toSeq)
+  val s1ReplCAMRepl = Mux(replRdWins, s1ReplRdCAMRepl, s1DirRdCAMRepl)
+  val s1ReplCAMOrigin = Mux(replRdWins, s1ReplRdCAMOrigin, s1DirRdCAMOrigin)
   val replState_s1 = Mux(s1ReplCAMHit, s1ReplCAMRepl,
     replFF.map(_(reqSet)).getOrElse(0.U(replBits.W)))
   val originState_s1 = Mux(s1ReplCAMHit && useOriginSram.B, s1ReplCAMOrigin,
     originFF.map(_(reqSet)).getOrElse(0.U(ways.W)))
+
+  readLaunchReplCAMHitLane_s1 := s1ReplRdCAMHit
+  readLaunchDirCAMHitLane_s1 := s1DirRdCAMHit
+  readLaunchReplCAMUseLane_s1 := s1ReplRdCAMHit ||
+    (rawAnyReplRd && useRRIPSram.B && !s1ReplRdCAMHit)
+  readLaunchDirCAMUseLane_s1 := s1DirRdCAMHit
+  readLaunchReplCAMAllocLane_s1 := rawAnyReplRd && useRRIPSram.B && !s1ReplRdCAMHit
+  readLaunchReplCAMIndexLane_s1 := Mux(s1ReplRdCAMHit, s1ReplRdCAMIndex, replCAMFreeIndex)
+  readLaunchDirCAMIndexLane_s1 := Mux(s1DirRdCAMHit, s1DirRdCAMIndex, replCAMFreeIndex)
+  readLaunchReplCAMReplLane_s1 := Mux(s1ReplRdCAMHit, s1ReplRdCAMRepl, 0.U(replBits.W))
+  readLaunchDirCAMReplLane_s1 := Mux(s1DirRdCAMHit, s1DirRdCAMRepl, 0.U(replBits.W))
+  readLaunchReplCAMOriginLane_s1 := Mux(s1ReplRdCAMHit && useOriginSram.B,
+    s1ReplRdCAMOrigin, 0.U(ways.W))
+  readLaunchDirCAMOriginLane_s1 := Mux(s1DirRdCAMHit && useOriginSram.B,
+    s1DirRdCAMOrigin, 0.U(ways.W))
+  readLaunchReplNeedReplSRAM_s1 := rawAnyReplRd && !s1ReplRdCAMHit
+  readLaunchDirNeedReplSRAM_s1 := rawAnyDirRd && !s1DirRdCAMHit
+
   val replReadValidLaunch_s1 = RegInit(false.B)
-  replReadValidLaunch_s1 := isRead && !s1ReplCAMHit
+  replReadValidLaunch_s1 := readLaunchValid_s1 && Mux(readLaunchIsRepl_s1,
+    readLaunchReplNeedReplSRAM_s1, readLaunchDirNeedReplSRAM_s1)
   val replSramRead_s2 = replSRAM.map(_.io.r(replReadValidLaunch_s1, readLaunchSet_s1).resp.data.asUInt)
-  // The read set is significant only for a valid origin read. A CAM-hit DirRel
-  // launches no read, so its set need not wait for the CAM-hit decision.
-  val originReadSet = Mux(dirRelGrant, dirRelSet, reqSet)
+  // R4-D launches a full-SRAM DirRel read from its registered R state. A normal
+  // read retains origin-port priority; relNeedsOrigin is suppressed on that
+  // conflict and retried from the registered state on a later cycle.
+  val relOriginSet = if (registeredRelOrigin) {
+    Mux(relOriginSecond, rel2Set.getOrElse(0.U(setBits.W)), relSet)
+  } else {
+    dirRelSet
+  }
+  val originReadSet = Mux(relNeedsOrigin, relOriginSet, readReqSet)
   val originReadSetLaunch_s1 = RegInit(0.U(setBits.W))
   originReadSetLaunch_s1 := originReadSet
-  originReadValidLaunch_s1 := (isRead && !s1ReplCAMHit) || relNeedsOrigin
+  originReadValidLaunch_s1 := normalOriginRead || relOriginDemand
   originReadResponseValid_s1 := originReadValidLaunch_s1
+  val originReadRelLaunch_s1 = RegInit(false.B)
+  originReadRelLaunch_s1 := relNeedsOrigin
+  val originReadRelResponseValid_s1 = RegInit(false.B)
+  originReadRelResponseValid_s1 := originReadRelLaunch_s1
+  val originReadRelSecondLaunch_s1 = RegInit(false.B)
+  originReadRelSecondLaunch_s1 := relNeedsOrigin && relOriginSecond
+  val originReadRelSecondResponse_s1 = RegInit(false.B)
+  originReadRelSecondResponse_s1 := originReadRelSecondLaunch_s1
+  normalOriginInFlight := (originReadValidLaunch_s1 && !originReadRelLaunch_s1) ||
+    (originReadResponseValid_s1 && !originReadRelResponseValid_s1)
   val originSramRead_s2 = originSRAM.map(_.io.r(
     originReadValidLaunch_s1, originReadSetLaunch_s1).resp.data.asUInt)
 
@@ -909,15 +1469,23 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s2_valid := RegNext(isRead, false.B)
   val s2_isRepl = RegNext(isReplRd, false.B)
   val s2_isDirRd = RegNext(isDirRd, false.B)
-  val s2_tshr = RegNext(winReq.TSHRID, 0.U)
+  val s2_tshr = RegNext(readReqTshr, 0.U)
   s2_set := RegNext(reqSet, 0.U)
-  val s2_tag = RegNext(reqTag, 0.U)
-  val s2_repl_reg = RegNext(replState_s1, 0.U)
-  val s2_origin_reg = RegNext(originState_s1, 0.U)
-  val s2_replCAMHit = RegNext(s1ReplCAMHit, false.B)
-  val s2_replCAMUse = RegNext(s1ReplCAMHit || s1ReplCAMAlloc, false.B)
-  s2_replCAMAlloc := RegNext(s1ReplCAMAlloc, false.B)
-  val s2_replCAMIndex = RegNext(s1ReplCAMIndexOrAlloc, 0.U)
+  val s2_tag = RegNext(readReqTag, 0.U)
+  val s2_repl_reg = if (useRRIPSram) {
+    Mux(readLaunchIsRepl_s1, readLaunchReplCAMReplLane_s1, readLaunchDirCAMReplLane_s1)
+  } else {
+    RegNext(replState_s1, 0.U)
+  }
+  val s2_origin_reg = if (useOriginSram) {
+    Mux(readLaunchIsRepl_s1, readLaunchReplCAMOriginLane_s1, readLaunchDirCAMOriginLane_s1)
+  } else {
+    RegNext(originState_s1, 0.U)
+  }
+  val s2_replCAMHit = readLaunchReplCAMHit_s1
+  val s2_replCAMUse = readLaunchReplCAMUse_s1
+  s2_replCAMAlloc := readLaunchReplCAMAlloc_s1
+  val s2_replCAMIndex = readLaunchReplCAMIndex_s1
   val s2_forwardRepl = Wire(UInt(replBits.W))
   val s2_forwardOrigin = Wire(UInt(ways.W))
   val s2_repl = Mux(s2_replCAMHit, s2_forwardRepl, s2_repl_reg)
@@ -976,7 +1544,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   pipelineBusy := readLaunchValid_s1 || originReadValidLaunch_s1 || originReadResponseValid_s1 ||
     writePending_s4 || writeLaunchPending || s2_valid || s3_valid || s4_valid
 
-  when (dirRelGrant) {
+  when (dirRelGrantFirst) {
     if (!paramL2.dirRelSingleCycle) {
       relActive := true.B
     }
@@ -986,26 +1554,75 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     relLocalValid := dirRelReq.RRIP_LOCAL_VALID
     relPrefetch := dirRelReq.META.prefetch
     relReplCAMHit := dirRelReplCAMHit
+    relCAMIndex := dirRelCAMIndex
   }
-  val relReplCAMMatchNow = replCAMMatch(relSet)
-  val relReplCAMHitNow = relReplCAMMatchNow.orR
-  val relReplCAMIndexNow = PriorityEncoder(relReplCAMMatchNow)
-  val relSetConflict = (anyGrant && reqSet === relSet) ||
+  if (twoEntryDirRel) {
+    when (dirRelGrantSecond) {
+      rel2Valid.get := true.B
+      rel2Set.get := dirRelSet
+      rel2Way.get := dirRelReq.WAY(wayBits - 1, 0)
+      rel2Tshr.get := dirRelReq.TSHRID
+      rel2LocalValid.get := dirRelReq.RRIP_LOCAL_VALID
+      rel2Prefetch.get := dirRelReq.META.prefetch
+      rel2ReplCAMHit.get := dirRelReplCAMHit
+      rel2CAMIndex.get := dirRelCAMIndex
+      rel2OriginReadIssued.get := false.B
+      rel2OriginHoldValid.get := false.B
+    }
+  }
+  val relCurrentRow = if (useRRIPSram) {
+    replCAM.get(relCAMIndex)
+  } else {
+    0.U.asTypeOf(new L2Directory.ReplCAMEntry(replBits, useOriginSram))
+  }
+  val relReplCAMHitNow = relCurrentRow.valid && relCurrentRow.set === relSet
+  val relSetConflict = (activeNormalGrantBlock && reqSet === relSet) ||
     (readLaunchValid_s1 && readLaunchSet_s1 === relSet) ||
-    (originReadValidLaunch_s1 && originReadSetLaunch_s1 === relSet) ||
+    (originReadValidLaunch_s1 && !originReadRelLaunch_s1 && originReadSetLaunch_s1 === relSet) ||
     (s2_valid && s2_set === relSet) || (s3_valid && s3_set === relSet) ||
     (s4_valid && s4_set === relSet)
   val relReplCAMCommitConflict = relReplCAMHit && !relReplCAMHitNow
   val relConflict = relSetConflict || relReplCAMCommitConflict
+  val rel2SetValue = rel2Set.getOrElse(0.U(setBits.W))
+  val rel2NormalConflict = twoEntryDirRel.B && rel2Active && (
+    (activeNormalGrantBlock && reqSet === rel2SetValue) ||
+    (readLaunchValid_s1 && readLaunchSet_s1 === rel2SetValue) ||
+    (originReadValidLaunch_s1 && !originReadRelLaunch_s1 && originReadSetLaunch_s1 === rel2SetValue) ||
+    (s2_valid && s2_set === rel2SetValue) || (s3_valid && s3_set === rel2SetValue) ||
+    (s4_valid && s4_set === rel2SetValue))
+  val rel2CurrentRow = if (useRRIPSram) {
+    replCAM.get(rel2CAMIndex.getOrElse(0.U(idxW.W)))
+  } else {
+    0.U.asTypeOf(new L2Directory.ReplCAMEntry(replBits, useOriginSram))
+  }
+  val rel2CAMConflict = twoEntryDirRel.B && rel2Active && rel2ReplCAMHit.getOrElse(false.B) &&
+    !(rel2CurrentRow.valid && rel2CurrentRow.set === rel2SetValue)
+  val rel2Conflict = rel2SameSetConflict || rel2NormalConflict || rel2CAMConflict
+  val rel2PromotionConflict = rel2SameSetConflict || rel2CAMConflict
+  val rel2Promote = rel2Active && !rel2PromotionConflict
 
   // Low-priority mode lets normal traffic win and retries stale R attempts.
   // High/RR holds normal grants through W; this guard still prevents stale
   // same-set or CAM-lifecycle writes.
   when (relActive && relConflict) {
     relActive := false.B
+    if (twoEntryDirRel) {
+      rel2Valid.get := false.B
+      rel2OriginReadIssued.get := false.B
+      rel2OriginHoldValid.get := false.B
+    }
   }
-  val relWFire = relActive && !relConflict && !anyGrant && !pipelineBusy &&
+  if (twoEntryDirRel) {
+    when (rel2Active && rel2Conflict) {
+      rel2Valid.get := false.B
+      rel2OriginReadIssued.get := false.B
+      rel2OriginHoldValid.get := false.B
+    }
+  }
+  val relOriginDataReady = !useOriginSram.B || relReplCAMHit || relOriginHoldValid.getOrElse(false.B)
+  val relWFire = relActive && relOriginDataReady && !relConflict && !activeNormalGrantBlock && !pipelineBusy &&
     !replCAMCommitFire && !directBackingWen
+  relAdmissionRetire := relActive && (relConflict || relWFire)
   // Two-cycle mode commits at relWFire from the payload captured at R, including
   // the acceptance-time local-valid and prefetch bits. Single-cycle mode instead
   // consumes the current dirRelReq/dirRelSet wires at the grant edge. The shared
@@ -1017,18 +1634,42 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val relCommitLocalValid = if (paramL2.dirRelSingleCycle) dirRelReq.RRIP_LOCAL_VALID else relLocalValid
   val relCommitPrefetch = if (paramL2.dirRelSingleCycle) dirRelReq.META.prefetch else relPrefetch
 
-  // A full-SRAM R miss captures its origin row only when the registered read
-  // response is valid. A delayed W uses this per-request copy so an intervening
-  // dirrel-low read cannot replace the row before the RMW commit.
-  val relOriginHold = if (useOriginSram) Some(Reg(UInt(ways.W))) else None
-  val relOriginHoldValid = if (useOriginSram) Some(RegInit(false.B)) else None
+  // Each full-SRAM response updates only the entry named by its registered tag.
   if (useOriginSram) {
-    when (relActive && !relReplCAMHit && !relOriginHoldValid.get && originReadResponseValid_s1) {
+    val relOriginResponse = if (registeredRelOrigin) {
+      originReadRelResponseValid_s1 && !originReadRelSecondResponse_s1 && relOriginReadIssued.get
+    } else {
+      originReadResponseValid_s1
+    }
+    when (relNeedsOrigin) {
+      if (twoEntryDirRel) {
+        when (relOriginSecond) {
+          rel2OriginReadIssued.get := true.B
+        }.otherwise {
+          relOriginReadIssued.get := true.B
+        }
+      } else {
+        relOriginReadIssued.get := true.B
+      }
+    }
+    when (relActive && !relReplCAMHit && !relOriginHoldValid.get && !relConflict && relOriginResponse) {
       relOriginHold.get := originSramRead_s2.get
       relOriginHoldValid.get := true.B
     }
-    when (dirRelGrant || (relActive && relConflict) || dirRelCommitFire) {
+    if (twoEntryDirRel) {
+      when (rel2Active && !rel2ReplCAMHit.get && !rel2OriginHoldValid.get && !rel2Conflict &&
+          originReadRelResponseValid_s1 && originReadRelSecondResponse_s1 && rel2OriginReadIssued.get) {
+        rel2OriginHold.get := originSramRead_s2.get
+        rel2OriginHoldValid.get := true.B
+      }
+    }
+    when (dirRelGrantFirst || (relActive && relConflict) || dirRelCommitFire) {
+      relOriginReadIssued.get := false.B
       relOriginHoldValid.get := false.B
+    }
+    when (dirRelCommitFire && !paramL2.dirRelSingleCycle.B) {
+      assert(relReplCAMHit || relOriginHoldValid.get,
+        "Directory: DirRel W committed before its origin response was captured")
     }
   }
 
@@ -1038,7 +1679,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val dirRelRWait = anyRel && !relActive && !dirRelGrant
   val dirRelWWait = if (paramL2.dirRelSingleCycle) false.B else relActive && !relWFire
   val dirRelWait = dirRelRWait || dirRelWWait
-  val dirRelRetry = if (paramL2.dirRelSingleCycle) false.B else relActive && relConflict
+  val dirRelRetry = if (paramL2.dirRelSingleCycle) {
+    false.B
+  } else {
+    (relActive && relConflict) || (rel2Active && rel2Conflict)
+  }
   val dirRelRNormalBlock = dirRelRWait && anyGrant && !pipelineBusy
   val dirRelWNormalBlock = dirRelWWait && anyGrant && !relConflict && !pipelineBusy &&
     !replCAMCommitFire && !directBackingWen
@@ -1072,8 +1717,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val metaWriteValid = initActive || isDirWb || dirRelCommitFire
   val dirWriteEntry = Mux(initActive, initEntry, Mux(dirRelCommitFire, relMetaClear, wbEntry))
   val dirWriteSet = Mux(initActive, initSet, Mux(dirRelCommitFire, relCommitSet, reqSet))
+  val dirWbWayMask = balancedOneHotMux(
+    winDirWbOH,
+    io.toDir.toSeq.map(req => UIntToOH(req.WAY(wayBits - 1, 0), ways))
+  )
   val dirWriteWayMask = Mux(initActive, initWayMask,
-    Mux(dirRelCommitFire, UIntToOH(relCommitWay, ways), UIntToOH(winReq.WAY(wayBits - 1, 0), ways)))
+    Mux(dirRelCommitFire, UIntToOH(relCommitWay, ways), dirWbWayMask))
   val dirWriteMetaMask = Mux(initActive, initMetaMask.asUInt,
     Mux(dirRelCommitFire, relMetaMask.asUInt, wbMetaMask.asUInt))
 
@@ -1131,7 +1780,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val hitWay   = PriorityEncoder(hitVec)
   val blockRefillMask_s2 = Wire(UInt(ways.W))
   blockRefillMask_s2 := VecInit((0 until ways).map { w =>
-    VecInit(effectiveLockTable.map(e => e.valid && e.set === s2_set && e.way === w.U)).asUInt.orR
+    VecInit(effectiveLockTable.map(e => e.valid && e.set === s2_set && e.wayOH(w))).asUInt.orR
   }).asUInt
   val freeWayMask_s2 = Wire(UInt(ways.W))
   freeWayMask_s2 := (~blockRefillMask_s2)(ways - 1, 0)
@@ -1173,11 +1822,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   })
   val currentLockMask_s4 = VecInit((0 until ways).map { w =>
     val tableMatch = balancedOr(lockTable.indices.map { i =>
-      currentSetMatchS4(i) && lockTable(i).way === w.U
+      currentSetMatchS4(i) && lockTable(i).wayOH(w)
     })
     val pendingMatch = refillPending_s4 &&
       refillPendingSet_s4 === s4_set &&
-      refillPendingWay_s4 === w.U
+      refillPendingWayOH_s4(w)
     tableMatch || pendingMatch
   }).asUInt
 
@@ -1201,12 +1850,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       lockTable.zipWithIndex.filter { case (_, j) => j != i }.map {
         case (entry, j) =>
           entry.valid && !refillThisEntryVec(j) &&
-          entry.set === lockSet && entry.way === lockWay
+          entry.set === lockSet && (entry.wayOH & UIntToOH(lockWay, ways)).orR
       })
     val pendingConflict = refillPending_s4 &&
-      refillPendingTshr_s4 =/= i.U &&
+      !refillPendingOH_s4(i) &&
       refillPendingSet_s4 === lockSet &&
-      refillPendingWay_s4 === lockWay
+      refillPendingWayOH_s4(lockWay)
     tableConflict || pendingConflict
   })
 
@@ -1441,24 +2090,26 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     }
   }
 
-  // Every successful allocating ReplRd acquires a refill lock and increments
-  // the resident entry's ownerCount. A request hit does not make the allocation
-  // lock-free: conflict-hit and prefill flows can select a different way while
-  // older metadata is still present. DirRd updates do not own the entry; DirWb
-  // performs no replacement-algorithm update; DirRel is also a non-owner.
-  // Consequently ownerCount is not a count of all CAM users or TSHR references.
-  // A matching DirWb normally decrements at grant. A final owner also writes the
-  // complete RRPV row and, only in full-SRAM mode, origin row and invalidates the
-  // entry at that same edge. NeverUnlock suppresses owner retirement as before.
-  // Mixed mode needs no origin writeback because originFF is already current.
-  // pendClearApply retains only the existing lock-clear timing.
+  // Every successful CAM-resident allocating ReplRd retains per-TSHR ownership;
+  // derivedOwnerMaskVec reconstructs the resident row's owned ways. A request
+  // hit does not make the allocation lock-free: conflict-hit and prefill flows
+  // can select a different way while older metadata is still present. DirRd and
+  // DirRel are non-owners. A matching DirWb retires ownership at grant. A final
+  // owner also writes the complete RRPV row and, only in full-SRAM mode, origin
+  // row and invalidates the entry at that same edge. NeverUnlock suppresses
+  // owner retirement as before. Mixed mode needs no origin writeback because
+  // originFF is already current. pendClearApply retains the existing clear timing.
   val refillLockAcquire = s4_valid && s4_isRepl && !replRetry
   val replLockVec = VecInit(io.toDir.map(_.ReplLock))
   refillPending_s4 := refillLockAcquire && !replLockVec(s4_tshr)
   when (refillLockAcquire) {
     refillPendingTshr_s4 := s4_tshr(idxW - 1, 0)
+    refillPendingOH_s4 := UIntToOH(s4_tshr, nMSHR)
     refillPendingSet_s4 := s4_set
     refillPendingWay_s4 := way_s4
+    refillPendingWayOH_s4 := UIntToOH(way_s4, ways)
+    refillPendingCAMIndex_s4 := s4_replCAMIndex
+    refillPendingCAMOH_s4 := UIntToOH(s4_replCAMIndex, nMSHR)
   }
   val dirWbUnlock = grantDirWb && Mux1H(winDirWbOH, dirWbUnlockVec)
   val dirWbOwnerRetire = dirWbUnlock &&
@@ -1466,23 +2117,24 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val dirWbFinal = grantDirWb &&
     blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U &&
     dirWbSelectedFinal
-  val dirWbReplCAMMatchNow = VecInit((0 until nMSHR).map { camIndex =>
-    balancedOr(io.toDir.indices.map { requester =>
-      winDirWbOH(requester) && requestReplCAMMatchVec(requester)(camIndex)
+  val dirWbOwnerRowOH = VecInit((0 until nMSHR).map { rowIndex =>
+    balancedOr(io.toDir.indices.map { i =>
+      winDirWbOH(i) && dirWbUnlockVec(i) && dirWbOwnerRowOHVec(i)(rowIndex)
     })
-  })
+  }).asUInt
   pendClearApply := pendClearValid &&
     blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U
   if (useRRIPSram) {
     for (i <- 0 until nMSHR) {
       val increment = refillLockAcquire && s4_replCAMUse && s4_replCAMIndex === i.U
-      val decrement = dirWbOwnerRetire && dirWbReplCAMMatchNow(i)
-      when (increment && !decrement) {
-        replCAM.get(i).ownerCount := replCAM.get(i).ownerCount + 1.U
-      }.elsewhen (decrement && !increment) {
-        assert(replCAM.get(i).ownerCount =/= 0.U, "RRIP CAM owner counter underflow")
-        replCAM.get(i).ownerCount := replCAM.get(i).ownerCount - 1.U
-      }
+      val decrement = dirWbOwnerRetire && dirWbOwnerRowOH(i)
+      val acquireMask = Mux(increment, UIntToOH(way_s4, ways), 0.U(ways.W))
+      val retireMask = Mux(decrement, effectiveLockTable(winDirWb).wayOH, 0.U(ways.W))
+      val sameWayHandoff = decrement && (retireMask & acquireMask).orR
+      assert(!(increment && (derivedOwnerMaskVec(i) & acquireMask).orR && !sameWayHandoff),
+        "Directory: refill owner way acquired twice")
+      assert(!decrement || (derivedOwnerMaskVec(i) & retireMask).orR,
+        "Directory: refill owner mask underflow")
     }
   }
 
@@ -1498,39 +2150,45 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
         !(originReadValidLaunch_s1 && originReadSetLaunch_s1 === set) &&
         !(originReadResponseValid_s1 && originReadSetLaunch_s1 === set) &&
         !(s2_valid && s2_set === set) && !(s3_valid && s3_set === set) &&
-        !(s4_valid && s4_set === set) && !relActive
+        !(s4_valid && s4_set === set) && !relAnyActive
 
     val replCAMCommitSafeBits = VecInit((0 until nMSHR).map { camIndex =>
       commitSafe(camIndex.U, replCAM.get(camIndex).set)
     }).asUInt
 
-    // A final owner's CAM row matches its request set. Evaluate every current
-    // hazard per CAM row and share it between final blocking and optional commit.
+    // Evaluate every current hazard per CAM row and share it between final
+    // blocking and optional commit. The direct row handles avoid dynamic reads.
     val dirWbCommitBlockedVec = VecInit(io.toDir.indices.map { i =>
-      dirWbFinalVec(i) &&
-        !(requestReplCAMSelOHVec(i) & replCAMCommitSafeBits).orR
+      dirWbFinalVec(i) && !(dirWbOwnerRowOHVec(i) & replCAMCommitSafeBits).orR
     })
-    dirWbCommitBlocked :=
-      blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U &&
+    val dirWbRebindBlocked = balancedOr(io.toDir.indices.map { i =>
+      winDirWbOH(i) && dirWbUnlockVec(i) && readLaunchValid_s1 &&
+        readLaunchReplCAMAlloc_s1 && readLaunchSet_s1 === effectiveLockTable(i).set
+    })
+    dirWbCommitBlocked := dirWbRebindBlocked ||
+      (blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U &&
       balancedOr(io.toDir.indices.map { i =>
         winDirWbOH(i) && dirWbCommitBlockedVec(i)
-      })
+      }))
 
     val zeroOwnerCandidates = VecInit((0 until nMSHR).map { i =>
-      replCAM.get(i).valid && !allocInFlight(i.U) && replCAM.get(i).ownerCount === 0.U
+      replCAM.get(i).valid && !allocInFlight(i.U) && derivedOwnerMaskVec(i) === 0.U
     }).asUInt
     val optionalCommit = grantDirWb && !dirWbFinal && zeroOwnerCandidates.orR
     val optionalCommitIndexOH = PriorityEncoderOH(zeroOwnerCandidates)
     val optionalCommitSafe = (optionalCommitIndexOH & replCAMCommitSafeBits).orR
 
-    val finalCommitIndexOH = balancedOneHotMux(winDirWbOH, requestReplCAMSelOHVec.toSeq)
-    val finalCommitSet = balancedOneHotMux(
-      winDirWbOH,
-      io.toDir.toSeq.map(req => requestSet(req))
+    val finalCommitIndexOH = dirWbOwnerRowOH
+    val finalCommitSet = effectiveLockTable(winDirWb).set
+    val finalCommitRepl = balancedOneHotMux(
+      dirWbOwnerRowOH,
+      VecInit(replCAM.get.map(_.repl)).toSeq
     )
-    val finalCommitRepl = balancedOneHotMux(winDirWbOH, requestReplCAMReplVec.toSeq)
     val finalCommitOrigin = if (useOriginSram) {
-      balancedOneHotMux(winDirWbOH, requestReplCAMOriginVec.toSeq)
+      balancedOneHotMux(
+        dirWbOwnerRowOH,
+        VecInit(replCAM.get.map(_.origin.get)).toSeq
+      )
     } else {
       0.U(ways.W)
     }
@@ -1584,9 +2242,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // Full-SRAM mode uses the origin row read at R on a miss, while mixed mode
   // accesses originFF directly. Full-FF mode updates replFF/originFF directly.
   // DirRel never reads Tag/Meta, regardless of the backend or CAM residency.
-  val relCommitReplCAMMatchNow = replCAMMatch(relCommitSet)
-  val relCommitReplCAMHitNow = relCommitReplCAMMatchNow.orR
-  val relCommitReplCAMIndexNow = PriorityEncoder(relCommitReplCAMMatchNow)
+  val relCommitCAMIndex = if (paramL2.dirRelSingleCycle) dirRelCAMIndex else relCAMIndex
+  val relCommitRow = if (useRRIPSram) {
+    replCAM.get(relCommitCAMIndex)
+  } else {
+    0.U.asTypeOf(new L2Directory.ReplCAMEntry(replBits, useOriginSram))
+  }
+  val relCommitReplCAMHitNow = relCommitRow.valid && relCommitRow.set === relCommitSet
+  val relCommitReplCAMIndexNow = relCommitCAMIndex
+  when (dirRelCommitFire && !relCommitReplCAMHitNow) {
+    assert(!replCAMMatch(relCommitSet).orR,
+      "Directory: DirRel commit lost a matching CAM row")
+  }
   val relOriginBacking = if (useOriginSram) {
     Mux(relOriginHoldValid.get, relOriginHold.get, originSramRead_s2.get)
   } else {
@@ -1636,8 +2303,160 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
         originFF.get(relCommitSet) := relNextOrigin
       }
     }
-    relActive := false.B
+    if (twoEntryDirRel) {
+      relActive := rel2Promote
+      when (rel2Promote) {
+        relSet := rel2Set.get
+        relWay := rel2Way.get
+        relTshr := rel2Tshr.get
+        relCAMIndex := rel2CAMIndex.get
+        relLocalValid := rel2LocalValid.get
+        relPrefetch := rel2Prefetch.get
+        relReplCAMHit := rel2ReplCAMHit.get
+        relOriginReadIssued.get := rel2OriginReadIssued.get
+        relOriginHold.get := rel2OriginHold.get
+        relOriginHoldValid.get := rel2OriginHoldValid.get
+      }
+      rel2Valid.get := false.B
+    } else {
+      relActive := false.B
+    }
   }
+  if (twoEntryDirRel) {
+    assert(!(rel2Active && !relActive), "Directory: younger DirRel entry has no older head")
+  }
+
+  if (useDirRelQueue) {
+    relQEnqueueFire := relQEnqueueRequested && !dirRelCommitFire
+    when (relQEnqueueFire) {
+      val request = relQEnqueueReq.get
+      val entry = relQ.get(relQEnqueueIndex)
+      entry.state := relQWaitingState
+      entry.age := PopCount(relQAllocated)
+      entry.tshr := request.TSHRID
+      entry.set := requestSet(request)
+      entry.way := request.WAY(wayBits - 1, 0)
+      entry.localValid := request.RRIP_LOCAL_VALID
+      entry.prefetch := request.META.prefetch
+      entry.camHit := replCAMMatch(requestSet(request)).orR
+      entry.camIndex := oneHotToIndex(replCAMMatch(requestSet(request)), nMSHR)
+    }
+    for (i <- 0 until dirRelQueueDepth) {
+      when (relQSelectOH(i) && dirRelGrantFirst) {
+        relQ.get(i).state := relQHeadState
+      }
+      when (relQSelectOH(i) && dirRelGrantSecond) {
+        relQ.get(i).state := relQSecondState
+      }
+    }
+    when (relActive && relConflict) {
+      for (i <- 0 until dirRelQueueDepth) {
+        when (relQ.get(i).state === relQHeadState || relQ.get(i).state === relQSecondState) {
+          relQ.get(i).state := relQWaitingState
+        }
+      }
+    }
+    if (twoEntryDirRel) {
+      when (rel2Active && rel2Conflict) {
+        for (i <- 0 until dirRelQueueDepth) {
+          when (relQ.get(i).state === relQSecondState) {
+            relQ.get(i).state := relQWaitingState
+          }
+        }
+      }
+    }
+    when (dirRelCommitFire) {
+      for (i <- 0 until dirRelQueueDepth) {
+        val entry = relQ.get(i)
+        when (entry.state === relQHeadState) {
+          entry.state := relQEmpty
+          entry.age := 0.U
+        }.elsewhen (entry.state =/= relQEmpty) {
+          entry.age := entry.age - 1.U
+          when (entry.state === relQSecondState) {
+            entry.state := Mux(rel2Active && rel2Conflict, relQWaitingState, relQHeadState)
+          }
+        }
+      }
+    }
+
+    assert(PopCount(relQSelectOH) <= 1.U, "Directory: DirRel queue selection is not one-hot")
+    when (dirRelGrant) {
+      assert(PopCount(relQSelectOH) === 1.U, "Directory: DirRel queue grant without a selected entry")
+    }
+    when (dirRelGrantFirst) {
+      assert(relQSelected.get.age === 0.U, "Directory: first DirRel admission did not select age zero")
+    }
+    when (dirRelGrantSecond) {
+      assert(relQSelected.get.age === 1.U, "Directory: second DirRel admission did not select age one")
+    }
+    when (relQEnqueueFire) {
+      assert(PopCount(relQEnqueueOH) === 1.U, "Directory: DirRel queue enqueue is not one-hot")
+      assert(relQFree(relQEnqueueIndex), "Directory: DirRel queue allocated an occupied entry")
+      when (dirRelGrant) {
+        assert(!(relQSelectOH & UIntToOH(relQEnqueueIndex, dirRelQueueDepth)).orR,
+          "Directory: DirRel queue granted the entry enqueued in the same cycle")
+      }
+    }
+    when (dirRelCommitFire) {
+      assert(!relQEnqueueFire, "Directory: DirRel queue enqueue overlapped actual W")
+      assert(balancedOr(relQ.get.map(entry =>
+        entry.state === relQHeadState && entry.tshr === relTshr &&
+          entry.set === relSet && entry.way === relWay)),
+        "Directory: DirRel W payload did not come from a pre-allocated head entry")
+    }
+    assert(PopCount(relQ.get.map(_.state === relQHeadState)) === relActive,
+      "Directory: DirRel queue head state disagrees with active head")
+    assert(PopCount(relQ.get.map(_.state === relQSecondState)) === rel2Active,
+      "Directory: DirRel queue second state disagrees with active second")
+    for (i <- 0 until dirRelQueueDepth) {
+      if (!twoEntryDirRel) {
+        assert(relQ.get(i).state =/= relQSecondState,
+          "Directory: P1 DirRel queue contains a second entry")
+      }
+      for (j <- i + 1 until dirRelQueueDepth) {
+        when (relQ.get(i).state =/= relQEmpty && relQ.get(j).state =/= relQEmpty) {
+          assert(relQ.get(i).age =/= relQ.get(j).age,
+            "Directory: DirRel queue contains duplicate arrival ages")
+          assert(relQ.get(i).tshr =/= relQ.get(j).tshr,
+            "Directory: DirRel queue contains duplicate TSHR IDs")
+        }
+      }
+    }
+  }
+
+  if (useRRIPSram) {
+    // Matching DirRel commits and unlocking DirWb operations are already blocked
+    // while these registered handles update.
+    when (readLaunchValid_s1 && readLaunchReplCAMAlloc_s1) {
+      when (relActive && relSet === readLaunchSet_s1) {
+        relCAMIndex := readLaunchReplCAMIndex_s1
+      }
+      when (refillPending_s4 && refillPendingSet_s4 === readLaunchSet_s1) {
+        refillPendingCAMIndex_s4 := readLaunchReplCAMIndex_s1
+        refillPendingCAMOH_s4 := UIntToOH(readLaunchReplCAMIndex_s1, nMSHR)
+      }
+      if (twoEntryDirRel) {
+        when (rel2Active && rel2SetValue === readLaunchSet_s1) {
+          rel2CAMIndex.get := readLaunchReplCAMIndex_s1
+        }
+      }
+      if (useDirRelQueue) {
+        for (entry <- relQ.get) {
+          when (entry.state =/= relQEmpty && entry.set === readLaunchSet_s1) {
+            entry.camIndex := readLaunchReplCAMIndex_s1
+          }
+        }
+      }
+      for (lock <- lockTable) {
+        when (lock.valid && lock.set === readLaunchSet_s1) {
+          lock.camIndex := readLaunchReplCAMIndex_s1
+          lock.camOH := UIntToOH(readLaunchReplCAMIndex_s1, nMSHR)
+        }
+      }
+    }
+  }
+
   val dirRelFire = dirRelCommitFire && useRRIPRelease.B
 
   // Legacy delayed-clear structure. Ordinary refill and hit-hold releases now
@@ -1647,7 +2466,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   }
 
   when(refillLockAcquire) {
-    // Keep this acquisition identical to the CAM ownerCount update: every
+    // Keep this acquisition identical to retained CAM ownership: every
     // allocating replacement reserves its way before the fill commits, even
     // when the request hits an older valid entry. A TSHR may only (re)take its
     // slot once the previous lock is gone; the
@@ -1655,7 +2474,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     val selfClearing = pendClearApply && pendClearIdx === s4_tshr(idxW - 1, 0)
     assert(!effectiveLockTable(s4_tshr).valid || selfClearing,
       "Directory: TSHR took a second refill lock while one is still held")
-    assert(!VecInit(effectiveLockTable.map(e => e.valid && e.set === s4_set && e.way === way_s4)).asUInt.orR,
+    assert(!VecInit(effectiveLockTable.map(e => e.valid && e.set === s4_set && e.wayOH(way_s4))).asUInt.orR,
       "Directory: double refill lock on (set,way)")
   }
 
@@ -1666,7 +2485,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val dirWbHitLockReleaseVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
     val lock = effectiveLockTable(i)
     req.REPL_LOCK_RELEASE && lock.valid && lock.hitHold &&
-      lock.set === requestSet(req) && lock.way === req.REPL_LOCK_WAY
+      lock.set === requestSet(req) && (lock.wayOH & UIntToOH(req.REPL_LOCK_WAY, ways)).orR
   })
   val dirWbHitLockRelease = grantDirWb && Mux1H(winDirWbOH, dirWbHitLockReleaseVec)
 
@@ -1684,7 +2503,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     val selfClearing = pendClearApply && pendClearIdx === i.U
     val selfCompatible = !effectiveLockTable(i).valid || selfClearing ||
                          !effectiveLockTable(i).hitHold &&
-                         effectiveLockTable(i).set === lockSet && effectiveLockTable(i).way === lockWay
+                         effectiveLockTable(i).set === lockSet &&
+                         (effectiveLockTable(i).wayOH & UIntToOH(lockWay, ways)).orR
 
     when (req.ReplLock) {
       assert(!replLockConflictVec(i), "Directory: ReplLock conflict was not diverted to prefill")
@@ -1702,6 +2522,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     val legacyClear = pendClearValid && pendClearIdx === i.U &&
       (blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U)
     val refillThisEntry = refillThisEntryVec(i)
+    val refillAcquireThisEntry = refillLockAcquire && s4_tshr(idxW - 1, 0) === i.U
     val wbUnlockThisEntry = grantDirWb && winDirWbOH(i) &&
       dirWbUnlockVec(i) && !effectiveLockTable(i).hitHold
     val hitReleaseThisEntry = grantDirWb && winDirWbOH(i) &&
@@ -1715,6 +2536,9 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       lock.valid := true.B
       lock.set := refillPendingSet_s4
       lock.way := refillPendingWay_s4
+      lock.wayOH := refillPendingWayOH_s4
+      lock.camIndex := refillPendingCAMIndex_s4
+      lock.camOH := refillPendingCAMOH_s4
       lock.hitHold := false.B
     }
 
@@ -1722,10 +2546,20 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       lock.valid := false.B
     }
 
+    when(dirWbOwnerRetire && winDirWbOH(i)) {
+      lock.refillOwned := false.B
+    }
+    when(refillAcquireThisEntry) {
+      lock.refillOwned := s4_replCAMUse
+    }
+
     when(io.toDir(i).ReplLock) {
       lock.valid := true.B
       lock.set := requestSet(io.toDir(i))
       lock.way := io.toDir(i).REPL_LOCK_WAY
+      lock.wayOH := UIntToOH(io.toDir(i).REPL_LOCK_WAY, ways)
+      lock.camIndex := dirWbReplCAMIndexVec(i)
+      lock.camOH := UIntToOH(dirWbReplCAMIndexVec(i), nMSHR)
       lock.hitHold := true.B
     }
   }
@@ -1751,7 +2585,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
         io.debugReplCAM.get(i).valid := replCAM.get(i).valid
         io.debugReplCAM.get(i).set := replCAM.get(i).set
         io.debugReplCAM.get(i).repl := replCAM.get(i).repl
-        io.debugReplCAM.get(i).ownerCount := replCAM.get(i).ownerCount
+        io.debugReplCAM.get(i).ownerCount := PopCount(derivedOwnerMaskVec(i))
         if (useOriginSram) {
           io.debugReplCAM.get(i).origin.get := replCAM.get(i).origin.get
         } else {
@@ -1786,14 +2620,14 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     // re-synthesized per-(set,way) view of the CAM lock table (probe-only, default off)
     io.debugRetry.get.blockRefillLocked := VecInit((0 until sets).map { s =>
       VecInit((0 until ways).map { w =>
-        VecInit(effectiveLockTable.map(e => e.valid && e.set === s.U && e.way === w.U)).asUInt.orR
+        VecInit(effectiveLockTable.map(e => e.valid && e.set === s.U && e.wayOH(w))).asUInt.orR
       }).asUInt
     })
     io.debugRetry.get.ageWb := ageWb
     io.debugRetry.get.ageRd := ageRd
-    io.debugRetry.get.rrReplRd := rrReplRd
-    io.debugRetry.get.rrDirWb := rrDirWb
-    io.debugRetry.get.rrDirRd := rrDirRd
+    io.debugRetry.get.rrReplRd := (nMSHR - 1).U - PopCount(rrReplRdUpper)
+    io.debugRetry.get.rrDirWb := (nMSHR - 1).U - PopCount(rrDirWbUpper)
+    io.debugRetry.get.rrDirRd := (nMSHR - 1).U - PopCount(rrDirRdUpper)
     io.debugRetry.get.replRegs := replFF.getOrElse(VecInit(Seq.fill(sets)(0.U(replBits.W))))
     io.debugRetry.get.originRegs := originFF.getOrElse(VecInit(Seq.fill(sets)(0.U(ways.W))))
     io.debugRetry.get.psel := psel.getOrElse(0.U)
@@ -1820,6 +2654,63 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     dirRelDebug.dir_rd_block_inflight := dirRdBlockDirRelInflight
     dirRelDebug.dir_wb_block_inflight := dirWbBlockDirRelInflight
     dirRelDebug.repl_rd_block_inflight := replRdBlockDirRelInflight
+    dirRelDebug.initialized := !initActive
+    dirRelDebug.commit_set := relCommitSet
+    dirRelDebug.commit_way := relCommitWay
+    dirRelDebug.commit_tshr := relCommitTshr
+    dirRelDebug.commit_local_valid := relCommitLocalValid
+    dirRelDebug.commit_prefetch := relCommitPrefetch
+    dirRelDebug.commit_base := relBase
+    dirRelDebug.commit_origin_base := relOriginBase
+    dirRelDebug.commit_next_state := relNextState
+    dirRelDebug.commit_next_origin := relNextOrigin
+    dirRelDebug.commit_cam_hit := relCommitReplCAMHitNow
+    dirRelDebug.repl_write_valid := replWriteValid
+    dirRelDebug.repl_write_row := replWriteRow
+    dirRelDebug.repl_write_set := replWriteSet
+    dirRelDebug.repl_write_mask := replWriteMask
+    dirRelDebug.origin_write_valid := originWriteValid
+    dirRelDebug.origin_write_row := originWriteRow
+    dirRelDebug.origin_write_set := originWriteSet
+    dirRelDebug.origin_write_mask := originWriteMask
+    dirRelDebug.tag_write_valid := tagWriteValid
+    dirRelDebug.meta_write_valid := metaWriteValid
+    dirRelDebug.meta_write_mask := dirWriteMetaMask
+    dirRelDebug.origin_launch := originReadRelLaunch_s1
+    dirRelDebug.origin_response := originReadRelResponseValid_s1
+    dirRelDebug.origin_issued := relOriginReadIssued.getOrElse(false.B)
+    dirRelDebug.origin_hold_valid := relOriginHoldValid.getOrElse(false.B)
+    dirRelDebug.grant_tshr := dirRelReq.TSHRID
+    dirRelDebug.grant_set := dirRelSet
+    dirRelDebug.grant_second := dirRelGrantSecond
+    dirRelDebug.queue_valid := Cat(rel2Active, relActive)
+    dirRelDebug.queue_origin_issued := Cat(
+      rel2OriginReadIssued.getOrElse(false.B), relOriginReadIssued.getOrElse(false.B))
+    dirRelDebug.queue_origin_hold_valid := Cat(
+      rel2OriginHoldValid.getOrElse(false.B), relOriginHoldValid.getOrElse(false.B))
+    dirRelDebug.second_retry := rel2Active && rel2Conflict
+    dirRelDebug.origin_second_launch := originReadRelSecondLaunch_s1
+    dirRelDebug.origin_second_response := originReadRelSecondResponse_s1
+    dirRelDebug.normal_grant := anyGrant
+    dirRelDebug.normal_grant_tshr := winReq.TSHRID
+    dirRelDebug.normal_grant_repl := grantReplRd
+    dirRelDebug.normal_grant_dir_rd := grantDirRd
+    dirRelDebug.normal_grant_dir_wb := grantDirWb
+    dirRelDebug.meta_write_prefetch := dirWriteEntry.meta.prefetch
+    dirRelDebug.head_retry := relActive && relConflict
+    dirRelDebug.relq_enqueue := relQEnqueueFire
+    dirRelDebug.relq_enqueue_tshr := relQEnqueueReq.map(_.TSHRID).getOrElse(0.U(mshrIndexWidth.W))
+    dirRelDebug.relq_full := relQFull
+    dirRelDebug.relq_full_stall := relQFullStall
+    dirRelDebug.relq_enqueue_limited := relQEnqueueLimited
+    dirRelDebug.relq_w_block := relQEnqueueRequested && !relQEnqueueFire
+    dirRelDebug.relq_occupancy := relQOccupancy
+    dirRelDebug.relq_states := relQStatesDebug
+    dirRelDebug.relq_ages := relQAgesDebug
+    dirRelDebug.relq_early_mode := earlyDirRelQueueRelease.B
+    dirRelDebug.relq_early_ack := earlyDirRelQueueRelease.B && relQEnqueueFire
+    dirRelDebug.relq_duplicate_stall := relQDuplicateStall
+    dirRelDebug.relq_normal_set_block := relQEarlyNormalBlock
   }
 
 
@@ -1846,8 +2737,20 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   when(grantDirRd)  { io.fromDir(winIdx).DirRdArbComp  := true.B }
   when(grantReplRd) { io.fromDir(winIdx).ReplRdArbComp := true.B }
   when(grantDirWb)  { io.fromDir(winIdx).DirWbArbComp  := true.B }
-  // DirRel completes at grant in single-cycle mode and at W otherwise.
-  when(dirRelCommitFire) { io.fromDir(relCommitTshr(idxW - 1, 0)).DirRelArbComp := true.B }
+  // W-only mode completes at actual W. Early queue mode acknowledges only the
+  // enqueue edge, directly to the selected requester, and sends no response at W.
+  when(dirRelCommitFire && !earlyDirRelQueueRelease.B) {
+    io.fromDir(relCommitTshr(idxW - 1, 0)).DirRelArbComp := true.B
+  }
+  if (useDirRelQueue) {
+    for (i <- 0 until nMSHR) {
+      when (earlyDirRelQueueRelease.B && relQEnqueueFire && relQEnqueueOH(i)) {
+        assert(io.toDir(i).TSHRID === i.U,
+          "Directory: early DirRel acknowledgment crossed the one-to-one TSHR route")
+        io.fromDir(i).DirRelArbComp := true.B
+      }
+    }
+  }
 
   // Resp at S4 — routed one-to-one to the originating TSHR
   when(s4_valid) {
