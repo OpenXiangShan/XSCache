@@ -1433,9 +1433,10 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   readLaunchReplNeedReplSRAM_s1 := rawAnyReplRd && !s1ReplRdCAMHit
   readLaunchDirNeedReplSRAM_s1 := rawAnyDirRd && !s1DirRdCAMHit
 
-  val replReadValidLaunch_s1 = RegInit(false.B)
-  replReadValidLaunch_s1 := readLaunchValid_s1 && Mux(readLaunchIsRepl_s1,
+  val replReadDemand_s1 = readLaunchValid_s1 && Mux(readLaunchIsRepl_s1,
     readLaunchReplNeedReplSRAM_s1, readLaunchDirNeedReplSRAM_s1)
+  val replReadValidLaunch_s1 = RegInit(false.B)
+  replReadValidLaunch_s1 := replReadDemand_s1
   val replSramRead_s2 = replSRAM.map(_.io.r(replReadValidLaunch_s1, readLaunchSet_s1).resp.data.asUInt)
   // R4-D launches a full-SRAM DirRel read from its registered R state. A normal
   // read retains origin-port priority; relNeedsOrigin is suppressed on that
@@ -2145,7 +2146,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       (s3_valid && s3_replCAMAlloc && s3_replCAMIndex === index) ||
       (s4_valid && s4_replCAMAlloc && s4_replCAMIndex === index)
     def commitSafe(index: UInt, set: UInt): Bool =
-      !directBackingWen && !writeLaunchPending && !allocInFlight(index) &&
+      !directBackingWen && !writeLaunchPending && !replReadDemand_s1 && !allocInFlight(index) &&
         !(readLaunchValid_s1 && readLaunchSet_s1 === set) &&
         !(originReadValidLaunch_s1 && originReadSetLaunch_s1 === set) &&
         !(originReadResponseValid_s1 && originReadSetLaunch_s1 === set) &&
