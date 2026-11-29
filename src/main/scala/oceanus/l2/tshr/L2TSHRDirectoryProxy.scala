@@ -293,7 +293,7 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   io.repl_idle := !state_dirRead.ReplPreArb && !state_dirRead.ReplPostArb
   io.repl_ready := state_dirRead.Done || state_dirRead.ReplRetry
   io.repl_accept := io.toDir.ReplRd && fromDir_ReplRdArbComp
-  io.repl_done := state_dirRead.ReplDone && !io.repl_reset
+  io.repl_done := state_dirRead.ReplDone
   io.repl_retry := state_dirRead.ReplRetry
 
   assert(!(fromDir_DirRdArbComp && !state_dirRead.PreArb), "receiving DirRdArbComp on unexpected state (expecting PreArb)")

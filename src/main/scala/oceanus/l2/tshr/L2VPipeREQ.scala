@@ -1896,7 +1896,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val evict_victim_invalid = io.repl_meta.state === MetaState.I
   val evict_not_needed = evict_self_alias || evict_victim_invalid
 
-  when (io.repl_done) {
+  // ReplDone persists until the entry reset; only a live prefill may consume it.
+  assert(!(rxreq_fire && p_prefill_any),
+    "RXREQ entered before the previous prefill consumed ReplDone")
+  when (io.repl_done && p_prefill_any) {
     p_prefill_miss := false.B
     p_prefill_hit := false.B
     s_repl := false.B
