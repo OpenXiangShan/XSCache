@@ -44,6 +44,7 @@ class ResponseEntry(implicit p: Parameters) extends TaskEntry {
   val state = new ResponseState()
   val data = new DSBlock()
   val beatValids = Vec(beatSize, Bool())
+  val snpBeatValids = Vec(numRNs, UInt(beatSize.W))
   val is_miss = Bool()
 }
 
@@ -127,6 +128,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     entry.task := alloc_s6.bits.task
     entry.data := alloc_s6.bits.data.get
     entry.beatValids := VecInit(Seq.fill(beatSize)(true.B))
+    entry.snpBeatValids := VecInit(Seq.fill(numRNs)(0.U(beatSize.W)))
     entry.is_miss := alloc_s6.bits.is_miss
   }
 
@@ -136,6 +138,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     entry.state := alloc_s4.bits.state
     entry.task := alloc_s4.bits.task
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
+    entry.snpBeatValids := VecInit(Seq.fill(numRNs)(0.U(beatSize.W)))
     entry.is_miss := alloc_s4.bits.is_miss
   }
 
@@ -177,6 +180,13 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   }
 
   def handleSnpResp(snpRsp: Valid[Resp], snpData: Valid[RespWithData]): Unit = {
+    // Data from different peers may cover the whole line before every peer
+    // finishes. Keep each peer pending until all of its own beats arrive.
+    def completedPeer(entry: ResponseEntry): UInt = {
+      val beatId = snpData.bits.dataID >> log2Ceil(beatBytes / 16)
+      val beats = entry.snpBeatValids(snpData.bits.srcID) | UIntToOH(beatId, beatSize)
+      Mux(beats.andR, UIntToOH(snpData.bits.srcID)(numRNs - 1, 0), 0.U(numRNs.W))
+    }
     when(snpData.valid) {
       val update_vec = buffer.map(e =>
         e.task.reqID === snpData.bits.txnID && e.valid && !e.task.replSnp && snpData.bits.opcode === SnpRespData
@@ -188,12 +198,14 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
         val entry = buffer(update_id)
         val beatId = snpData.bits.dataID >> log2Ceil(beatBytes / 16)
         val newBeatValids = entry.beatValids.asUInt | UIntToOH(beatId)
-        val src_idOH = UIntToOH(snpData.bits.srcID)(numRNs - 1, 0)
+        val src_idOH = completedPeer(entry)
         val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH).asBools)
         val isReadUnique = entry.task.chiOpcode === ReadUnique
         val isCleanInvalid = entry.task.chiOpcode === CleanInvalid
         val isCleanShared = entry.task.chiOpcode === CleanShared
         entry.beatValids := VecInit(newBeatValids.asBools)
+        entry.snpBeatValids(snpData.bits.srcID) :=
+          entry.snpBeatValids(snpData.bits.srcID) | UIntToOH(beatId, beatSize)
         entry.task.snpVec := newSnpVec
         entry.state.w_datRsp := newBeatValids.andR
         entry.state.w_snpRsp := !Cat(newSnpVec).orR
@@ -234,7 +246,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
           val entry = buffer(update_id)
           val canUpdate = Cat(update_vec).orR
           when(canUpdate) {
-            val src_idOH_dat = UIntToOH(snpData.bits.srcID)(numRNs - 1, 0)
+            val src_idOH_dat = completedPeer(entry)
             val src_idOH_rsp = UIntToOH(snpRsp.bits.srcID)(numRNs - 1, 0)
             val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH_dat & ~src_idOH_rsp).asBools)
             entry.task.snpVec := newSnpVec

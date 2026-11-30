@@ -45,6 +45,7 @@ class RefillEntry(implicit p: Parameters) extends TaskEntry {
   val state = new RefillState()
   val data = new DSBlock()
   val beatValids = Vec(beatSize, Bool())
+  val snpBeatValids = Vec(numRNs, UInt(beatSize.W))
   val dirResult = new DirResult()
   val isWrite = Bool()
 }
@@ -95,11 +96,18 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.task.bufID := insertIdx
     entry.dirResult := io.alloc.bits.dirResult
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
+    entry.snpBeatValids := VecInit(Seq.fill(numRNs)(0.U(beatSize.W)))
     entry.isWrite := io.alloc.bits.isWrite
   }
   assert(!full || !io.alloc.valid, "RefillBuf overflow")
 
   /* Update state */
+  def completedPeer(entry: RefillEntry, responseData: RespWithData): UInt = {
+    val beatId = responseData.dataID >> log2Ceil(beatBytes / 16)
+    val beats = entry.snpBeatValids(responseData.srcID) | UIntToOH(beatId, beatSize)
+    Mux(beats.andR, UIntToOH(responseData.srcID)(numRNs - 1, 0), 0.U(numRNs.W))
+  }
+
   def updateRespDataEntry(entry: RefillEntry, responseData: RespWithData): Unit = {
     val isWrite = entry.isWrite
     val inv_CBWrData = responseData.resp === I
@@ -124,8 +132,10 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.task.resp := Mux(entry.task.chiOpcode === ReadClean,
       setPD(responseData.resp, entry.task.resp(2) || responseData.resp(2)), responseData.resp)
     when(responseData.opcode === SnpRespData) {
-      val src_idOH  = UIntToOH(responseData.srcID)(numRNs - 1, 0)
+      val src_idOH = completedPeer(entry, responseData)
       val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH).asBools)
+      entry.snpBeatValids(responseData.srcID) :=
+        entry.snpBeatValids(responseData.srcID) | UIntToOH(beatId, beatSize)
       entry.task.snpVec := newSnpVec
       entry.state.w_snpRsp := !Cat(newSnpVec).orR
     }
@@ -208,7 +218,7 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
         val entry = buffer(update_id)
         val canUpdate = Cat(update_vec).orR
         when(canUpdate) {
-          val src_idOH_dat = UIntToOH(rnRespData.bits.srcID)(numRNs - 1, 0)
+          val src_idOH_dat = completedPeer(entry, rnRespData.bits)
           val src_idOH_rsp = UIntToOH(rsp.bits.srcID)(numRNs - 1, 0)
           val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH_dat & ~src_idOH_rsp).asBools)
           entry.task.snpVec := newSnpVec
