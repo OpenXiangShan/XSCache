@@ -168,6 +168,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   io.valid := tshr_valid
 
 
+  val vPipeREQ = Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
+
   // meta
   val dirResult = Reg(new L2Directory.MetaReadResult)
   val replResult = Reg(new L2Directory.ReplReadResult)
@@ -207,41 +209,51 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     tag_modified := false.B
   }
 
+  val local_peer_writes = !vPipeREQ.io.prefill_active
+  val local_req_writes = local_peer_writes || vPipeREQ.io.tshr_tag_write_en
+
   when (io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId) {
-    meta_modified.unmaskAndWrite(meta, io.fromDir.META)
+    when (local_peer_writes) {
+      meta_modified.unmaskAndWrite(meta, io.fromDir.META)
+    }
     meta.way := io.fromDir.META.way
     meta.hit := io.fromDir.META.hit
   }
-  
+
   when (io.fromDir.ReplRdResp && io.fromDir.TSHRID === io.consts.tshrId) {
     replResult := io.fromDir.REPL
     meta.way := io.fromDir.REPL.way
   }
 
-  meta_write_SA_mask.maskAndWrite(meta, meta_modified, meta_write_SA_meta)
-  meta_write_EVT_mask.maskAndWrite(meta, meta_modified, meta_write_EVT_meta)
-  meta_write_SNP_mask.maskAndWrite(meta, meta_modified, meta_write_SNP_meta)
-  meta_write_REQ_mask.maskAndWrite(meta, meta_modified, meta_write_REQ_meta)
+  when (local_peer_writes) {
+    meta_write_SA_mask.maskAndWrite(meta, meta_modified, meta_write_SA_meta)
+    meta_write_EVT_mask.maskAndWrite(meta, meta_modified, meta_write_EVT_meta)
+    meta_write_SNP_mask.maskAndWrite(meta, meta_modified, meta_write_SNP_meta)
+  }
+  when (local_req_writes) {
+    meta_write_REQ_mask.maskAndWrite(meta, meta_modified, meta_write_REQ_meta)
+  }
 
-  meta_modify := meta_write_SA_mask.asUInt.orR ||
-                 meta_write_EVT_mask.asUInt.orR || 
-                 meta_write_SNP_mask.asUInt.orR || 
-                 meta_write_REQ_mask.asUInt.orR
+  meta_modify := (local_peer_writes && (meta_write_SA_mask.asUInt.orR ||
+                                        meta_write_EVT_mask.asUInt.orR ||
+                                        meta_write_SNP_mask.asUInt.orR)) ||
+                 (local_req_writes && meta_write_REQ_mask.asUInt.orR)
 
-  // Keep meta.hit in sync with allocating pipe writes: once any vPipe writes a
-  // non-Invalid state, the directory tracks this line (committed via DirWb), so
-  // meta.hit must no longer report the stale miss of the original DirRdResp.
+  // Local coherence fields and their modification masks freeze together during
+  // prefill. The replacement handoff is the only REQ write allowed in that window.
   val meta_write_allocates =
-    (meta_write_SA_mask.state  && meta_write_SA_meta.state  =/= L2Directory.MetaState.I) ||
-    (meta_write_REQ_mask.state && meta_write_REQ_meta.state =/= L2Directory.MetaState.I) ||
-    (meta_write_SNP_mask.state && meta_write_SNP_meta.state =/= L2Directory.MetaState.I) ||
-    (meta_write_EVT_mask.state && meta_write_EVT_meta.state =/= L2Directory.MetaState.I)
+    (local_peer_writes && (
+      (meta_write_SA_mask.state && meta_write_SA_meta.state =/= L2Directory.MetaState.I) ||
+      (meta_write_SNP_mask.state && meta_write_SNP_meta.state =/= L2Directory.MetaState.I) ||
+      (meta_write_EVT_mask.state && meta_write_EVT_meta.state =/= L2Directory.MetaState.I))) ||
+    (local_req_writes && meta_write_REQ_mask.state && meta_write_REQ_meta.state =/= L2Directory.MetaState.I)
 
-  val meta_write_invalidates = 
-    (meta_write_SA_mask.state  && meta_write_SA_meta.state  === L2Directory.MetaState.I) ||
-    (meta_write_REQ_mask.state && meta_write_REQ_meta.state === L2Directory.MetaState.I) ||
-    (meta_write_SNP_mask.state && meta_write_SNP_meta.state === L2Directory.MetaState.I) ||
-    (meta_write_EVT_mask.state && meta_write_EVT_meta.state === L2Directory.MetaState.I)
+  val meta_write_invalidates =
+    (local_peer_writes && (
+      (meta_write_SA_mask.state && meta_write_SA_meta.state === L2Directory.MetaState.I) ||
+      (meta_write_SNP_mask.state && meta_write_SNP_meta.state === L2Directory.MetaState.I) ||
+      (meta_write_EVT_mask.state && meta_write_EVT_meta.state === L2Directory.MetaState.I))) ||
+    (local_req_writes && meta_write_REQ_mask.state && meta_write_REQ_meta.state === L2Directory.MetaState.I)
 
   when (meta_write_allocates) {
     meta.hit := true.B
@@ -263,10 +275,18 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     tag_modified := false.B
   }
 
-  assert(PopCount(Seq(meta_write_SA_mask, meta_write_EVT_mask, meta_write_SNP_mask, meta_write_REQ_mask).map(_.state)) <= 1.U, 
-    "TSHR @ %m multiple active write on meta.state")
-  assert(PopCount(Seq(meta_write_SA_mask, meta_write_EVT_mask, meta_write_SNP_mask, meta_write_REQ_mask).map(_.dirty)) <= 1.U, 
-    "TSHR @ %m multiple active write on meta.dirty")
+  assert(PopCount(Seq(
+    local_peer_writes && meta_write_SA_mask.state,
+    local_peer_writes && meta_write_EVT_mask.state,
+    local_peer_writes && meta_write_SNP_mask.state,
+    local_req_writes && meta_write_REQ_mask.state
+  )) <= 1.U, "TSHR @ %m multiple active local writes on meta.state")
+  assert(PopCount(Seq(
+    local_peer_writes && meta_write_SA_mask.dirty,
+    local_peer_writes && meta_write_EVT_mask.dirty,
+    local_peer_writes && meta_write_SNP_mask.dirty,
+    local_req_writes && meta_write_REQ_mask.dirty
+  )) <= 1.U, "TSHR @ %m multiple active local writes on meta.dirty")
 
   assert(!(tshr_dealloc && meta_modified.asUInt.orR), "TSHR @ %m deallocated with un-committed modified meta")
 
@@ -485,7 +505,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // -- vPipes and TSHR local modules
   val vPipeEVT = Module(new L2VPipeEVT(Seq(/*TODO: client devices*/), sliceNum))
   val vPipeSNP = Module(new L2VPipeSNP(Seq(/*TODO: client devices*/), sliceNum))
-  val vPipeREQ = Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
   val snoopAgent = Module(new L2SnoopAgent(sliceNum))
 
   vPipeEVT.io.consts := io.consts
@@ -518,24 +537,22 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   snoopAgent.io.uopFromREQ.bits := vPipeREQ.io.toSA
   vPipeREQ.io.fromSA := snoopAgent.io.fromSAForREQ
 
-  // Pending ownership has no valid way before ReplRd completes. SNP and EVT
-  // consume this field-merged view; neither may use its way for a DS access.
+  // Prefill is authoritative throughout its operation, including I and conflict-hit
+  // phases. prefill_meta_valid remains a separate unresolved-way safety gate.
   val prefillDirResult = Wire(new L2Directory.MetaReadResult)
   prefillDirResult := dirResult
-  when (vPipeREQ.io.prefill_meta_valid) {
-    prefillDirResult.state := Mux(meta_modified.state, dirResult.state, vPipeREQ.io.prefill_meta.state)
-    prefillDirResult.dirty := Mux(meta_modified.dirty, dirResult.dirty, vPipeREQ.io.prefill_meta.dirty)
-    prefillDirResult.clients.zipWithIndex.foreach { case (client, i) =>
-      client := Mux(meta_modified.clients(i), dirResult.clients(i), vPipeREQ.io.prefill_meta.clients(i))
-    }
-    prefillDirResult.alias := Mux(meta_modified.alias, dirResult.alias, vPipeREQ.io.prefill_meta.alias)
-    prefillDirResult.prefetch := Mux(meta_modified.prefetch, dirResult.prefetch, vPipeREQ.io.prefill_meta.prefetch)
-    prefillDirResult.hit := Mux(meta_modified.state, dirResult.hit, true.B)
+  when (vPipeREQ.io.prefill_active) {
+    prefillDirResult.state := vPipeREQ.io.prefill_meta.state
+    prefillDirResult.dirty := vPipeREQ.io.prefill_meta.dirty
+    prefillDirResult.clients := vPipeREQ.io.prefill_meta.clients
+    prefillDirResult.alias := vPipeREQ.io.prefill_meta.alias
+    prefillDirResult.prefetch := vPipeREQ.io.prefill_meta.prefetch
+    prefillDirResult.hit := true.B
   }
 
   val evtCommitMeta = Wire(new L2Directory.Meta)
   evtCommitMeta := meta
-  when (vPipeREQ.io.prefill_meta_valid) {
+  when (vPipeREQ.io.prefill_active) {
     evtCommitMeta.state := prefillDirResult.state
     evtCommitMeta.dirty := prefillDirResult.dirty
     evtCommitMeta.clients := prefillDirResult.clients
@@ -545,7 +562,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   // connections between TSHR local / RX and Snoop Agent
   snoopAgent.io.tshr_paddr := tshr_paddr
-  snoopAgent.io.tshr_dirResult := Mux(vPipeREQ.io.prefill_meta_valid, prefillDirResult, dirResult_with_fastpath)
+  snoopAgent.io.tshr_dirResult := Mux(vPipeREQ.io.prefill_active, prefillDirResult, dirResult_with_fastpath)
   snoopAgent.io.UpRXRSP := io.UpRXRSP
   snoopAgent.io.UpRXDAT := io.UpRXDAT
 
@@ -617,10 +634,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   vPipeREQ.io.tshr_paddr := tshr_paddr
   vPipeREQ.io.tshr_dirResult := dirResult_with_fastpath
   vPipeREQ.io.snp_meta_write_en := vPipeSNP.io.tshr_meta_write_en
+  vPipeREQ.io.snp_meta_write_meta := vPipeSNP.io.tshr_meta_write_meta
   vPipeREQ.io.evt_meta_write_en := vPipeEVT.io.tshr_meta_write_en
+  vPipeREQ.io.evt_meta_write_meta := vPipeEVT.io.tshr_meta_write_meta
+  vPipeREQ.io.sa_meta_write_en := snoopAgent.io.tshr_meta_write_en
+  vPipeREQ.io.sa_meta_write_meta := snoopAgent.io.tshr_meta_write_meta
   vPipeREQ.io.tshr_dealloc := tshr_dealloc
   vPipeREQ.io.tshr_meta_modified := meta_modified.asUInt.orR
-  vPipeREQ.io.tshr_meta_modified_mask := meta_modified
   vPipeREQ.io.tshr_tag_modified := tag_modified
   vPipeREQ.io.tbuf_modified := tshr_buffer_modified
   vPipeREQ.io.tbuf_data0_valid := tshr_buffer_halfWritten_0_q || tshr_buffer_fullModified_q || vPipeREQ.io.ds_rd_done

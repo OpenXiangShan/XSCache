@@ -60,11 +60,15 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val tshr_dirResult = Input(new L2Directory.MetaReadResult)
 
+    val prefill_active = Output(Bool())
     val prefill_meta_valid = Output(Bool())
     val prefill_meta = Output(new L2Directory.Meta)
-    val tshr_meta_modified_mask = Input(new L2Directory.MetaWriteMask)
     val snp_meta_write_en = Input(new L2Directory.MetaWriteMask)
+    val snp_meta_write_meta = Input(new L2Directory.Meta)
     val evt_meta_write_en = Input(new L2Directory.MetaWriteMask)
+    val evt_meta_write_meta = Input(new L2Directory.Meta)
+    val sa_meta_write_en = Input(new L2Directory.MetaWriteMask)
+    val sa_meta_write_meta = Input(new L2Directory.Meta)
 
     // Pulses when this TSHR deallocates; per-life bookkeeping registers that
     // are not part of the free state must be cleared on it, so that nothing
@@ -1413,22 +1417,27 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                       meta_wr_alias_readshared ||
                       meta_wr_alias_makeunique
 
-  // --------------------------------
+  // Prefill is the only coherence-state writer while its transaction is active.
+  // The next value also feeds the replacement handoff, so a peer update on the
+  // repl_done edge is included without writing the frozen local meta first.
+  val prefill_meta_next = Wire(new L2Directory.Meta)
+  prefill_meta_next := p_prefill_miss_meta
+
   val prefill_meta_wr_state = p_prefill_any && (meta_wr_state_UU ||
                                             meta_wr_state_US ||
-                                            meta_wr_state_S || 
+                                            meta_wr_state_S ||
                                             meta_wr_state_I)
 
   val prefill_meta_wr_dirty = p_prefill_any && (meta_wr_dirty_set ||
                                             meta_wr_dirty_clr)
-  
+
   val prefill_meta_wr_client = p_prefill_any && (meta_wr_client_set ||
                                              meta_wr_client_clr)
 
   val prefill_meta_wr_alias = p_prefill_any && meta_wr_alias
 
   when (prefill_meta_wr_state) {
-    p_prefill_miss_meta.state := ParallelMux(Seq(
+    prefill_meta_next.state := ParallelMux(Seq(
       (meta_wr_state_UU, MetaState.UU),
       (meta_wr_state_US, MetaState.US),
       (meta_wr_state_S , MetaState.S ),
@@ -1437,66 +1446,76 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
 
   when (prefill_meta_wr_dirty) {
-    p_prefill_miss_meta.dirty := meta_wr_dirty_set
+    prefill_meta_next.dirty := meta_wr_dirty_set
   }
 
   when (prefill_meta_wr_client) {
-    p_prefill_miss_meta.clients.zip(p_rxreq_client).foreach { case (meta, client) =>
+    prefill_meta_next.clients.zip(p_rxreq_client).foreach { case (meta, client) =>
       meta := client && meta_wr_client_set
     }
   }
 
   when (prefill_meta_wr_alias) {
-    p_prefill_miss_meta.alias := p_rxreq.TagAlias
+    prefill_meta_next.alias := p_rxreq.TagAlias
   }
 
+  def updatePrefill(dst: L2Directory.Meta, mask: L2Directory.MetaWriteMask, value: L2Directory.Meta): Unit = {
+    when (p_prefill_any) {
+      when (mask.state) {
+        dst.state := value.state
+      }
+      when (mask.dirty) {
+        dst.dirty := value.dirty
+      }
+      when (mask.alias) {
+        dst.alias := value.alias
+      }
+      when (mask.prefetch) {
+        dst.prefetch := value.prefetch
+      }
+      mask.clients.zipWithIndex.foreach { case (enable, i) =>
+        when (enable) {
+          dst.clients(i) := value.clients(i)
+        }
+      }
+    }
+  }
+
+  updatePrefill(prefill_meta_next, io.sa_meta_write_en, io.sa_meta_write_meta)
+  updatePrefill(prefill_meta_next, io.evt_meta_write_en, io.evt_meta_write_meta)
+  updatePrefill(prefill_meta_next, io.snp_meta_write_en, io.snp_meta_write_meta)
+
+  p_prefill_miss_meta := prefill_meta_next
+
+  io.prefill_active := p_prefill_any
   io.prefill_meta_valid := p_prefill_miss && p_prefill_miss_meta.state =/= MetaState.I
   io.prefill_meta := p_prefill_miss_meta
 
   // --------------------------------
-  // A replacement commits pending-fill fields only when no newer local write
-  // exists. Registered masks cover earlier local updates; live SNP/EVT masks
-  // cover same-cycle updates. REQ state writes already stall EVT through
-  // peer_meta_write_state, so the live EVT state mask is excluded here to avoid
-  // a combinational loop.
   val repl_tshr_meta_wr = p_prefill_any && io.repl_done
-  val repl_state_in_local = io.tshr_meta_modified_mask.state || io.snp_meta_write_en.state
-  val repl_dirty_in_local = io.tshr_meta_modified_mask.dirty ||
-                            io.snp_meta_write_en.dirty || io.evt_meta_write_en.dirty
-  val repl_clients_in_local = (io.tshr_meta_modified_mask.clients.asUInt |
-                               io.snp_meta_write_en.clients.asUInt |
-                               io.evt_meta_write_en.clients.asUInt).orR
-  val repl_alias_in_local = io.tshr_meta_modified_mask.alias ||
-                            io.snp_meta_write_en.alias || io.evt_meta_write_en.alias
-  val repl_prefetch_in_local = io.tshr_meta_modified_mask.prefetch ||
-                               io.snp_meta_write_en.prefetch || io.evt_meta_write_en.prefetch
 
-  val tshr_meta_wr_state_UU = meta_wr_state_UU && !p_prefill_miss
-  val tshr_meta_wr_state_US = meta_wr_state_US && !p_prefill_miss
-  val tshr_meta_wr_state_S = meta_wr_state_S && !p_prefill_miss
-  val tshr_meta_wr_state_I = meta_wr_state_I && !p_prefill_miss
+  val tshr_meta_wr_state_UU = meta_wr_state_UU && !p_prefill_any
+  val tshr_meta_wr_state_US = meta_wr_state_US && !p_prefill_any
+  val tshr_meta_wr_state_S = meta_wr_state_S && !p_prefill_any
+  val tshr_meta_wr_state_I = meta_wr_state_I && !p_prefill_any
 
-  // Preserve every local SNP/EVT field update instead of restoring older
-  // pending-fill values at the replacement commit.
-  val tshr_meta_wr_state = !p_prefill_miss && (meta_wr_state_UU ||
+  val tshr_meta_wr_state = (!p_prefill_any && (meta_wr_state_UU ||
                                           meta_wr_state_US ||
                                           meta_wr_state_S ||
-                                          meta_wr_state_I) ||
-                           repl_tshr_meta_wr && !repl_state_in_local
+                                          meta_wr_state_I)) || repl_tshr_meta_wr
 
-  val tshr_meta_wr_dirty = !p_prefill_miss && (meta_wr_dirty_set ||
-                                          meta_wr_dirty_clr) ||
-                           repl_tshr_meta_wr && !repl_dirty_in_local
+  val tshr_meta_wr_dirty = (!p_prefill_any && (meta_wr_dirty_set ||
+                                          meta_wr_dirty_clr)) || repl_tshr_meta_wr
 
-  val tshr_meta_wr_client = (!p_prefill_miss && (meta_wr_client_set ||
-                                            meta_wr_client_clr) ||
-                             repl_tshr_meta_wr && !repl_clients_in_local) && !p_rxreq_readonce
+  val tshr_meta_wr_client = ((!p_prefill_any && (meta_wr_client_set ||
+                                            meta_wr_client_clr)) ||
+                             repl_tshr_meta_wr) && !p_rxreq_readonce
 
-  val tshr_meta_wr_alias = (!p_prefill_miss && meta_wr_alias ||
-                            repl_tshr_meta_wr && !repl_alias_in_local) && !p_rxreq_readonce
+  val tshr_meta_wr_alias = ((!p_prefill_any && meta_wr_alias) ||
+                            repl_tshr_meta_wr) && !p_rxreq_readonce
 
-  val tshr_meta_wr_prefetch = repl_tshr_meta_wr && !repl_prefetch_in_local ||
-                              (!p_prefill_miss && tshr_meta_wr_state && (
+  val tshr_meta_wr_prefetch = repl_tshr_meta_wr ||
+                              (!p_prefill_any && tshr_meta_wr_state && (
                                 p_rxreq_readshared || p_rxreq_readunique || p_rxreq_makeunique ||
                                 (p_prefill_hit && (p_rxreq_stashshared || p_rxreq_stashunique))
                               ))
@@ -1507,54 +1526,30 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   io.tshr_meta_write_en.state := tshr_meta_wr_state
   io.tshr_meta_write_meta.state := Mux(
-    p_prefill_miss,
-    p_prefill_miss_meta.state,
-    Mux(
-      p_prefill_hit && io.repl_done,
-      dirResult.state,
-      ParallelMux(Seq(
-        (meta_wr_state_UU, MetaState.UU),
-        (meta_wr_state_US, MetaState.US),
-        (meta_wr_state_S , MetaState.S ),
-        (meta_wr_state_I , MetaState.I )
-      ))
-    )
+    p_prefill_any,
+    prefill_meta_next.state,
+    ParallelMux(Seq(
+      (meta_wr_state_UU, MetaState.UU),
+      (meta_wr_state_US, MetaState.US),
+      (meta_wr_state_S , MetaState.S ),
+      (meta_wr_state_I , MetaState.I )
+    ))
   )
 
   io.tshr_meta_write_en.dirty := tshr_meta_wr_dirty
-  io.tshr_meta_write_meta.dirty := Mux(
-    p_prefill_miss,
-    p_prefill_miss_meta.dirty,
-    Mux(p_prefill_hit && io.repl_done, dirResult.dirty, meta_wr_dirty_set)
-  )
+  io.tshr_meta_write_meta.dirty := Mux(p_prefill_any, prefill_meta_next.dirty, meta_wr_dirty_set)
 
-  io.tshr_meta_write_en.clients.zip(p_rxreq_client).foreach { case (en, client) => 
-    en := client && tshr_meta_wr_client 
+  io.tshr_meta_write_en.clients.zip(p_rxreq_client).foreach { case (en, client) =>
+    en := client && tshr_meta_wr_client
   }
   io.tshr_meta_write_meta.clients.zipWithIndex.foreach { case (meta, i) =>
-    meta := Mux(
-      p_prefill_miss,
-      p_prefill_miss_meta.clients(i),
-      Mux(
-        p_prefill_hit && io.repl_done,
-        dirResult.clients(i),
-        p_rxreq_client(i) && meta_wr_client_set
-      )
-    )
+    meta := Mux(p_prefill_any, prefill_meta_next.clients(i), p_rxreq_client(i) && meta_wr_client_set)
   }
 
   io.tshr_meta_write_en.alias := tshr_meta_wr_alias
-  io.tshr_meta_write_meta.alias := Mux(
-    p_prefill_miss,
-    p_prefill_miss_meta.alias,
-    Mux(p_prefill_hit && io.repl_done, dirResult.alias, p_rxreq.TagAlias)
-  )
+  io.tshr_meta_write_meta.alias := Mux(p_prefill_any, prefill_meta_next.alias, p_rxreq.TagAlias)
   io.tshr_meta_write_en.prefetch := tshr_meta_wr_prefetch
-  io.tshr_meta_write_meta.prefetch := Mux(
-    p_prefill_miss || (p_prefill_hit && !io.repl_done),
-    p_prefill_miss_meta.prefetch,
-    Mux(p_prefill_hit && io.repl_done, dirResult.prefetch, false.B)
-  )
+  io.tshr_meta_write_meta.prefetch := Mux(p_prefill_any, prefill_meta_next.prefetch, false.B)
   // ----------------------------------------------------------------
 
   // -- Interactions with TSHR local data and Data Storage Read
@@ -1843,7 +1838,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (rxreq_fire) {
     p_prefill_miss := expect_miss_replace
     p_prefill_hit := rxreq_hit_lock_conflict
-    p_prefill_miss_meta := 0.U.asTypeOf(p_prefill_miss_meta)
+    p_prefill_miss_meta.state := dirResult.state
+    p_prefill_miss_meta.dirty := dirResult.dirty
+    p_prefill_miss_meta.clients := dirResult.clients
+    p_prefill_miss_meta.alias := dirResult.alias
     p_prefill_miss_meta.prefetch := expect_replace && (rxreq_stashshared || rxreq_stashunique)
   }
 
