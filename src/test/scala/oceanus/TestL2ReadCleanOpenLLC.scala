@@ -39,6 +39,9 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
   hnMemory := BoringUtils.bore(llc.slice.memUnit.buffer)
   val hnBypass = IO(Output(Vec(2, Bool())))
   hnBypass := VecInit(BoringUtils.bore(llc.slice.memUnit.io.bypassData).map(_.valid))
+  val hnUrgent = IO(Output(Valid(new xscache.openLLC.Task)))
+  hnUrgent.valid := BoringUtils.bore(llc.slice.memUnit.io.urgentRead.valid)
+  hnUrgent.bits := BoringUtils.bore(llc.slice.memUnit.io.urgentRead.bits)
   val rxData = IO(Output(Vec(nMSHR, Valid(new oceanus.chi.bundle.CHIBundleDAT))))
   val last = IO(Output(Vec(nMSHR, Bool())))
   slice.tshrs.zipWithIndex.foreach { case(t,i) =>
@@ -87,7 +90,9 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     val readDelivered=mutable.Map.empty[BigInt,Set[Int]].withDefaultValue(Set.empty)
     var memoryWritesEnabled=false;var memoryLatency=0;var holdWriteDBID=false;var releaseWriteComp=false
     var bypassBeats=0;var blockedWriteCycles=0
+    var writeRequestPause=0;var writeRequestStalls=0;var urgentCycles=0
     val l2SnpQ=mutable.Queue.empty[Snp];val ackQ=mutable.Queue.empty[(Int,Rsp)]
+    val setupResponseResp=mutable.Map.empty[BigInt,Int]
     val setupDat=mutable.ArrayBuffer.empty[Dat];val setupRsp=mutable.ArrayBuffer.empty[(BigInt,Int,BigInt)]
     val queries=mutable.ArrayBuffer.empty[Query];val outputs=mutable.ArrayBuffer.empty[Dat]
     val stores=mutable.ArrayBuffer.empty[(BigInt,BigInt,Boolean)]
@@ -99,6 +104,10 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var cycle=0;var setupTxn=128;var memReads=0;var memWrites=0;var snps=0;var l2Reqs=0;var compAcks=0
     var stallUntil=0;var ackDelay=30;var holdSecondUntil=0;var l2Accepted=0;var lastCount=0
     var upAck:Option[BigInt]=None
+    var expectedL2Opcode=2
+    val l2OpcodeByTxn=mutable.Map.empty[BigInt,Int]
+    val demandData=mutable.ArrayBuffer.empty[(BigInt,Int,BigInt,BigInt,BigInt)]
+    var captureDemand=false
     var currentCase="init"
     var held:Option[Dat]=None
     var reversePending:Option[Dat]=None
@@ -117,6 +126,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var concurrentSnoops=0
     var withheldTail:Option[Dat]=None
     val withheldNew=mutable.ArrayBuffer.empty[Dat]
+    var replacementID=BigInt(-1)
+    var replacementRefillBeforeTail=false;var replacementReleasedBeforeTail=false
     var r1OldID=BigInt(-1)
     var r1RefillEarly=false
     var allowExpectedR1Corruption=false
@@ -135,7 +146,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val f=dut.io.chi.txreq.flit
         val q=Req(n(f.Opcode.get).toInt,n(f.Addr.get),n(f.TxnID.get),n(f.SrcID.get).toInt,
           n(f.ExpCompAck.get)!=0,n(f.MemAttr.get).toInt,n(f.SnpAttr_DoDWT.get)!=0)
-        assert(q.op==2,s"real L2 PF generated opcode=${q.op} case=$currentCase")
+        assert(q.op==expectedL2Opcode,s"real L2 request opcode=${q.op} expected=$expectedL2Opcode case=$currentCase")
+        l2OpcodeByTxn(q.txn)=q.op
         assert(q.src==0 && q.ack && q.snp)
         reqQ.enqueue(q);requestAddr(q.txn)=q.addr;l2Reqs+=1
         println(s"L2_REQ cycle=$cycle case=$currentCase opcode=${q.op} pa=0x${q.addr.toString(16)} txn=${q.txn} mem=${q.mem}")
@@ -212,6 +224,12 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         f.poke(0.U.asTypeOf(f));f.opcode.poke(r.op.U);f.txnID.poke(r.txn.U);f.dbID.poke(r.db.U)
       }
       if(memoryWritesEnabled)dut.hn.sn.tx.dat.ready.poke((cycle%9>=4).B)
+      if(b(dut.hnUrgent.valid)){urgentCycles+=1;println(s"URGENT_READ cycle=$cycle reqID=${n(dut.hnUrgent.bits.reqID)}")}
+      if(memoryWritesEnabled){
+        val pause=writeRequestPause>0&&b(dut.hn.sn.tx.req.valid)&&n(dut.hn.sn.tx.req.bits.opcode)==0x1d
+        dut.hn.sn.tx.req.ready.poke((!pause).B)
+        if(pause){writeRequestPause-=1;writeRequestStalls+=1}
+      }
       val reqFire=b(dut.hn.rn.tx.req.valid)&&b(dut.hn.rn.tx.req.ready)
       val datFire=b(dut.hn.rn.tx.dat.valid)&&b(dut.hn.rn.tx.dat.ready)
       val rspFire=b(dut.hn.rn.tx.rsp.valid)&&b(dut.hn.rn.tx.rsp.ready)
@@ -264,6 +282,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         snps+=1;val pa=n(f.addr)<<3
         snoopEvents+=((cycle,n(f.opcode).toInt,pa,mask))
         if(currentCase=="R1-original")r1OldID=n(f.txnID)
+        if(currentCase=="sf-dirty-peers-target")replacementID=n(f.txnID)
         println(s"LLC_SNOOP cycle=$cycle op=${n(f.opcode)} pa=0x${pa.toString(16)} mask=$mask")
         if(mask.head && currentCase.startsWith("returning-snoop")){
           concurrentSnoops+=1;seenSnoop=cycle
@@ -309,7 +328,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
               println(s"R1_CORRUPT_COMPDATA cycle=$cycle newPA=0x${currentPA.toString(16)} oldReqID=$r1OldID id=${d.id} actual=0x${d.data.toString(16)} expected=0x${currentExpected(d.id/2).toString(16)}")
             } else assert(d.data==expectedData(d.id/2),s"LLC data mismatch case=$currentCase DataID=${d.id}")
             assert(d.resp==expectedResp,s"LLC response mismatch case=$currentCase actual=${d.resp} expected=$expectedResp")
-            assert(d.resp==1||d.resp==2,s"illegal ReadClean Resp/PD=${d.resp}")
+            if(l2OpcodeByTxn(d.txn)==2)assert(d.resp==1||d.resp==2,s"illegal ReadClean Resp/PD=${d.resp}")
             if(reverseTransport && d.id==0)reversePending=Some(d)
             else if(reverseTransport){l2DatQ.enqueue(d,reversePending.get);reversePending=None}
             else l2DatQ.enqueue(d)
@@ -322,7 +341,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       } else assert(held.isEmpty,"LLC DAT withdrawn under backpressure")
       if(b(dut.hn.rn.rx.rsp.valid)&&b(dut.hn.rn.rx.rsp.ready)) {
         val f=dut.hn.rn.rx.rsp.bits
-        if(n(f.txnID)>=128)setupRsp+=((n(f.txnID),n(f.opcode).toInt,n(f.dbID)))
+        if(n(f.txnID)>=128){
+          setupRsp+=((n(f.txnID),n(f.opcode).toInt,n(f.dbID)))
+          setupResponseResp(n(f.txnID))=n(f.resp).toInt
+          println(s"EXTERNAL_RN_RSP cycle=$cycle txn=${n(f.txnID)} op=${n(f.opcode)} resp=${n(f.resp)} db=${n(f.dbID)}")
+        }
         else l2RspQ.enqueue(Rsp(n(f.opcode).toInt,n(f.txnID),n(f.srcID).toInt,n(f.resp).toInt,n(f.tgtID).toInt))
       }
       dut.rxData.zipWithIndex.foreach {case(v,i)=>if(b(v.valid)) {
@@ -337,9 +360,29 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
       }
+      if(captureDemand){
+        val port=dut.io.t1p.head.DnDAT
+        if(b(port.valid)&&b(port.ready)){
+          val f=port.bits
+          demandData+=((n(f.TxnID),n(f.DataID).toInt,n(f.Data),n(f.Resp),n(f.DBID)))
+          println(s"SC_DEMAND_DAT cycle=$cycle txn=${n(f.TxnID)} id=${n(f.DataID)} resp=${n(f.Resp)} dbid=${n(f.DBID)} data=0x${n(f.Data).toString(16)}")
+          if(n(f.DataID)==1)upAck=Some(n(f.DBID))
+        }
+      }
       for(port<-dut.io.t1p)if(b(port.DnSNP.valid)&&b(port.DnSNP.ready)) {
         // ReadOnce never installs an upstream coherent copy.
         up.driveUpSnpResp(SnpTxnID(n(port.DnSNP.bits.TxnID)),n(port.DnSNP.bits.SrcID))
+      }
+      if(replacementID>=0 && currentCase=="sf-dirty-peers-target"){
+        val pendingTail=datQ.exists(d=>d.txn==replacementID&&d.id==2)
+        if(pendingTail&&b(dut.hnRefillTask.valid)&&n(dut.hnRefillTask.bits.reqID)==replacementID){
+          replacementRefillBeforeTail=true
+          println(s"R1_REPLACEMENT_REFILL_BEFORE_TAIL cycle=$cycle reqID=$replacementID dirty=${n(dut.hnRefillTask.bits.resp)}")
+        }
+        if(pendingTail&&replacementRefillBeforeTail&&dut.hnRefills.forall(e=> !b(e.valid)||n(e.task.reqID)!=replacementID)){
+          if(!replacementReleasedBeforeTail)println(s"R1_REPLACEMENT_RELEASE_BEFORE_TAIL cycle=$cycle reqID=$replacementID")
+          replacementReleasedBeforeTail=true
+        }
       }
       if(withheldTail.nonEmpty && b(dut.hnRefillTask.valid) && n(dut.hnRefillTask.bits.reqID)==r1OldID){
         r1RefillEarly=true
@@ -356,7 +399,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     def drain():Unit={for(_<-0 until 15)tick();waitFor(quiet);for(_<-0 until 8)tick()}
     def request(op:Int,pa:BigInt,src:Int):BigInt={
       require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
-      setupTxn+=1;reqQ.enqueue(Req(op,pa,setupTxn,src,op==2||op==0x26||op==7));BigInt(setupTxn)}
+      setupTxn+=1;reqQ.enqueue(Req(op,pa,setupTxn,src,op==2||op==0x26||op==7||op==0x0c||op==0x42));BigInt(setupTxn)}
     def setupRead(pa:BigInt,src:Int,expected:Seq[BigInt],resp:Int=2,op:Int=0x26):Unit={
       val count=setupDat.size;val id=request(op,pa,src);waitFor(setupDat.size==count+2)
       val out=setupDat.drop(count).toSeq;assert(out.map(_.txn).forall(_==id)&&out.map(_.resp).forall(_==resp))
@@ -426,6 +469,201 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     if(remaining.nonEmpty) {
       require(rns==3 || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
       remaining.get match {
+        case "sc-local-rs" | "sc-local-ru" =>
+          val a=BigInt(0x3480);memory(a)=clean(a)
+          currentCase="sc-demand-prepare-retained-dirty"
+          setupRead(a,1,clean(a));wb(a,1,dirty(a),6)
+          prefetch("sc-demand-real-L2-ReadClean",a,dirty(a),1,0,0)(q=>
+            assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+          val unique=remaining.contains("sc-local-ru")
+          currentCase=remaining.get
+          val r0=l2Reqs;val m0=memReads;val w0=memWrites;val s0=snps;val q0=queries.size
+          expectedL2Opcode=if(unique)7 else 2
+          expectedByPA(a)=(dirty(a),if(unique)6 else 1)
+          captureDemand=true;upTxn+=1
+          val op=if(unique)CCHIOpcode.ReadUnique.opcode else CCHIOpcode.ReadShared.opcode
+          up.driveRead(UpRequestSpec(MasterId.t1p0,upTxn,cfg.upstream.type1.head.nid,0,op,a))
+          waitFor(b(dut.io.t1p.head.UpREQ.ready));tick();up.clearUpReq()
+          waitFor(demandData.size==2);drain();captureDemand=false
+          assert(demandData.map(_._1).forall(_==upTxn)&&demandData.map(_._2).toSeq==Seq(0,1))
+          assert(demandData.map(_._3).toSeq==dirty(a),"SC subsequent demand read stale or corrupt")
+          assert(memReads==m0&&memWrites==w0&&snps==s0)
+          if(unique){
+            assert(l2Reqs==r0+1)
+            val q=queries.drop(q0).find(q=>q.op==7&&q.addr==a&& !q.refill).get
+            assert(q.self&&q.dirty&&q.mask==Seq(true,false,false)&&q.selfWrite&& !q.validAfter,
+              "SC->RU did not transfer dirty responsibility and withdraw HN self")
+          }else assert(l2Reqs==r0,"local SC ReadShared unexpectedly requested HN")
+          println(s"SC_LOCAL_DEMAND_PASS kind=${if(unique)"RU"else"RS"} originalReadCleanSC=true originalPD0=true latestData=true newHNRequests=${l2Reqs-r0} memWrites=0 HNselfWithdrawn=$unique drained=true")
+        case "sc-followup" =>
+          val scenario=args.find(_.startsWith("--scenario=")).get.drop(11)
+          require(Set("same-ru-wb","evict-rnsd","other-rc","other-rnsd","other-ru-wb","other-mu-wb","evict","weoe","cleaning")(scenario))
+          val a=BigInt(0x3580);val original=dirty(a);val modified=original.map(_^BigInt("1122334455667788"*4,16))
+          memory(a)=clean(a);currentCase=s"sc-followup-$scenario-prepare"
+          setupRead(a,1,clean(a));wb(a,1,original,6)
+          val realL2Initial=scenario=="other-ru-wb"||scenario=="other-mu-wb"
+          if(realL2Initial)prefetch(s"$scenario-initial-real-L2-RC",a,original,1,0,0)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+          else {
+            val q0=queries.size;val m0=memReads;val s0=snps;val w0=memWrites
+            setupRead(a,1,original,1,2)
+            val q=queries.drop(q0).find(q=>q.op==2&& !q.refill).get
+            assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter&&q.selfWrite)
+            assert(memReads==m0&&snps==s0&&memWrites==w0)
+            peer((a,1))=(1,original,false)
+          }
+          currentCase=s"sc-followup-$scenario"
+          val q0=queries.size;val s0=snoopEvents.size;val m0=memReads;val w0=memWrites
+          def query(op:Int)=queries.drop(q0).find(q=>q.addr==a&&q.op==op&& !q.refill).get
+          def checkExclusive(op:Int,oldMask:Seq[Boolean]):Unit={
+            val q=query(op)
+            assert(q.self&&q.dirty&&q.mask==oldMask&&q.selfWrite&& !q.validAfter,"exclusive did not withdraw retained HN dirty self")
+          }
+          def noData(op:Int,ack:Boolean,resp:Int):Unit={
+            val before=setupRsp.size;val id=request(op,a,1)
+            waitFor(setupRsp.size==before+1)
+            val (tid,r,db)=setupRsp.last
+            assert(tid==id&&r==4&&setupResponseResp(id)==resp)
+            if(ack){
+              for(_<-0 until 40){tick();assert(dut.hnResponses.exists(e=>b(e.valid)&&n(e.task.reqID)==db&& !b(e.state.w_compack)),"dataless response released before ACK")}
+              rspQ.enqueue(Rsp(2,db,1))
+            }
+            drain()
+          }
+          var finalData=original;var finalResp=1
+          scenario match {
+            case "same-ru-wb" | "evict-rnsd" =>
+              if(scenario=="evict-rnsd"){
+                evict(a,1);val q=query(0x0d);assert(q.self&&q.dirty&&q.sfWrite&& !q.sfMask(1))
+              }
+              val op=if(scenario=="same-ru-wb")7 else 0x26
+              setupRead(a,1,original,6,op);checkExclusive(op,if(op==7)Seq(false,true,false)else Seq(false,false,false))
+              assert(snoopEvents.size==s0&&memReads==m0&&memWrites==w0)
+              wb(a,1,modified,6);finalData=modified
+            case "other-rc" | "other-rnsd" =>
+              val op=if(scenario=="other-rc")2 else 0x26
+              setupRead(a,2,original,1,op);val q=query(op)
+              assert(q.self&&q.dirty&&q.mask==Seq(false,true,false)&&q.validAfter&&q.dirtyAfter&&q.sfWrite&&q.sfMask==Seq(false,true,true))
+              peer((a,2))=(1,original,false)
+              assert(snoopEvents.size==s0&&memReads==m0&&memWrites==w0)
+            case "other-ru-wb" | "other-mu-wb" =>
+              val op=if(scenario=="other-ru-wb")7 else 0x0c
+              if(op==7)setupRead(a,1,original,6,7) else noData(op,true,2)
+              checkExclusive(op,Seq(true,false,false))
+              val events=snoopEvents.drop(s0).toSeq
+              assert(events.size==1&&events.head._2==(if(op==7)7 else 0x0a)&&events.head._3==a&&events.head._4==Seq(true,false,false))
+              assert(memReads==m0&&memWrites==w0)
+              wb(a,1,modified,6);finalData=modified
+            case "evict" | "weoe" =>
+              if(scenario=="evict")evict(a,1)else noData(0x42,true,0)
+              val q=query(if(scenario=="evict")0x0d else 0x42)
+              assert(q.self&&q.dirty&&q.retained&&q.sfWrite&& !q.sfMask(1))
+              assert(snoopEvents.size==s0&&memReads==m0&&memWrites==w0)
+            case "cleaning" =>
+              memoryWritesEnabled=true;releaseWriteComp=true;expectedWriteData(a)=original
+              noData(8,false,0);val q=query(8)
+              assert(q.self&&q.dirty&&q.retained&&q.selfWrite&&q.validAfter&& !q.dirtyAfter)
+              assert(memWrites==w0+1&&memory(a)==original&&snoopEvents.size==s0)
+          }
+          // For non-cleaning cases the dirty data remains newer than memory.
+          if(scenario!="cleaning")assert(memory(a)==clean(a)&&memWrites==w0)
+          prefetch(s"$scenario-final-actual-L2-RC",a,finalData,finalResp,0,0)(q=>{
+            assert(q.self&&q.validAfter)
+            if(scenario!="cleaning")assert(q.dirty&&q.dirtyAfter)else assert(!q.dirty&& !q.dirtyAfter)
+          })
+          println(s"SC_FOLLOWUP_PASS scenario=$scenario latestDataAtRealL2=true ReadCleanPD0=true writes=${memWrites-w0} finalHNdirty=${scenario!="cleaning"} drained=true")
+        case "sc-capacity-rc" | "wb-urgent-bypass" =>
+          val urgent=remaining.contains("wb-urgent-bypass")
+          val a=BigInt(0x3680);val data=dirty(a);memory(a)=clean(a)
+          currentCase=s"${remaining.get}-prepare-SC"
+          setupRead(a,1,clean(a));wb(a,1,data,6);setupRead(a,1,data,1,2)
+          peer((a,1))=(if(urgent)0 else 1,data,urgent)
+          val snoop0=snoopEvents.size
+          memoryWritesEnabled=true;holdWriteDBID=true;expectedWriteData(a)=data
+          if(urgent)writeRequestPause=80
+          for(k<-1 to 4){
+            val f=(a^BigInt(0x400))+BigInt(k*0x800);memory(f)=clean(f)
+            currentCase=s"${remaining.get}-capacity-fill-$k"
+            setupRead(f,2,clean(f))
+            if(k<4)wb(f,2,clean(f),2)
+            else {
+              val before=setupRsp.size;val id=request(0x1b,f,2);waitFor(setupRsp.size==before+1)
+              assert(setupRsp.last._1==id&&setupRsp.last._2==5)
+              val db=setupRsp.last._3
+              datQ.enqueue(Dat(2,db,2,clean(f)(0),0,2),Dat(2,db,2,clean(f)(1),2,2))
+            }
+          }
+          waitFor(writeCaptures.nonEmpty)
+          assert(writeCaptures.size==1&&writeCaptures.head.pa==a,"capacity setup did not evict retained dirty A")
+          assert(snoopEvents.size==snoop0,"self eviction unexpectedly invalidated retained SC peer")
+          assert(memory(a)==clean(a)&&dut.hnMemory.exists(e=>b(e.valid)&& !b(e.state.w_dbid)))
+          if(urgent)assert(writeRequestStalls==80,"write request backpressure window not reached")
+          println(s"SC_RETAINED_SELF_EVICTED cycle=$cycle peerSCstillPresent=true dirtyAAtWriteBuffer=true memoryOld=true requestStalls=$writeRequestStalls")
+          currentCase=remaining.get
+          currentPA=a;currentExpected=data;currentExpectedResp=1;expectedByPA(a)=(data,1)
+          val st0=stores.size;val q0=queries.size;val mr0=memReads;val by0=bypassBeats;val u0=urgentCycles
+          stallUntil=cycle+40
+          val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(a.U)
+          recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+          waitFor(stores.size==st0+1)
+          assert(stores.last==(a,data(0)|(data(1)<<256),false)&&memReads==mr0&&memWrites==1)
+          val q=queries.drop(q0).find(q=>q.op==2&&q.addr==a&& !q.refill).get
+          assert(!q.self&&q.mask==Seq(false,true,false),"SC peer did not survive HN self eviction")
+          if(urgent)assert(urgentCycles>u0&&bypassBeats==by0+2,"no genuine urgentRead write-buffer bypass")
+          else assert(urgentCycles==u0&&bypassBeats==by0,"peer data path unexpectedly used urgentRead")
+          val w=writeCaptures.head
+          assert(w.beats.isEmpty&&memory(a)==clean(a))
+          holdWriteDBID=false;waitFor(w.beats.size==2)
+          for(_<-0 until 30){tick();assert(dut.hnMemory.exists(e=>b(e.valid)&&n(e.task.reqID)==w.txn&& !b(e.state.w_comp)),"write responsibility lost before Comp")}
+          releaseWriteComp=true;drain();assert(memory(a)==data)
+          readBack(a,data)
+          println(s"SC_CAPACITY_READ_PASS urgent=$urgent realL2SC=true PD0=true latestDataAtPFAndDS=true independentCapacityWrites=1 requestStalls=$writeRequestStalls urgentCycles=${urgentCycles-u0} bypassBeats=${bypassBeats-by0} writeResponsibilityHeldUntilComp=true drained=true")
+        case "sf-dirty-peers" =>
+          val reverse=args.contains("--clean-first");val base=BigInt(0x3a00)
+          currentCase="sf-dirty-peers-prepare"
+          val lines=(0 until 4).map(k=>base+BigInt(k*0x800))
+          for(a<-lines){
+            memory(a)=clean(a);setupRead(a,1,clean(a))
+            // RN1 legally modifies UC and retains SD when sharing with RN2.
+            peer((a,1))=(3,dirty(a),false);setupRead(a,2,dirty(a),1)
+            // Replacement SnpUnique invalidates both: RN1 hands dirty to HN.
+            peer((a,1))=(4,dirty(a),false);peer((a,2))=(0,dirty(a),false)
+          }
+          peerOrderReverse=reverse;peerSpacing=40
+          val target=base+BigInt(4*0x800);memory(target)=clean(target)
+          val q0=queries.size;val s0=snoopEvents.size
+          prefetch("sf-dirty-peers-target",target,clean(target),2,1,1)(q=>assert(!q.self&& !q.clients))
+          val ev=snoopEvents.drop(s0).toSeq
+          assert(ev.size==1&&ev.head._2==7&&lines.contains(ev.head._3)&&ev.head._4==Seq(false,true,true))
+          val victim=ev.head._3
+          val rf=queries.drop(q0).find(q=>q.refill&&q.addr==victim).get
+          assert(rf.validAfter&&rf.dirtyAfter&&memWrites==0,"multi-peer dirty victim lost dirty responsibility")
+          peerOrderReverse=false;peerSpacing=0
+          prefetch("sf-dirty-victim-actual-L2-read",victim,dirty(victim),1,0,1)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+          assert(replacementRefillBeforeTail&&replacementReleasedBeforeTail,"fixture did not reach known R1 replacement tail window")
+          println(s"R1_MANIFESTATION_MULTI_PEER_DIRTY_VICTIM dirtyFirst=${!reverse} actualVictim=0x${victim.toString(16)} dirtyRetained=true latestDataAtRealL2=true PD0=true memWrites=0 refillAndReleaseBeforePeerTail=true noReqIDReuseInThisCase=true overallValidationPassed=false")
+        case "snpunique-early-ack" =>
+          val a=BigInt(0x3780);val data=clean(a);memory(a)=data
+          currentCase="returning-snoop-SnpUnique-early-ack"
+          currentPA=a;currentExpected=data;currentExpectedResp=2;expectedByPA(a)=(data,2)
+          ackDelay=0;extraBeatGap=160;stallUntil=cycle+40
+          val out0=setupDat.size;var peerID=BigInt(-1)
+          concurrentAtFirst=Some(()=>{
+            setupTxn+=1;peerID=setupTxn;autoAckTxn=Some(peerID)
+            reqQ.enqueue(Req(7,a,peerID,1,true))
+          })
+          val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(a.U)
+          recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+          waitFor(seenSecond>=0&&setupDat.size==out0+2);drain()
+          assert(concurrentStarted&&seenFirst>=0&&seenFirst<seenSnoop&&seenSnoop<seenSecond&&forwardedAck<seenSnoop,
+            "fixture did not place genuine SnpUnique between actual L2 data beats after early ACK")
+          val out=setupDat.drop(out0).toSeq
+          assert(out.map(_.txn)==Seq(peerID,peerID)&&out.map(_.id)==Seq(0,2)&&out.map(_.data)==data&&out.forall(_.resp==2))
+          assert(snoopEvents.size==1&&snoopEvents.head._2==7&&snoopEvents.head._3==a&&snoopEvents.head._4==Seq(true,false,false))
+          assert(memWrites==0&&dut.hnResponses.forall(e=> !b(e.valid)))
+          val residents=dut.storedValid.zip(dut.storedLines).filter{case(v,l)=>b(v)&&n(l.blockPA)==(a>>6)}
+          println(s"SNPUNIQUE_EARLY_ACK_STATE first=$seenFirst ack=$forwardedAck snoop=$seenSnoop second=$seenSecond remoteRU_UC=true localPFresident=${residents.nonEmpty} localUnique=${residents.exists(x=>b(x._2.unique))} reqIDReuse=false multiPeer=false drained=true")
+          assert(residents.isEmpty,"NEW_CORRECTNESS_SNPUNIQUE_LATE_PF_RESURRECTION: invalidating snoop completed but delayed tail installed old PF copy while remote RN holds UC")
+          println("SNPUNIQUE_EARLY_ACK_CHARACTERIZED noLatePFResurrection=true remoteUC=true overallValidationPassed=false")
         case "peer-tail-reuse" =>
           // Establish B first, with an external clean unique owner. No PF
           // downgrade or snoop-to-L2 is involved in this entire experiment.
