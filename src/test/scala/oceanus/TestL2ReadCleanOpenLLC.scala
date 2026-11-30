@@ -10,10 +10,11 @@ import oceanus.compactchi.CCHIOpcode
 import utility._
 import scala.collection.mutable
 
-/** Two real endpoints. The host is a lossless, field-preserving CHI transport
+/** Two real endpoints. The host normally provides a lossless, field-preserving CHI transport
   * between L2's credit link and Slice's Decoupled interface. It also models
   * memory and external RNs. No state is forced and no response data is invented
-  * on the LLC -> L2 leg. Production RTL is unchanged. */
+  * on the LLC -> L2 leg. The opt-in split test decomposes genuine CompData
+  * into DataSepResp and RespSepData in this host only. Production RTL is unchanged. */
 class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extends PrefetchBufferTop(cfg) {
   val llc = Module(new ReadCleanSliceHarness)
   val hn = IO(llc.io.cloneType)
@@ -44,9 +45,14 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
   hnUrgent.bits := BoringUtils.bore(llc.slice.memUnit.io.urgentRead.bits)
   val rxData = IO(Output(Vec(nMSHR, Valid(new oceanus.chi.bundle.CHIBundleDAT))))
   val last = IO(Output(Vec(nMSHR, Bool())))
+  val readWait = IO(Output(Vec(nMSHR, Vec(3, Bool()))))
+  val tshrValid = IO(Output(Vec(nMSHR, Bool())))
   slice.tshrs.zipWithIndex.foreach { case(t,i) =>
     rxData(i) := BoringUtils.bore(t.io.DnRXDAT)
     last(i) := BoringUtils.bore(t.tshr_buffer_wen_last)
+    readWait(i) := VecInit(BoringUtils.bore(t.vPipeREQ.w_rd_dn_data0),
+      BoringUtils.bore(t.vPipeREQ.w_rd_dn_data2), BoringUtils.bore(t.vPipeREQ.w_rd_dn_comp))
+    tshrValid(i) := BoringUtils.bore(t.io.valid)
   }
 }
 
@@ -55,6 +61,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
   val rns = args.find(_.startsWith("--rns=")).map(_.drop(6).toInt).getOrElse(1)
   val reverseTransport = args.contains("--reverse-transport")
   val remaining = args.find(_.startsWith("--remaining=")).map(_.drop(12))
+  val splitOrder = args.find(_.startsWith("--split-order=")).map(_.drop(14)).getOrElse("rsp-first")
+  require(Set("rsp-first","rsp-middle","rsp-last")(splitOrder))
   val cfg = new L2Configuration(0, true, Seq(0), pfRecvEnable = true)
   val params = new Config((_,_,_) => {
     case L2ParamsKey => L2Params(mshrSize=8, ways=4, sets=32, replacement="plru", prefetchBufferEntries=2)
@@ -75,7 +83,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     dn.useExternalCHIOrdering()
     case class Req(op:Int,addr:BigInt,txn:BigInt,src:Int,ack:Boolean,mem:Int=13,snp:Boolean=true)
     case class Dat(op:Int,txn:BigInt,resp:Int,data:BigInt,id:Int,src:Int=0,tgt:Int=0,db:BigInt=0,home:Int=0)
-    case class Rsp(op:Int,txn:BigInt,src:Int=0,resp:Int=0,tgt:Int=0)
+    case class Rsp(op:Int,txn:BigInt,src:Int=0,resp:Int=0,tgt:Int=0,db:BigInt=0)
     case class Snp(op:Int,addr:BigInt,txn:BigInt,src:Int,dng:Boolean,ret:Boolean)
     case class Query(op:Int,addr:BigInt,self:Boolean,dirty:Boolean,clients:Boolean,mask:Seq[Boolean],retained:Boolean,
       selfWrite:Boolean,validAfter:Boolean,dirtyAfter:Boolean,sfWrite:Boolean,sfMask:Seq[Boolean],refill:Boolean)
@@ -113,6 +121,14 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var reversePending:Option[Dat]=None
     val interleavePending=mutable.ArrayBuffer.empty[Dat]
     val interleaveDelivered=mutable.ArrayBuffer.empty[(BigInt,Int)]
+    val splitPending=mutable.ArrayBuffer.empty[Dat]
+    val splitEvents=mutable.Queue.empty[Either[Dat,Rsp]]
+    val splitDelivered=mutable.ArrayBuffer.empty[(String,Int)]
+    var splitDue=0
+    var splitTxn:Option[BigInt]=None
+    var splitTemplate:Option[Dat]=None
+    var splitAckCycle= -1
+    var splitWaitCycles=0
     var peerOrderReverse=false
     var peerSpacing=0
     var currentExpected=Seq.empty[BigInt]
@@ -157,6 +173,13 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       if(b(dut.io.chi.txrsp.flitv)) {
         val f=dut.io.chi.txrsp.flit
         val r=Rsp(n(f.Opcode.get).toInt,n(f.TxnID.get),n(f.SrcID.get).toInt,n(f.Resp.get).toInt,n(f.TgtID.get).toInt)
+        if(r.op==2 && splitTxn.nonEmpty){
+          val d=splitTemplate.get
+          assert(r.txn==d.db && r.tgt==d.home && r.src==d.tgt,"split CompAck identity mismatch")
+          assert(splitDelivered.exists(_._1=="R"),"split CompAck preceded RespSepData")
+          splitAckCycle=cycle
+          println(s"SPLIT_COMPACK cycle=$cycle txn=${d.txn} db=${r.txn} home=${r.tgt} dataBeats=${splitDelivered.count(_._1.startsWith("D"))}")
+        }
         if(r.op==2){compAcks+=1;ackQ.enqueue((cycle+ackDelay,r));println(s"L2_COMPACK cycle=$cycle dbid=${r.txn} forwardDue=${cycle+ackDelay}")}
         else {rspQ.enqueue(r);println(s"L2_SNOOP_RSP cycle=$cycle opcode=${r.op} txn=${r.txn} resp=${r.resp}")}
       }
@@ -175,13 +198,26 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         ackProtectedCycles+=1
       }
       while(scheduledReq.headOption.exists(_._1<=cycle))reqQ.enqueue(scheduledReq.dequeue()._2)
-      // Supply only genuine LLC output flits to L2; honour its link credits.
+      // Serialize split events on actual credit-qualified sends, with a long gap
+      // so each receive and its wait-bit transition are observable separately.
+      if(splitEvents.nonEmpty && cycle>=splitDue && l2DatQ.isEmpty && l2RspQ.isEmpty){
+        splitEvents.front match {
+          case Left(d) if dn.canDriveRxDat => l2DatQ.enqueue(d);splitEvents.dequeue()
+          case Right(r) if dn.canDriveRxRsp => l2RspQ.enqueue(r);splitEvents.dequeue()
+          case _ =>
+        }
+      }
+      // Honour L2 credits; split payload and identity come from actual LLC data.
       if(l2DatQ.nonEmpty && dn.canDriveRxDat) {
         val d=l2DatQ.dequeue();val f=dut.io.chi.rxdat.flit
         f.poke(0.U.asTypeOf(f));dut.io.chi.rxdat.flitv.poke(true.B);dut.io.chi.rxdat.flitpend.poke(true.B)
         f.Opcode.get.poke(d.op.U);f.TxnID.get.poke(d.txn.U);f.Resp.get.poke(d.resp.U)
         f.Data.get.poke(d.data.U);f.DataID.get.poke(d.id.U);f.SrcID.get.poke(d.src.U);f.TgtID.get.poke(d.tgt.U)
         f.HomeNID.get.poke(d.home.U);f.DBID.get.poke(d.db.U);f.BE.get.poke(((BigInt(1)<<32)-1).U)
+        if(d.op==11){
+          splitDelivered+=((s"D${d.id}",cycle));splitDue=cycle+25
+          println(s"SPLIT_LINK_DAT cycle=$cycle txn=${d.txn} id=${d.id} resp=${d.resp} db=${d.db} home=${d.home}")
+        }
         if(remaining.contains("parallel-interleave"))interleaveDelivered+=((d.txn,d.id))
         l2Accepted+=1;if(d.id==0)seenFirst=cycle else seenSecond=cycle;println(s"L2_LINK_DAT cycle=$cycle case=$currentCase txn=${d.txn} id=${d.id} resp=${d.resp} data=0x${d.data.toString(16)}")
       }
@@ -190,6 +226,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         f.poke(0.U.asTypeOf(f));dut.io.chi.rxrsp.flitv.poke(true.B);dut.io.chi.rxrsp.flitpend.poke(true.B)
         f.Opcode.get.poke(d.op.U);f.TxnID.get.poke(d.txn.U);f.Resp.get.poke(d.resp.U)
         f.SrcID.get.poke(d.src.U);f.TgtID.get.poke(d.tgt.U)
+        f.DBID_PGroupID_StashGroupID_TagGroupID.get.poke(d.db.U)
+        if(d.op==11){
+          splitDelivered+=(("R",cycle));splitDue=cycle+25
+          println(s"SPLIT_LINK_RSP cycle=$cycle txn=${d.txn} resp=${d.resp} db=${d.db} home=${d.src}")
+        }
       }
       if(l2SnpQ.nonEmpty && dn.canDriveRxSnp) {
         val s=l2SnpQ.dequeue();val f=dut.io.chi.rxsnp.flit
@@ -332,7 +373,25 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             } else assert(d.data==expectedData(d.id/2),s"LLC data mismatch case=$currentCase DataID=${d.id}")
             assert(d.resp==expectedResp,s"LLC response mismatch case=$currentCase actual=${d.resp} expected=$expectedResp")
             if(l2OpcodeByTxn(d.txn)==2)assert(d.resp==1||d.resp==2,s"illegal ReadClean Resp/PD=${d.resp}")
-            if(remaining.contains("parallel-interleave")){
+            if(remaining.contains("split-dynamic")){
+              assert(d.op==4 && Set(0,2)(d.id),"split source must be genuine CompData")
+              splitPending+=d
+              if(splitPending.size==2){
+                val a=splitPending.head;val z=splitPending.last
+                assert(a.id==0 && z.id==2 && a.copy(id=z.id,data=z.data)==z,"split source identity differs between beats")
+                splitTxn=Some(a.txn);splitTemplate=Some(a)
+                val ds=(if(reverseTransport)splitPending.reverse else splitPending).map(x=>Left(x.copy(op=11)):Either[Dat,Rsp]).toSeq
+                val rs=Right(Rsp(11,a.txn,a.home,a.resp,a.tgt,a.db))
+                val events=splitOrder match {
+                  case "rsp-first" => Seq(rs)++ds
+                  case "rsp-middle" => Seq(ds.head,rs,ds.last)
+                  case "rsp-last" => ds++Seq(rs)
+                }
+                splitEvents++=events
+                println(s"SPLIT_CONSTRUCT case=$currentCase order=$splitOrder reverse=$reverseTransport originalTxn=${a.txn} db=${a.db} home=${a.home} resp=${a.resp} payloadFromRealLLC=true")
+              }
+            }
+            else if(remaining.contains("parallel-interleave")){
               interleavePending+=d
               if(interleavePending.size==4){
                 val txns=interleavePending.map(_.txn).distinct.toSeq
@@ -369,6 +428,13 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         if(expectLast){lastCount+=1;tshrBeats(i)=Set.empty}else tshrBeats(i)=before+id
         println(s"L2_TSHR_DAT cycle=$cycle tshr=$i id=$id last=$expectLast resp=${n(f.Resp.get)} data=0x${n(f.Data.get).toString(16)}")
       }}
+      if(splitTxn.nonEmpty && splitDelivered.nonEmpty && cycle>splitDelivered.last._2+5 && splitDelivered.size<3){
+        val i=splitTxn.get.toInt
+        val got=dut.readWait(i).map(b).toSeq
+        val expected=Seq(!splitDelivered.exists(_._1=="D0"),!splitDelivered.exists(_._1=="D2"),!splitDelivered.exists(_._1=="R"))
+        assert(b(dut.tshrValid(i)) && got==expected,s"split wait/lifetime mismatch got=$got expected=$expected")
+        splitWaitCycles+=1
+      }
       if(b(dut.stores.valid)) {
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
@@ -408,7 +474,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     }
     def waitFor(cond: =>Boolean):Unit={var c=0;while(!cond&&c<1000){tick();c+=1};assert(cond,s"timeout case=$currentCase cycle=$cycle LLCbusy=${b(dut.hn.busy)} l2valid=${dut.observation.dirProbeBySlice.head.map(x=>b(x.valid))} queues=${Seq(reqQ.size,datQ.size,rspQ.size,memQ.size,l2DatQ.size,ackQ.size)}")}
     def quiet:Boolean= autoAckTxn.isEmpty && scheduledReq.isEmpty && !b(dut.hn.busy)&&dut.observation.dirProbeBySlice.head.forall(x=> !b(x.valid))&&
-      Seq(reqQ,datQ,rspQ,memQ,l2DatQ,l2RspQ,l2SnpQ,ackQ,memRspQ).forall(_.isEmpty)
+      Seq(reqQ,datQ,rspQ,memQ,l2DatQ,l2RspQ,l2SnpQ,ackQ,memRspQ,splitEvents).forall(_.isEmpty)
     def drain():Unit={for(_<-0 until 15)tick();waitFor(quiet);for(_<-0 until 8)tick()}
     def request(op:Int,pa:BigInt,src:Int):BigInt={
       require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
@@ -480,8 +546,34 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     def clean(pa:BigInt)=Seq(BigInt("0123456789abcdef"*4,16)^pa,BigInt("fedcba9876543210"*4,16)^pa)
     def dirty(pa:BigInt)=clean(pa).map(_^BigInt("aa55aa55aa55aa55"*4,16))
     if(remaining.nonEmpty) {
-      require(rns==3 || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
+      require(rns==3 || (remaining.contains("split-dynamic")&&rns==1) || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
       remaining.get match {
+        case "split-dynamic" =>
+          for(isDirty<-Seq(false,true)){
+            val a=BigInt(if(isDirty)0xb180 else 0xb100);memory(a)=clean(a)
+            if(isDirty){currentCase="split-prepare-dirty";setupRead(a,0,clean(a));wb(a,0,dirty(a),6)}
+            splitPending.clear();splitDelivered.clear();splitTxn=None;splitTemplate=None;splitAckCycle= -1;splitWaitCycles=0
+            val data=if(isDirty)dirty(a)else clean(a)
+            prefetch(s"split-dynamic-dirty=$isDirty",a,data,if(isDirty)1 else 2,if(isDirty)0 else 1,0){q=>
+              if(isDirty)assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter)
+              else assert(!q.self&& !q.clients)
+            }
+            val ids=if(reverseTransport)Seq("D2","D0")else Seq("D0","D2")
+            val expected=splitOrder match {
+              case "rsp-first" => Seq("R")++ids
+              case "rsp-middle" => Seq(ids.head,"R",ids.last)
+              case "rsp-last" => ids++Seq("R")
+            }
+            assert(splitDelivered.map(_._1).toSeq==expected && splitWaitCycles>0 && splitAckCycle>splitDelivered.find(_._1=="R").get._2)
+            if(splitOrder=="rsp-first")assert(splitAckCycle<splitDelivered.find(_._1.startsWith("D")).get._2,"response-first must exercise ACK before data")
+            if(isDirty){
+              splitTxn=None
+              val q0=queries.size;setupRead(a,0,data,1,2)
+              assert(queries.drop(q0).exists(q=>q.op==2&&q.self&&q.dirty&&q.retained),"split dirty responsibility not retained")
+            }
+            println(s"SPLIT_DYNAMIC_PASS rns=$rns dirty=$isDirty order=$splitOrder reverse=$reverseTransport delivered=$splitDelivered ack=$splitAckCycle waitCheckedCycles=$splitWaitCycles actualDataSepResp=2 actualRespSepData=1 PD0=true PF_AND_DS_READBACK=true dirtyRetained=$isDirty memWrites=0 drained=true overallValidationPassed=false")
+            splitTxn=None
+          }
         case "sc-local-rs" | "sc-local-ru" =>
           val a=BigInt(0x3480);memory(a)=clean(a)
           currentCase="sc-demand-prepare-retained-dirty"
