@@ -436,6 +436,12 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   XSPerfAccumulate("L2TSHRAlloc_stallCycleCnt_SNP_total", io.fromTSHRCtrl.RXSNP.valid && !io.fromTSHRCtrl.RXSNP.ready)
   XSPerfAccumulate("L2TSHRAlloc_stallCycleCnt_EVB_total", io.fromTSHRCtrl.RXEVB.valid && !io.fromTSHRCtrl.RXEVB.ready)
   XSPerfAccumulate("L2TSHRAlloc_stallCycleCnt_REQ_total", io.fromTSHRCtrl.RXREQ.valid && !io.fromTSHRCtrl.RXREQ.ready)
+  // Per-slice REQ admission, after routing/arbitration. Keep the existing
+  // stall counter above as the third member of this valid/stall/fire triple.
+  if (L2PrefetchObservation.enabled) {
+    XSPerfAccumulate("l2bw_req_valid", io.fromTSHRCtrl.RXREQ.valid)
+    XSPerfAccumulate("l2bw_req_fire", io.fromTSHRCtrl.RXREQ.fire)
+  }
   XSPerfHistogram("L2TSHRAlloc_stallCycleCnt_EVT", perf_stallCycleCnt_EVT, io.fromTSHRCtrl.RXEVT.fire, 0, 40, 2, right_strict = true)
   XSPerfHistogram("L2TSHRAlloc_stallCycleCnt_EVT", perf_stallCycleCnt_EVT, io.fromTSHRCtrl.RXEVT.fire, 40, 800, 40, left_strict = true)
   XSPerfHistogram("L2TSHRAlloc_stallCycleCnt_SNP", perf_stallCycleCnt_SNP, io.fromTSHRCtrl.RXSNP.fire, 0, 40, 2, right_strict = true)

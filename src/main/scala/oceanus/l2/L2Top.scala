@@ -851,6 +851,18 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       }
     }}
     fastArb(preArb_DnDATs(i), port._1, Some(s"DnDAT_$i"))
+    // One cycle per destination channel, independent of slice count. The
+    // FastArbiter ORs these valids and forwards exactly one flit when the
+    // destination is ready; losing slices do not make the channel stalled.
+    if (L2PrefetchObservation.enabled) {
+      val ingressValid = preArb_DnDATs(i).map(_.valid).reduce(_ || _)
+      val ingressFire = preArb_DnDATs(i).map(_.fire).reduce(_ || _)
+      val channel = if (i < t1NIDs.size) s"t1_${i}_nid${port._2}"
+        else s"t4_${i - t1NIDs.size}_nid${port._2}"
+      XSPerfAccumulate(s"l2bw_txdat_${channel}_valid", ingressValid)
+      XSPerfAccumulate(s"l2bw_txdat_${channel}_stall", ingressValid && !port._1.ready)
+      XSPerfAccumulate(s"l2bw_txdat_${channel}_fire", ingressFire)
+    }
   }}
 
   // Assert: a slice-emitted UpTXDAT flit must target a configured upstream port
