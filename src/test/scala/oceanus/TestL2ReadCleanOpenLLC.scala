@@ -25,6 +25,20 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
   val storedLines = IO(Output(Vec(2, new L2PrefetchBuffer.Line)))
   storedValid := BoringUtils.bore(slice.prefetchBuffer.get.valid)
   storedLines := BoringUtils.bore(slice.prefetchBuffer.get.lines)
+  // Read-only lifetime/reqID probes for the previously untested tail window.
+  val hnResponses = IO(Output(chiselTypeOf(llc.slice.responseUnit.buffer)))
+  hnResponses := BoringUtils.bore(llc.slice.responseUnit.buffer)
+  val hnRefills = IO(Output(chiselTypeOf(llc.slice.refillUnit.buffer)))
+  hnRefills := BoringUtils.bore(llc.slice.refillUnit.buffer)
+  val hnNextID = IO(Output(chiselTypeOf(llc.slice.rxreqUp.id_pool)))
+  hnNextID := BoringUtils.bore(llc.slice.rxreqUp.id_pool)
+  val hnRefillTask = IO(Output(Valid(new xscache.openLLC.Task)))
+  hnRefillTask.valid := BoringUtils.bore(llc.slice.refillUnit.io.task.valid)
+  hnRefillTask.bits := BoringUtils.bore(llc.slice.refillUnit.io.task.bits)
+  val hnMemory = IO(Output(chiselTypeOf(llc.slice.memUnit.buffer)))
+  hnMemory := BoringUtils.bore(llc.slice.memUnit.buffer)
+  val hnBypass = IO(Output(Vec(2, Bool())))
+  hnBypass := VecInit(BoringUtils.bore(llc.slice.memUnit.io.bypassData).map(_.valid))
   val rxData = IO(Output(Vec(nMSHR, Valid(new oceanus.chi.bundle.CHIBundleDAT))))
   val last = IO(Output(Vec(nMSHR, Bool())))
   slice.tshrs.zipWithIndex.foreach { case(t,i) =>
@@ -37,10 +51,12 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
   Constantin.init(false)
   val rns = args.find(_.startsWith("--rns=")).map(_.drop(6).toInt).getOrElse(1)
   val reverseTransport = args.contains("--reverse-transport")
+  val remaining = args.find(_.startsWith("--remaining=")).map(_.drop(12))
   val cfg = new L2Configuration(0, true, Seq(0), pfRecvEnable = true)
   val params = new Config((_,_,_) => {
     case L2ParamsKey => L2Params(mshrSize=8, ways=4, sets=32, replacement="plru", prefetchBufferEntries=2)
     case xscache.openLLC.OpenLLCParamKey => ReadCleanTestConfig(rns)(xscache.openLLC.OpenLLCParamKey).copy(
+      ways=if(remaining.contains("remote-dirty-lifecycle"))16 else 4,
       clientCaches=Seq.fill(rns)(xscache.coupledL2.L2Param(ways=4,sets=32)))
   }) ++ PrefetchBufferTestParams(2) ++ ReadCleanTestConfig(rns)
   implicit val simulator: HasSimulator = ReadCleanTestConfig.bounded
@@ -62,12 +78,22 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       selfWrite:Boolean,validAfter:Boolean,dirtyAfter:Boolean,sfWrite:Boolean,sfMask:Seq[Boolean],refill:Boolean)
     val reqQ=mutable.Queue.empty[Req];val datQ=mutable.Queue.empty[Dat];val rspQ=mutable.Queue.empty[Rsp]
     val memQ=mutable.Queue.empty[Dat];val l2DatQ=mutable.Queue.empty[Dat];val l2RspQ=mutable.Queue.empty[Rsp]
+    case class MemRsp(op:Int,txn:BigInt,db:BigInt,due:Int)
+    case class WriteCapture(txn:BigInt,pa:BigInt,db:BigInt,beats:mutable.Map[Int,BigInt])
+    val memRspQ=mutable.Queue.empty[MemRsp]
+    val writeCaptures=mutable.ArrayBuffer.empty[WriteCapture]
+    val expectedWriteData=mutable.Map.empty[BigInt,Seq[BigInt]]
+    val memDatDue=mutable.Map.empty[(BigInt,Int),Int]
+    val readDelivered=mutable.Map.empty[BigInt,Set[Int]].withDefaultValue(Set.empty)
+    var memoryWritesEnabled=false;var memoryLatency=0;var holdWriteDBID=false;var releaseWriteComp=false
+    var bypassBeats=0;var blockedWriteCycles=0
     val l2SnpQ=mutable.Queue.empty[Snp];val ackQ=mutable.Queue.empty[(Int,Rsp)]
     val setupDat=mutable.ArrayBuffer.empty[Dat];val setupRsp=mutable.ArrayBuffer.empty[(BigInt,Int,BigInt)]
     val queries=mutable.ArrayBuffer.empty[Query];val outputs=mutable.ArrayBuffer.empty[Dat]
     val stores=mutable.ArrayBuffer.empty[(BigInt,BigInt,Boolean)]
     val memory=mutable.Map.empty[BigInt,Seq[BigInt]]
     val peer=mutable.Map.empty[(BigInt,Int),(Int,Seq[BigInt],Boolean)]
+    val snoopEvents=mutable.ArrayBuffer.empty[(Int,Int,BigInt,Seq[Boolean])]
     val requestAddr=mutable.Map.empty[BigInt,BigInt]
     val tshrBeats=mutable.Map.empty[Int,Set[Int]].withDefaultValue(Set.empty)
     var cycle=0;var setupTxn=128;var memReads=0;var memWrites=0;var snps=0;var l2Reqs=0;var compAcks=0
@@ -81,16 +107,27 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var currentExpected=Seq.empty[BigInt]
     var currentPA=BigInt(0)
     var currentExpectedResp=0
+    val expectedByPA=mutable.Map.empty[BigInt,(Seq[BigInt],Int)]
+    var extraBeatGap=13
+    var postStoreCheck:Option[()=>Unit]=None
     var firstBeatStalls=0;var secondBeatStalls=0
     val datDue=mutable.Map.empty[(Int,BigInt,Int),Int]
     var concurrentAtFirst:Option[() => Unit]=None
     var concurrentStarted=false
     var concurrentSnoops=0
+    var withheldTail:Option[Dat]=None
+    val withheldNew=mutable.ArrayBuffer.empty[Dat]
+    var r1OldID=BigInt(-1)
+    var r1RefillEarly=false
+    var allowExpectedR1Corruption=false
+    var r1Corruption:Option[Dat]=None
+    val lifetimes=mutable.ArrayBuffer.empty[String]
     var seenFirst= -1;var seenSecond= -1;var seenSnoop= -1;var forwardedAck= -1
     var autoAckTxn:Option[BigInt]=None
+    var ackProtectedCycles=0
     val scheduledReq=mutable.Queue.empty[(Int,Req)]
     def tick():Unit={
-      assert(cycle<20000,s"watchdog case=$currentCase")
+      assert(cycle<250000,s"watchdog case=$currentCase")
       up.clearResponses();dn.clearResponses()
       upAck.foreach(x=>up.driveUpCompAck(UpDBID(x)));upAck=None
       // L2-generated flits enter the transport unchanged in semantic fields.
@@ -117,6 +154,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val r=ackQ.dequeue()._2;rspQ.enqueue(r)
         if(r.src==0)forwardedAck=cycle
         println(s"FORWARD_COMPACK cycle=$cycle src=${r.src} dbid=${r.txn}")
+      }
+      if(remaining.nonEmpty)for((_,r)<-ackQ if r.src==0){
+        assert(dut.hnResponses.exists(e=>b(e.valid)&&n(e.task.reqID)==r.txn&& !b(e.state.w_compack)),
+          s"response entry released before actual CompAck delivery reqID=${r.txn}")
+        ackProtectedCycles+=1
       }
       while(scheduledReq.headOption.exists(_._1<=cycle))reqQ.enqueue(scheduledReq.dequeue()._2)
       // Supply only genuine LLC output flits to L2; honour its link credits.
@@ -157,15 +199,24 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       rspQ.headOption.foreach {d=>val f=dut.hn.rn.tx.rsp.bits
         f.poke(0.U.asTypeOf(f));f.opcode.poke(d.op.U);f.txnID.poke(d.txn.U);f.resp.poke(d.resp.U);f.srcID.poke(d.src.U)
       }
-      dut.hn.sn.rx.dat.valid.poke(memQ.nonEmpty.B)
+      val memAvailable=memQ.headOption.exists(d=>memDatDue.getOrElse((d.txn,d.id),0)<=cycle)
+      dut.hn.sn.rx.dat.valid.poke(memAvailable.B)
       memQ.headOption.foreach {d=>val f=dut.hn.sn.rx.dat.bits
         f.poke(0.U.asTypeOf(f));f.opcode.poke(d.op.U);f.txnID.poke(d.txn.U);f.resp.poke(d.resp.U)
         f.data.poke(d.data.U);f.dataID.poke(d.id.U)
       }
+      val memRspAvailable=memRspQ.headOption.exists(r=>r.due<=cycle &&
+        (r.op!=6 || !holdWriteDBID) && (r.op!=4 || releaseWriteComp))
+      dut.hn.sn.rx.rsp.valid.poke(memRspAvailable.B)
+      memRspQ.headOption.foreach{r=>val f=dut.hn.sn.rx.rsp.bits
+        f.poke(0.U.asTypeOf(f));f.opcode.poke(r.op.U);f.txnID.poke(r.txn.U);f.dbID.poke(r.db.U)
+      }
+      if(memoryWritesEnabled)dut.hn.sn.tx.dat.ready.poke((cycle%9>=4).B)
       val reqFire=b(dut.hn.rn.tx.req.valid)&&b(dut.hn.rn.tx.req.ready)
       val datFire=b(dut.hn.rn.tx.dat.valid)&&b(dut.hn.rn.tx.dat.ready)
       val rspFire=b(dut.hn.rn.tx.rsp.valid)&&b(dut.hn.rn.tx.rsp.ready)
       val memFire=b(dut.hn.sn.rx.dat.valid)&&b(dut.hn.sn.rx.dat.ready)
+      val memRspFire=b(dut.hn.sn.rx.rsp.valid)&&b(dut.hn.sn.rx.rsp.ready)
       dut.hn.rn.rx.dat.ready.poke((cycle>=stallUntil && cycle>=holdSecondUntil && cycle%9>=4).B)
       if(b(dut.hn.query.valid)) {
         val q=dut.hn.query.bits;val d=dut.hn.directory;val w=dut.hn.writes
@@ -178,12 +229,41 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       }
       if(b(dut.hn.sn.tx.req.valid)&&b(dut.hn.sn.tx.req.ready)) {
         val f=dut.hn.sn.tx.req.bits;val op=n(f.opcode).toInt;val pa=n(f.addr)
-        if(op==4){memReads+=1;val data=memory(pa);memQ.enqueue(Dat(4,n(f.txnID),2,data(0),0),Dat(4,n(f.txnID),2,data(1),2))}
-        else {memWrites+=1;println(s"UNEXPECTED_MEM_WRITE cycle=$cycle op=$op pa=0x${pa.toString(16)}");sys.error("unexpected memory write; stop, preserve RTL")}
+        if(op==4){
+          memReads+=1;val data=memory(pa);val tid=n(f.txnID)
+          memQ.enqueue(Dat(4,tid,2,data(0),0),Dat(4,tid,2,data(1),2))
+          memDatDue((tid,0))=cycle+memoryLatency;memDatDue((tid,2))=cycle+memoryLatency+1
+          println(s"MEM_READ_REQ cycle=$cycle pa=0x${pa.toString(16)} txn=$tid delay=$memoryLatency")
+        } else {
+          memWrites+=1
+          if(!memoryWritesEnabled){println(s"UNEXPECTED_MEM_WRITE cycle=$cycle op=$op pa=0x${pa.toString(16)}");sys.error("unexpected memory write; stop, preserve RTL")}
+          assert(op==0x1d&&expectedWriteData.contains(pa),s"unexpected capacity write op=$op pa=$pa")
+          val tid=n(f.txnID);val db=BigInt(0x800+writeCaptures.size)
+          if(readDelivered.contains(tid))assert(readDelivered(tid)==Set(0,2),"same reqID write preceded full read response")
+          writeCaptures+=WriteCapture(tid,pa,db,mutable.Map.empty)
+          memRspQ.enqueue(MemRsp(6,tid,db,cycle+5))
+          println(s"CAPACITY_WRITE_REQ cycle=$cycle pa=0x${pa.toString(16)} txn=$tid db=$db sameIDReadBeats=${readDelivered(tid)}")
+        }
+      }
+      if(memoryWritesEnabled && b(dut.hn.sn.tx.dat.valid)&&b(dut.hn.sn.tx.dat.ready)){
+        val f=dut.hn.sn.tx.dat.bits;val w=writeCaptures.find(_.db==n(f.txnID)).get
+        val id=n(f.dataID).toInt
+        assert(n(f.opcode)==3&&Set(0,2)(id)&& !w.beats.contains(id))
+        assert(n(f.data)==expectedWriteData(w.pa)(id/2),"capacity writeback payload mismatch")
+        w.beats(id)=n(f.data)
+        println(s"CAPACITY_WRITE_DAT cycle=$cycle pa=0x${w.pa.toString(16)} id=$id data=0x${n(f.data).toString(16)}")
+        if(w.beats.size==2)memRspQ.enqueue(MemRsp(4,w.txn,w.db,cycle+10))
+      }
+      if(memoryWritesEnabled){
+        bypassBeats+=dut.hnBypass.count(b)
+        if(memQ.nonEmpty && !memAvailable && dut.hnMemory.exists(e=>b(e.valid)&&n(e.task.chiOpcode)==0x1d&&
+          n(e.task.reqID)==memQ.head.txn&& !b(e.state.s_issueReq)))blockedWriteCycles+=1
       }
       if(b(dut.hn.rn.rx.snp.valid)&&b(dut.hn.rn.rx.snp.ready)) {
         val f=dut.hn.rn.rx.snp.bits;val mask=dut.hn.snpMask.map(b).toSeq
         snps+=1;val pa=n(f.addr)<<3
+        snoopEvents+=((cycle,n(f.opcode).toInt,pa,mask))
+        if(currentCase=="R1-original")r1OldID=n(f.txnID)
         println(s"LLC_SNOOP cycle=$cycle op=${n(f.opcode)} pa=0x${pa.toString(16)} mask=$mask")
         if(mask.head && currentCase.startsWith("returning-snoop")){
           concurrentSnoops+=1;seenSnoop=cycle
@@ -198,7 +278,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             if(noData)rspQ.enqueue(Rsp(1,n(f.txnID),i,resp))
             else {
               val d0=Dat(1,n(f.txnID),resp,data(0),0,i);val d2=Dat(1,n(f.txnID),resp,data(1),2,i)
-              datQ.enqueue(d0,d2)
+              if(currentCase=="R1-original" && i==2){
+                datQ.enqueue(d0);withheldTail=Some(d2)
+                println(s"R1_HOLD_OLD_TAIL cycle=$cycle src=$i reqID=${d2.txn} id=${d2.id}")
+              } else if(currentCase=="R1-reuse")withheldNew++=Seq(d0,d2)
+              else datQ.enqueue(d0,d2)
               datDue((i,d0.txn,0))=cycle+responseOrder*peerSpacing
               datDue((i,d2.txn,2))=cycle+responseOrder*peerSpacing+(if(responseOrder>0)peerSpacing else 0)
               responseOrder+=1
@@ -219,15 +303,19 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             if(autoAckTxn.contains(d.txn)&&d.id==2){ackQ.enqueue((cycle+5,Rsp(2,d.db,d.tgt)));autoAckTxn=None}
           }
           else {
-            assert(d.data==currentExpected(d.id/2),s"LLC data mismatch case=$currentCase DataID=${d.id}")
-            assert(d.resp==currentExpectedResp,s"LLC response mismatch case=$currentCase actual=${d.resp} expected=$currentExpectedResp")
+            val (expectedData,expectedResp)=expectedByPA.getOrElse(requestAddr(d.txn),(currentExpected,currentExpectedResp))
+            if(allowExpectedR1Corruption && d.data!=expectedData(d.id/2)){
+              r1Corruption=Some(d)
+              println(s"R1_CORRUPT_COMPDATA cycle=$cycle newPA=0x${currentPA.toString(16)} oldReqID=$r1OldID id=${d.id} actual=0x${d.data.toString(16)} expected=0x${currentExpected(d.id/2).toString(16)}")
+            } else assert(d.data==expectedData(d.id/2),s"LLC data mismatch case=$currentCase DataID=${d.id}")
+            assert(d.resp==expectedResp,s"LLC response mismatch case=$currentCase actual=${d.resp} expected=$expectedResp")
             assert(d.resp==1||d.resp==2,s"illegal ReadClean Resp/PD=${d.resp}")
             if(reverseTransport && d.id==0)reversePending=Some(d)
             else if(reverseTransport){l2DatQ.enqueue(d,reversePending.get);reversePending=None}
             else l2DatQ.enqueue(d)
           }
           if(d.id==0){
-            holdSecondUntil=cycle+13
+            holdSecondUntil=cycle+extraBeatGap
             if(d.txn<128)concurrentAtFirst.foreach{run=>concurrentAtFirst=None;concurrentStarted=true;run()}
           }
         } else {held=Some(d);if(d.txn<128){if(d.id==0)firstBeatStalls+=1 else secondBeatStalls+=1}}
@@ -253,14 +341,22 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         // ReadOnce never installs an upstream coherent copy.
         up.driveUpSnpResp(SnpTxnID(n(port.DnSNP.bits.TxnID)),n(port.DnSNP.bits.SrcID))
       }
+      if(withheldTail.nonEmpty && b(dut.hnRefillTask.valid) && n(dut.hnRefillTask.bits.reqID)==r1OldID){
+        r1RefillEarly=true
+        println(s"R1_REFILL_BEFORE_TAIL cycle=$cycle reqID=$r1OldID")
+      }
       dn.stepWithCredits(cycle);cycle+=1
-      if(reqFire)reqQ.dequeue();if(datFire){val d=datQ.dequeue();datDue.remove((d.src,d.txn,d.id));if(d.op==1)println(s"PEER_DAT cycle=${cycle-1} src=${d.src} txn=${d.txn} id=${d.id} resp=${d.resp}")};if(rspFire)rspQ.dequeue();if(memFire)memQ.dequeue()
+      if(reqFire)reqQ.dequeue();if(datFire){val d=datQ.dequeue();datDue.remove((d.src,d.txn,d.id));if(d.op==1)println(s"PEER_DAT cycle=${cycle-1} src=${d.src} txn=${d.txn} id=${d.id} resp=${d.resp}")};if(rspFire)rspQ.dequeue()
+      if(memFire){val d=memQ.dequeue();memDatDue.remove((d.txn,d.id));readDelivered(d.txn)=readDelivered(d.txn)+d.id;println(s"MEM_READ_DAT cycle=${cycle-1} txn=${d.txn} id=${d.id}")}
+      if(memRspFire){val r=memRspQ.dequeue();if(r.op==4){val w=writeCaptures.find(_.txn==r.txn).get;memory(w.pa)=Seq(w.beats(0),w.beats(2))};println(s"MEM_WRITE_RSP cycle=${cycle-1} opcode=${r.op} txn=${r.txn}")}
     }
     def waitFor(cond: =>Boolean):Unit={var c=0;while(!cond&&c<1000){tick();c+=1};assert(cond,s"timeout case=$currentCase cycle=$cycle LLCbusy=${b(dut.hn.busy)} l2valid=${dut.observation.dirProbeBySlice.head.map(x=>b(x.valid))} queues=${Seq(reqQ.size,datQ.size,rspQ.size,memQ.size,l2DatQ.size,ackQ.size)}")}
     def quiet:Boolean= autoAckTxn.isEmpty && scheduledReq.isEmpty && !b(dut.hn.busy)&&dut.observation.dirProbeBySlice.head.forall(x=> !b(x.valid))&&
-      Seq(reqQ,datQ,rspQ,memQ,l2DatQ,l2RspQ,l2SnpQ,ackQ).forall(_.isEmpty)
+      Seq(reqQ,datQ,rspQ,memQ,l2DatQ,l2RspQ,l2SnpQ,ackQ,memRspQ).forall(_.isEmpty)
     def drain():Unit={for(_<-0 until 15)tick();waitFor(quiet);for(_<-0 until 8)tick()}
-    def request(op:Int,pa:BigInt,src:Int):BigInt={setupTxn+=1;reqQ.enqueue(Req(op,pa,setupTxn,src,op==2||op==0x26||op==7));BigInt(setupTxn)}
+    def request(op:Int,pa:BigInt,src:Int):BigInt={
+      require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
+      setupTxn+=1;reqQ.enqueue(Req(op,pa,setupTxn,src,op==2||op==0x26||op==7));BigInt(setupTxn)}
     def setupRead(pa:BigInt,src:Int,expected:Seq[BigInt],resp:Int=2,op:Int=0x26):Unit={
       val count=setupDat.size;val id=request(op,pa,src);waitFor(setupDat.size==count+2)
       val out=setupDat.drop(count).toSeq;assert(out.map(_.txn).forall(_==id)&&out.map(_.resp).forall(_==resp))
@@ -291,9 +387,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       }
     }
     def prefetch(name:String,pa:BigInt,data:Seq[BigInt],resp:Int,expectedReads:Int,expectedSnps:Int)(check:Query=>Unit):Unit={
+      require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
       currentCase=name;println(s"CASE_BEGIN name=$name rns=$rns cycle=$cycle")
       val r0=l2Reqs;val m0=memReads;val w0=memWrites;val s0=snps;val st0=stores.size;val a0=compAcks;val last0=lastCount;val d0=outputs.size;val q0=queries.size
       currentPA=pa;currentExpected=data;currentExpectedResp=resp
+      expectedByPA(pa)=(data,resp)
       val fb0=firstBeatStalls;val sb0=secondBeatStalls
       stallUntil=cycle+40
       val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(pa.U)
@@ -312,6 +410,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         println(s"PF_PERMISSION_AFTER_SNPCLEAN case=$name pa=0x${pa.toString(16)} localUnique=${b(local.unique)} remoteResp=${peerOut.map(_.resp).toSeq} first=$seenFirst second=$seenSecond snoop=$seenSnoop compAck=$forwardedAck dataCorrect=true")
         assert(!b(local.unique),"KNOWN_PF_K3: SnpClean completed and remote RN received SC, but resident PF still grants unique")
       }
+      postStoreCheck.foreach(_());postStoreCheck=None
       val before=l2Reqs;readBack(pa,data);assert(l2Reqs==before,"PF/DS readback generated extra downstream request")
       assert(firstBeatStalls>fb0&&secondBeatStalls>sb0,"both DAT beats must see actual backpressure")
       println(s"L2_LLC_CASE_PASS name=$name rns=$rns resp=$resp PD=0 bytes=64 memReads=${memReads-m0} memWrites=${memWrites-w0} snoops=${snps-s0} last=${lastCount-last0} compAck=${compAcks-a0} PF_AND_DS_READBACK=true drained=true")
@@ -324,6 +423,250 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     for(_<-0 until 160)tick()
     def clean(pa:BigInt)=Seq(BigInt("0123456789abcdef"*4,16)^pa,BigInt("fedcba9876543210"*4,16)^pa)
     def dirty(pa:BigInt)=clean(pa).map(_^BigInt("aa55aa55aa55aa55"*4,16))
+    if(remaining.nonEmpty) {
+      require(rns==3 || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
+      remaining.get match {
+        case "peer-tail-reuse" =>
+          // Establish B first, with an external clean unique owner. No PF
+          // downgrade or snoop-to-L2 is involved in this entire experiment.
+          val a=BigInt(0x6180);val targetB=BigInt(0x7240)
+          memory(a)=clean(a);memory(targetB)=clean(targetB)
+          currentCase="R1-prepare-B";setupRead(targetB,1,clean(targetB))
+          peer((targetB,1))=(1,clean(targetB),false)
+          currentCase="R1-prepare-A"
+          setupRead(a,1,clean(a));peer((a,1))=(1,clean(a),false)
+          setupRead(a,2,clean(a),1)
+          peer((a,2))=(1,clean(a),false)
+          for(k<-0 until 4){
+            val f=(a^BigInt(0x400))+BigInt((k+1)*0x800)
+            memory(f)=clean(f);setupRead(f,1,clean(f));wb(f,1,clean(f),2)
+          }
+          // This is the new long-tail case, not a rerun of the 14 old cases.
+          peerSpacing=8
+          prefetch("R1-original",a,clean(a),1,0,1)(q=>assert(!q.self&&q.mask==Seq(false,true,true)))
+          assert(withheldTail.nonEmpty&&r1RefillEarly)
+          assert(dut.hnResponses.forall(e=> !b(e.valid)||n(e.task.reqID)!=r1OldID),"old response entry still retained")
+          assert(dut.hnRefills.forall(e=> !b(e.valid)||n(e.task.reqID)!=r1OldID),"old refill entry still retained")
+          println(s"R1_EARLY_RELEASE_CONFIRMED cycle=$cycle reqID=$r1OldID HNbusy=${b(dut.hn.busy)} oldTailStillPending=true L2dataCorrect=true")
+          val wrap=BigInt(1)<<dut.hnNextID.getWidth
+          var filler=0
+          currentCase="R1-wrap-filler"
+          // One RXREQ allocation per Evict; use the real pool, never force IDs.
+          while(n(dut.hnNextID)!=r1OldID){
+            evict(BigInt(0xe000),1);filler+=1
+            assert(BigInt(filler)<wrap,s"reqID did not naturally wrap within $wrap allocations")
+          }
+          println(s"R1_POOL_WRAPPED cycle=$cycle idWidth=${dut.hnNextID.getWidth} wrap=$wrap fillers=$filler next=$r1OldID")
+          currentCase="R1-reuse";currentPA=targetB;currentExpected=clean(targetB);currentExpectedResp=1
+          stallUntil=cycle+25;holdSecondUntil=0
+          val recv=dut.io.pfRecv.get
+          recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(targetB.U)
+          recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+          waitFor(withheldNew.size==2)
+          waitFor(dut.hnResponses.exists(e=>b(e.valid)&&n(e.task.reqID)==r1OldID) &&
+            dut.hnRefills.exists(e=>b(e.valid)&&n(e.task.reqID)==r1OldID))
+          val stale=withheldTail.get
+          println(s"R1_REUSED_ENTRY_READY cycle=$cycle reqID=$r1OldID newPA=0x${targetB.toString(16)} injectingOldSrc=${stale.src} oldDataID=${stale.id}")
+          datQ.enqueue(stale);withheldTail=None
+          tick();tick()
+          val re=dut.hnResponses.find(e=>b(e.valid)&&n(e.task.reqID)==r1OldID).get
+          val rf=dut.hnRefills.find(e=>b(e.valid)&&n(e.task.reqID)==r1OldID).get
+          assert(n(re.data.data(1).data)==stale.data && b(re.beatValids(1)))
+          assert(n(rf.data.data(1).data)==stale.data && b(rf.beatValids(1)))
+          println(s"R1_STALE_TAIL_MATCHED_BOTH_BUFFERS cycle=$cycle reqID=$r1OldID newPA=0x${targetB.toString(16)} responseBeat1=oldA refillBeat1=oldA")
+          // B's valid first beat combines with the late A second beat. Keep B's
+          // own second beat pending so the cross-transaction corruption is seen.
+          datQ.enqueue(withheldNew.head);allowExpectedR1Corruption=true
+          waitFor(r1Corruption.nonEmpty)
+          // Complete the evidence chain with the genuine bad LLC payload:
+          // link -> TSHR -> PF -> ReadOnce -> real L2 DS. The expected failure
+          // remains enabled; this is a test observation, never a design fix.
+          waitFor(stores.lastOption.exists(_._1==targetB))
+          val corrupt=Seq(clean(targetB)(0),clean(a)(1))
+          assert(stores.last==(targetB,corrupt(0)|(corrupt(1)<<256),false))
+          assert(corrupt!=clean(targetB)&&memory(targetB)==clean(targetB))
+          println(s"R1_WRONG_DATA_AT_L2_PF cycle=$cycle pa=0x${targetB.toString(16)} id2FromOldA=true respSC=true PD=0 unique=false last=true")
+          readBack(targetB,corrupt)
+          println(s"R1_WRONG_DATA_AT_L2_DS cycle=$cycle pa=0x${targetB.toString(16)} PF_AND_DS_READBACK_MATCH_CORRUPT=true differsFromMemory=true")
+          println(s"R1_CONFIRMED_CORRECTNESS_FAILURE reqID=$r1OldID oldTailAliasedNewAddress=true pendingNewTail=true")
+          assert(false,"R1_CONFIRMED: late peer tail after reqID reuse corrupts new ReadClean CompData")
+        case "retained-and-order" =>
+          // Dirty remote data is first collected by a legal RN2 ReadClean;
+          // the actual L2 then reads retained dirty HN data with two peers.
+          val a=BigInt(0x9080);memory(a)=clean(a)
+          currentCase="prepare-retained-two-peers"
+          setupRead(a,1,clean(a));peer((a,1))=(5,dirty(a),false)
+          setupRead(a,2,dirty(a),1,2);peer((a,1))=(1,dirty(a),false);peer((a,2))=(1,dirty(a),false)
+          prefetch("dirty-self-two-peers",a,dirty(a),1,0,0)(q=>
+            assert(q.self&&q.dirty&&q.mask==Seq(false,true,true)&&q.validAfter&&q.dirtyAfter))
+          val q0=queries.size;val w0=memWrites;val s0=snps;val m0=memReads
+          setupRead(a,2,dirty(a),1,2)
+          val q=queries.drop(q0).find(q=>q.op==2&&q.addr==a&& !q.refill).get
+          assert(q.self&&q.dirty&&q.retained&&memWrites==w0&&snps==s0&&memReads==m0)
+          println(s"RETAINED_DIRTY_LIFECYCLE_PASS pa=0x${a.toString(16)} L2receivedSC=true afterAckHNdirty=true peerReadSC=true memWrites=0")
+          // Newly exercised transport order, using unchanged genuine LLC DAT.
+          require(reverseTransport,"this case must use --reverse-transport")
+          val c=BigInt(0x9140);memory(c)=clean(c)
+          prefetch("reverse-UC",c,clean(c),2,1,0)(q=>assert(!q.self&& !q.clients))
+          val d=BigInt(0x9180);memory(d)=clean(d);setupRead(d,1,clean(d));wb(d,1,dirty(d),6)
+          prefetch("reverse-SC-retained-dirty",d,dirty(d),1,0,0)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+        case "parallel-l2" =>
+          val addrs=Seq(BigInt(0xa100),BigInt(0xa140))
+          currentCase="parallel-l2";val req0=l2Reqs;val st0=stores.size;val out0=outputs.size;val m0=memReads;val a0=compAcks
+          stallUntil=cycle+130
+          for(pa<-addrs){
+            memory(pa)=clean(pa);expectedByPA(pa)=(clean(pa),2)
+            val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(pa.U)
+            recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+            for(_<-0 until 3)tick()
+          }
+          waitFor(l2Reqs==req0+2)
+          waitFor(dut.hnResponses.count(e=>b(e.valid))==2)
+          println(s"PARALLEL_L2_OVERLAP cycle=$cycle liveResponses=2 txns=${requestAddr.filter(x=>addrs.contains(x._2)).keys.toSeq.sorted}")
+          waitFor(stores.size==st0+2);drain()
+          val out=outputs.drop(out0).filter(_.txn<128).toSeq
+          assert(out.map(_.txn).distinct.size==2&&out.size==4&&memReads==m0+2&&compAcks==a0+2&&memWrites==0)
+          for(pa<-addrs){
+            val ds=out.filter(d=>requestAddr(d.txn)==pa);assert(ds.map(_.id)==Seq(0,2)&&ds.map(_.data)==clean(pa)&&ds.forall(_.resp==2))
+            assert(stores.drop(st0).exists(x=>x==(pa,clean(pa)(0)|(clean(pa)(1)<<256),true)))
+            val before=l2Reqs;readBack(pa,clean(pa));assert(l2Reqs==before)
+          }
+          println(s"PARALLEL_L2_PASS distinctTxnIDs=2 distinctAddressData=true PF_AND_DS_READBACK=true memWrites=0 drained=true")
+        case "early-ack-snoop" =>
+          val a=BigInt(0xb180);memory(a)=clean(a)
+          val out0=setupDat.size;var peerID=BigInt(-1)
+          ackDelay=0;extraBeatGap=160
+          concurrentAtFirst=Some(()=>{setupTxn+=1;peerID=setupTxn;autoAckTxn=Some(peerID);reqQ.enqueue(Req(2,a,peerID,1,true))})
+          postStoreCheck=Some(()=>{
+            val peerOut=setupDat.drop(out0).toSeq
+            assert(peerOut.size==2&&peerOut.forall(_.resp==1)&&peerOut.map(_.data)==clean(a))
+            assert(seenFirst>=0&&seenFirst<seenSnoop&&seenSnoop<seenSecond,
+              s"did not reach true between-beat snoop first=$seenFirst snoop=$seenSnoop second=$seenSecond")
+            val line=dut.storedValid.zip(dut.storedLines).find{case(v,l)=>b(v)&&n(l.blockPA)==(a>>6)}.get._2
+            assert(b(line.unique),"expected documented K3 stale unique was not reproduced")
+            println(s"KNOWN_PF_K3_SAME_CLASS earlyAck=true first=$seenFirst snoop=$seenSnoop second=$seenSecond ack=$forwardedAck remoteSC=true PFunique=${b(line.unique)} dataCorrect=true")
+          })
+          prefetch("returning-snoop-early-ack-long-gap",a,clean(a),2,2,1)(q=>assert(!q.self))
+        case "sf-multiple-peers" =>
+          // Four SF ways, each with two legal SC sharers. HN remains clean.
+          val base=BigInt(0xc200)
+          currentCase="prepare-sf-two-peer-victims"
+          for(k<-0 until 4){
+            val a=base+BigInt(k*0x800);memory(a)=clean(a)
+            setupRead(a,1,clean(a));peer((a,1))=(1,clean(a),false)
+            setupRead(a,2,clean(a),1);peer((a,2))=(1,clean(a),false)
+            peer((a,1))=(0,clean(a),false);peer((a,2))=(0,clean(a),false)
+          }
+          val target=base+BigInt(4*0x800);memory(target)=clean(target);peerSpacing=25
+          prefetch("sf-two-peer-victim",target,clean(target),2,1,1)(q=>assert(!q.clients))
+        case "capacity-writeback" =>
+          // SF victims live in one SF set; four dirty HN lines occupy the
+          // same HN set and the other SF set. All states are built by requests.
+          val base=BigInt(0xd100)
+          currentCase="prepare-independent-dirty-HN-victims"
+          for(k<-0 until 4){
+            val a=(base^BigInt(0x400))+BigInt(k*0x800);memory(a)=clean(a)
+            setupRead(a,2,clean(a));wb(a,2,dirty(a),6);expectedWriteData(a)=dirty(a)
+          }
+          currentCase="prepare-clean-SF-victims"
+          for(k<-0 until 4){
+            val a=base+BigInt(k*0x800);memory(a)=clean(a)
+            setupRead(a,1,clean(a));peer((a,1))=(0,clean(a),false)
+          }
+          val target=base+BigInt(4*0x800);memory(target)=clean(target)
+          currentCase="capacity-writeback-and-forwarding"
+          memoryWritesEnabled=true;memoryLatency=180;holdWriteDBID=true
+          val req0=l2Reqs;val st0=stores.size;val reads0=memReads;val acks0=compAcks
+          def startPF(pa:BigInt,data:Seq[BigInt],resp:Int):Unit={
+            expectedByPA(pa)=(data,resp)
+            val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(pa.U)
+            recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+          }
+          startPF(target,clean(target),2)
+          waitFor(writeCaptures.size==1&&stores.size==st0+1)
+          val w=writeCaptures.head
+          assert(blockedWriteCycles>0&&readDelivered(w.txn)==Set(0,2),"same reqID read/write window not reached")
+          assert(memory(w.pa)==clean(w.pa)&&memRspQ.head.op==6&&holdWriteDBID)
+          assert(dut.hnMemory.exists(e=>b(e.valid)&&n(e.task.reqID)==w.txn&& !b(e.state.w_dbid)))
+          println(s"SAME_REQID_READ_WRITE_PASS cycle=$cycle txn=${w.txn} writePA=0x${w.pa.toString(16)} readPA=0x${target.toString(16)} blockedCycles=$blockedWriteCycles oldMemoryStillStale=true")
+          val br0=bypassBeats;val mr0=memReads
+          startPF(w.pa,dirty(w.pa),2)
+          waitFor(stores.size==st0+2)
+          assert(memReads==mr0&&bypassBeats==br0+2&&writeCaptures.head.beats.isEmpty)
+          assert(stores.last._1==w.pa&&stores.last._2==(dirty(w.pa)(0)|(dirty(w.pa)(1)<<256)))
+          println(s"WRITE_BUFFER_FORWARD_TO_L2_PASS cycle=$cycle pa=0x${w.pa.toString(16)} bypassBeats=${bypassBeats-br0} extraMemoryReads=0 memoryStillOld=true PFdataCorrect=true")
+          holdWriteDBID=false
+          waitFor(w.beats.size==2)
+          for(_<-0 until 30)tick()
+          assert(dut.hnMemory.exists(e=>b(e.valid)&&n(e.task.reqID)==w.txn&& !b(e.state.w_comp)),"write responsibility lost before Comp")
+          assert(memory(w.pa)==clean(w.pa),"memory committed before delayed completion")
+          println(s"CAPACITY_WRITE_RESPONSIBILITY_HELD cycle=$cycle txn=${w.txn} bothWriteBeats=true CompStillPending=true")
+          releaseWriteComp=true;drain()
+          assert(memory(w.pa)==dirty(w.pa)&&l2Reqs==req0+2&&memReads==reads0+1&&memWrites==1&&compAcks==acks0+2)
+          for((pa,data)<-Seq((target,clean(target)),(w.pa,dirty(w.pa)))){
+            val before=l2Reqs;readBack(pa,data);assert(l2Reqs==before)
+          }
+          println(s"CAPACITY_WRITEBACK_FORWARDING_PASS targetDataCorrect=true victimLatestDataAtMemory=true PF_AND_DS_READBACK=true independentCapacityWrites=1 readCleanExplicitWrites=0 drained=true")
+        case "sf-single-rn" =>
+          require(rns==1)
+          for(isDirty<-Seq(false,true)){
+            val base=BigInt(if(isDirty)0x4240 else 0x4200)
+            val lines=(0 until 4).map(k=>base+BigInt(k*0x800))
+            for(a<-lines){
+              memory(a)=clean(a)
+              if(isDirty){currentCase="prepare-single-rn-retained-dirty";setupRead(a,0,clean(a));wb(a,0,dirty(a),6)}
+              prefetch(s"prepare-single-rn-SF-dirty=$isDirty",a,if(isDirty)dirty(a)else clean(a),if(isDirty)1 else 2,if(isDirty)0 else 1,0)(q=>
+                assert(if(isDirty)q.self&&q.dirty else !q.self&& !q.clients))
+            }
+            val target=base+BigInt(4*0x800);memory(target)=clean(target)
+            val s0=snoopEvents.size;val q0=queries.size
+            prefetch(s"single-rn-SF-replacement-dirty=$isDirty",target,clean(target),2,1,1)(q=>assert(!q.clients))
+            val ev=snoopEvents.drop(s0).toSeq
+            assert(ev.size==1&&ev.head._2==7&&lines.contains(ev.head._3)&&ev.head._4==Seq(true))
+            val victim=ev.head._3
+            val refill=queries.drop(q0).find(q=>q.refill&&q.addr==victim).get
+            assert(refill.dirtyAfter==isDirty,"clean snoop return lost retained dirty state")
+            println(s"SINGLE_RN_SF_VICTIM_PASS dirty=$isDirty victim=0x${victim.toString(16)} realL2SnpUnique=true HNdirtyAfter=${refill.dirtyAfter} memWrites=0")
+            if(isDirty){
+              prefetch("single-rn-dirty-victim-read-again",victim,dirty(victim),1,0,1)(q=>assert(q.self&&q.dirty&&q.dirtyAfter))
+            }
+          }
+        case "remote-dirty-lifecycle" =>
+          val a=BigInt(0x5280);memory(a)=clean(a)
+          currentCase="prepare-remote-dirty-lifecycle"
+          setupRead(a,1,clean(a));peer((a,1))=(5,dirty(a),false)
+          prefetch("remote-dirty-first-lifecycle-read",a,dirty(a),1,0,1)(q=>assert(!q.self&&q.mask(1)))
+          peer((a,1))=(0,dirty(a),false) // next snoop is an invalidating SF replacement
+          val s0=snoopEvents.size;val q0=queries.size
+          for(k<-1 to 3){
+            val f=a+BigInt(k*0x800);memory(f)=clean(f)
+            prefetch(s"remote-lifecycle-legitimate-eviction-$k",f,clean(f),2,1,0)(q=>assert(!q.clients))
+          }
+          // SF's random LFSR runs every cycle. Apply legal capacity pressure
+          // until it actually selects A. This case has 16 HN ways, so all
+          // clean victim refills fit beside the retained dirty A.
+          var k=4
+          while(!snoopEvents.drop(s0).exists(_._3==a)&&k<=15){
+            val f=a+BigInt(k*0x800);memory(f)=clean(f)
+            prefetch(s"remote-lifecycle-legitimate-eviction-$k",f,clean(f),2,1,1)(q=>assert(!q.clients))
+            k+=1
+          }
+          assert(snoopEvents.drop(s0).exists(_._3==a),"bounded SF pressure did not select A; fixture coverage incomplete")
+          val old=snoopEvents.drop(s0).find(_._3==a).get
+          assert(old._2==7&&old._4==Seq(true,true,false),"real L2 and former owner were not invalidated")
+          val refill=queries.drop(q0).find(q=>q.refill&&q.addr==a).get
+          assert(refill.self&&refill.dirty&&refill.dirtyAfter&&memWrites==0)
+          prefetch("remote-dirty-second-actual-L2-read",a,dirty(a),1,0,1)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+          println(s"REMOTE_DIRTY_LIFECYCLE_PASS actualL2ReadCleanCountForA=2 retainedDirtyAfterLegitimateSnpUnique=true oldMemoryRemainsStale=${memory(a)==clean(a)} latestDataAtL2=true memWrites=0")
+        case "compack-lifetime" =>
+          val a=BigInt(0x62c0);memory(a)=clean(a);ackDelay=210
+          val p0=ackProtectedCycles
+          prefetch("compack-resource-lifetime",a,clean(a),2,1,0)(q=>assert(!q.self&& !q.clients))
+          assert(ackProtectedCycles-p0>=200&&dut.hnResponses.forall(e=> !b(e.valid)))
+          println(s"COMPACK_RESOURCE_LIFETIME_PASS protectedCycles=${ackProtectedCycles-p0} responseHeldUntilActualAck=true allEntriesDrained=true PF_AND_DS_READBACK=true")
+        case other => sys.error(s"unknown remaining case $other")
+      }
+    } else {
     val a=BigInt(0x1000);memory(a)=clean(a)
     prefetch("memory-miss",a,clean(a),2,1,0)(q=>assert(!q.self&& !q.clients))
     val c=a+64;memory(c)=clean(c);setupRead(c,0,clean(c));wb(c,0,clean(c),2)
@@ -402,6 +745,9 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         println(s"RETURNING_SNOOP_PASS ackPending=$whenAckPending peerReadClean=$concurrentID actualL2Snoops=1")
       }
     }
-    drain();println(s"L2_OPENLLC_READCLEAN_PASS rns=$rns cycles=$cycle l2Requests=$l2Reqs memReads=$memReads memWrites=$memWrites snoops=$snps")
+    }
+    drain()
+    if(remaining.nonEmpty)println(s"L2_OPENLLC_REMAINING_COMPLETED case=${remaining.get} knownK3=${remaining.contains("early-ack-snoop")} rns=$rns cycles=$cycle l2Requests=$l2Reqs memReads=$memReads memWrites=$memWrites snoops=$snps overallValidationPassed=false")
+    else println(s"L2_OPENLLC_READCLEAN_PASS rns=$rns cycles=$cycle l2Requests=$l2Reqs memReads=$memReads memWrites=$memWrites snoops=$snps")
   }
 }
