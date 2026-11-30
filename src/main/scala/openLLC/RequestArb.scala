@@ -68,6 +68,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
   val set_s1   = task_s1.bits.set
   val reqID_s1 = task_s1.bits.reqID
 
+  val isReadClean_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === ReadClean
   val isReadNotSharedDirty_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === ReadNotSharedDirty
   val isReadUnique_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === ReadUnique
   val isStashOnceShared_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === StashOnceShared
@@ -75,7 +76,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
   val isCleanShared_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === CleanShared
   val isWriteCleanFull_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === WriteCleanFull
 
-  val isRead_s1  = isReadNotSharedDirty_s1 || isReadUnique_s1 || isStashOnceShared_s1
+  val isRead_s1  = isReadClean_s1 || isReadNotSharedDirty_s1 || isReadUnique_s1 || isStashOnceShared_s1
   val isClean_s1 = isCleanInvalid_s1 || isCleanShared_s1 || isWriteCleanFull_s1
 
   // To prevent data hazards caused by read-after-write conflicts in the directory,

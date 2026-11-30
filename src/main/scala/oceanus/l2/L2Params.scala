@@ -28,6 +28,9 @@ case class L2Params(
     // R01: per-slice cap on shared TSHRs that admitted internal prefetch work.
     // None preserves the existing unlimited policy and adds no tracking state.
     prefetchMaxSharedTSHRs: Option[Int] = None,
+    // Optional clean prefetch side buffer, in 64-byte lines per slice.
+    // Zero retains the existing install-on-prefetch path.
+    prefetchBufferEntries: Int = 0,
 )
 
 // Standalone observation modules remain enabled; L2Top explicitly scopes this key.
@@ -43,6 +46,7 @@ trait HasL2Params extends HasCHIParameters {
     implicit val p: Parameters
 
     val paramL2 = p(L2ParamsKey)
+    require(paramL2.prefetchBufferEntries >= 0, "prefetchBufferEntries must be nonnegative")
 
     def mshrIndexWidth = log2Up(paramL2.mshrSize) + 1
     def nMSHR = paramL2.mshrSize

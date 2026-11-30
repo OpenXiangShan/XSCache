@@ -104,6 +104,22 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.consts.pfSrcID := io.consts.pfSrcID
   }
 
+  // Side storage shares the slice's PA routing and existing CHI transactions.
+  val prefetchBuffer = Option.when(paramL2.prefetchBufferEntries > 0)(
+    Module(new L2PrefetchBuffer(paramL2.prefetchBufferEntries, nMSHR)))
+  prefetchBuffer.foreach { buffer =>
+    val fills = Module(new RRArbiter(new L2PrefetchBuffer.Line, nMSHR))
+    tshrs.zipWithIndex.foreach { case (t, i) =>
+      buffer.io.lookup(i) := t.io.pfLookup.get
+      t.io.pfResult.get := buffer.io.result(i)
+      buffer.io.consume(i) := t.io.pfConsume.get
+      fills.io.in(i) <> t.io.pfFill.get
+    }
+    buffer.io.fill <> fills.io.out
+    buffer.io.rxsnp.valid := io.DnRXSNP.fire
+    buffer.io.rxsnp.bits := io.DnRXSNP.bits
+  }
+
   tshrs.foreach { case t => 
     t.io.UpRXEVT := io.UpRXEVT.bits
     t.io.DnRXSNP := io.DnRXSNP.bits

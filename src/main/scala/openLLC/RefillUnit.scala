@@ -119,7 +119,10 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.beatValids := VecInit(newBeatValids.asBools)
     entry.state.w_datRsp := newBeatValids.andR
     entry.data.data(beatId) := responseData.data
-    entry.task.resp := responseData.resp
+    // A ReadClean can collect data from several clean sharers as well as the
+    // dirty owner. A later clean response must not erase HN dirty responsibility.
+    entry.task.resp := Mux(entry.task.chiOpcode === ReadClean,
+      setPD(responseData.resp, entry.task.resp(2) || responseData.resp(2)), responseData.resp)
     when(responseData.opcode === SnpRespData) {
       val src_idOH  = UIntToOH(responseData.srcID)(numRNs - 1, 0)
       val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH).asBools)
@@ -217,7 +220,8 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Issue */
   issueArb.io.in.zip(buffer).foreach { case (in, e) =>
-    val waitSnpRsp = !e.task.replSnp || e.task.replSnp && e.state.w_snpRsp
+    val waitAllSnoops = e.task.replSnp || e.task.chiOpcode === ReadClean
+    val waitSnpRsp = !waitAllSnoops || e.state.w_snpRsp
     in.valid := e.valid && e.state.w_datRsp && !e.state.s_refill && waitSnpRsp
     in.bits := e.task
   }

@@ -119,7 +119,7 @@ class DummyLLCImp(numRNs: Int)(wrapper: DummyLLC) extends LazyModuleImp(wrapper)
   // 2. Set task registers
   when (alloc) {
     val opcode = reqArb.io.out.bits.opcode
-    val isSnoopableRead = opcode === ReadUnique || opcode === ReadNotSharedDirty
+    val isSnoopableRead = opcode === ReadClean || opcode === ReadUnique || opcode === ReadNotSharedDirty
     val isDataless = opcode === MakeUnique
     val isWriteBackFull = opcode === WriteBackFull
     val isEvict = opcode === Evict
@@ -223,11 +223,14 @@ class DummyLLCImp(numRNs: Int)(wrapper: DummyLLC) extends LazyModuleImp(wrapper)
     snp.srcID := req.tgtID
     snp.txnID := 0.U
     snp.opcode := ParallelLookUp(req.opcode, Seq(
+      ReadClean -> SnpClean,
       ReadUnique -> SnpUnique,
       ReadNotSharedDirty -> SnpNotSharedDirty,
       MakeUnique -> SnpMakeInvalid
     ))
     snp.retToSrc := false.B
+    // ReadClean must take any dirty responsibility from the snoopee into the HN.
+    snp.doNotGoToSD := req.opcode === ReadClean
 
     val rsp = rn(i).rx.rsp.bits
     rsp := 0.U.asTypeOf(new CHIRSP)

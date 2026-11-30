@@ -106,6 +106,13 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
   // FIFO. Keep the independently sampled context/opcode until RBE admission.
   private val accepted = mutable.Map.empty[(BigInt, BigInt, BigInt), (BigInt, BigInt, Boolean)]
   private val acceptedOpcodes = mutable.Map.empty[(BigInt, BigInt, BigInt), BigInt]
+  private type Event = (BigInt, BigInt, BigInt, Boolean)
+  // The production global arbiter has one pipe=true, flow=false slot per
+  // slice. PBOP then owns a separate four-entry drop-new, non-pipe FIFO.
+  // Derive their contents from independently checked local training events.
+  private val slicePending = Array.fill[Option[Event]](dut.l2cfg.sliceNum)(None)
+  private val pbopPending = mutable.Queue.empty[Event]
+  var sliceAdmissions = 0; var sliceDrops = 0; var pbopAdmissions = 0; var pbopDrops = 0
   var accepts = 0; var executions = 0; var misses = 0; var hits = 0
   var disabled = 0; var internal = 0; var lateHits = 0; var simultaneousAccepts = 0; var simultaneousTrains = 0
   // Count disabled raw inputs before arbitration, and actual enabled BOP fires.
@@ -116,12 +123,40 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
   private def context(c: L2PrefetchTrainContext): (BigInt, BigInt, Boolean) = (value(c.vpn), value(c.reqSource), flag(c.trainEnable))
   private def event(e: L2PrefetchTrain): (BigInt, BigInt, BigInt, Boolean) =
     (value(e.paddr), value(e.vaddr.get), value(e.reqSource.get), flag(e.trainEnable.get))
-  def pending: Int = waiting.size
+  def pending: Int = waiting.size + slicePending.count(_.nonEmpty) + pbopPending.size
   def sample(cycle: Int): Unit = dut.trainObservation.foreach { obs =>
     if (dut.reset.peek().litValue != 0) {
       waiting.clear(); accepted.clear(); acceptedOpcodes.clear()
+      slicePending.indices.foreach(s => slicePending(s) = None)
+      pbopPending.clear()
     }
     else {
+      // Check pre-edge outputs BEFORE adding this cycle's local events.
+      // Arbitration may choose any queued slice; it must preserve its payload.
+      assert(flag(obs.globalValid) == slicePending.exists(_.nonEmpty),
+        s"buffered global valid mismatch cycle=$cycle pending=${slicePending.toSeq}")
+      val global = if (flag(obs.globalValid)) {
+        val selected = slicePending.indexWhere(_.contains(event(obs.globalEvent)))
+        assert(selected >= 0, s"global arbiter mixed payload ${event(obs.globalEvent)} from ${slicePending.toSeq}")
+        val expected = slicePending(selected)
+        slicePending(selected) = None // out.ready is always true in L2Top
+        expected
+      } else None
+      val expectedBopValid = pbopPending.nonEmpty
+      assert(flag(dut.observation.bopTrainValid) == expectedBopValid,
+        s"PBOP input FIFO valid mismatch cycle=$cycle pending=$pbopPending")
+      if (expectedBopValid) assert(value(dut.observation.bopTrainAddr) == pbopPending.front._1,
+        s"PBOP input FIFO reordered or changed PA cycle=$cycle")
+      else assert(!flag(dut.observation.bopTrainFire))
+      // Unlike the slice pipe queue, the four-entry PBOP FIFO cannot admit
+      // into a full slot on the same edge that its old head is serviced.
+      val pbopSpace = pbopPending.size < 4
+      if (flag(dut.observation.bopTrainFire)) { pbopPending.dequeue(); acceptedByBop += 1 }
+      if (dut.l2cfg.bopEnable) global.foreach { expected =>
+        assert(expected._4, "disabled global training")
+        if (pbopSpace) { pbopPending.enqueue(expected); pbopAdmissions += 1 }
+        else pbopDrops += 1
+      }
       val acceptedNow = dut.io.t1p.zipWithIndex.flatMap { case (port, index) =>
         if (flag(port.UpREQ.valid) && flag(port.UpREQ.ready)) {
           val train = dut.io.pfTrain.get(index)
@@ -178,21 +213,18 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
         disabledBeforeArb += trained.count(e => !e._4)
         if (enabled.nonEmpty && enabled.size != trained.size) mixedLocal += 1
         assert(flag(obs.sliceValid(s)) == enabled.nonEmpty)
-        if (enabled.nonEmpty) { assert(event(obs.sliceEvent(s)) == enabled.head); local += enabled.head }
+        if (enabled.nonEmpty) {
+          assert(event(obs.sliceEvent(s)) == enabled.head)
+          local += enabled.head
+          if (slicePending(s).isEmpty) { slicePending(s) = Some(enabled.head); sliceAdmissions += 1 }
+          else sliceDrops += 1
+        }
       }
       if (local.size > 1) simultaneousTrains += 1
       val raw = obs.req.flatten.filter(r => flag(r.train))
       if (raw.exists(r => !flag(r.event.trainEnable.get)) && local.nonEmpty) mixedGlobal += 1
-      assert(flag(obs.globalValid) == local.nonEmpty)
-      if (local.nonEmpty) assert(local.contains(event(obs.globalEvent)), s"global arbiter mixed payload ${event(obs.globalEvent)} from $local")
-      // Intent (1c-1): check the actual BOP boundary against the independently
-      // checked global event; disabled events never reach scoring/delay/RR.
-      val expectedBopValid = flag(obs.globalValid) && flag(obs.globalEvent.trainEnable.get)
-      assert(flag(dut.observation.bopTrainValid) == expectedBopValid, s"trainEnable gate mismatch cycle=$cycle")
-      if (!expectedBopValid) assert(!flag(dut.observation.bopTrainFire))
       if (flag(obs.globalValid)) assert(flag(obs.globalEvent.trainEnable.get), "disabled global training")
-      if (flag(dut.observation.bopTrainFire)) acceptedByBop += 1
     }
   }
-  def report(): Unit = println(s"VA_CHECK_RESULT pass=true accepts=$accepts executions=$executions miss=$misses prefetchedHit=$hits disabled=$disabled internal=$internal lateHit=$lateHits simultaneousAccept=$simultaneousAccepts simultaneousTrain=$simultaneousTrains pending=$pending")
+  def report(): Unit = println(s"VA_CHECK_RESULT pass=true accepts=$accepts executions=$executions miss=$misses prefetchedHit=$hits disabled=$disabled internal=$internal lateHit=$lateHits simultaneousAccept=$simultaneousAccepts simultaneousTrain=$simultaneousTrains pending=$pending sliceAdmissions=$sliceAdmissions sliceDrops=$sliceDrops pbopAdmissions=$pbopAdmissions pbopDrops=$pbopDrops")
 }

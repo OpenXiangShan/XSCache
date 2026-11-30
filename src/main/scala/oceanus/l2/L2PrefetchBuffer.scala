@@ -1,0 +1,90 @@
+package oceanus.l2
+
+import chisel3._
+import chisel3.util._
+import oceanus.chi.bundle.CHIBundleSNP
+import oceanus.chi.opcode.CHIRNFOpcodesSNP
+import org.chipsalliance.cde.config.Parameters
+import utility._
+
+object L2PrefetchBuffer {
+  class Line(implicit val p: Parameters) extends Bundle with HasL2Params {
+    val blockPA = UInt((paramL2.physicalAddrWidth - 6).W)
+    val data = UInt(512.W)
+    val unique = Bool()
+    val pfSource = UInt(L2PfSource.Width.W)
+    val pfDepth = UInt(2.W)
+  }
+
+  class Result(implicit p: Parameters) extends Bundle {
+    val hit = Bool()
+    val line = new Line
+  }
+}
+
+/** Clean, fully associative side storage. No eviction or response traffic.
+  * Queries run independently of Directory hits; consumption is qualified by
+  * REQ execution. A hit transfers the complete line to its demand TSHR on that
+  * edge, so the slot can be released immediately without losing stalled data.
+  */
+class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: Parameters)
+    extends Module with HasL2Params with CHIRNFOpcodesSNP {
+  require(entries > 0 && lookupPorts > 0)
+  require(paramL2.blockBytes == 64)
+
+  val io = IO(new Bundle {
+    val lookup = Flipped(Vec(lookupPorts, Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
+    val result = Output(Vec(lookupPorts, new L2PrefetchBuffer.Result))
+    val consume = Input(Vec(lookupPorts, Bool()))
+    val fill = Flipped(Decoupled(new L2PrefetchBuffer.Line))
+    // Observes the existing accepted downstream request; never intercepts it.
+    val rxsnp = Flipped(Valid(new CHIBundleSNP))
+    val occupancy = Output(UInt(log2Ceil(entries + 1).W))
+    val dropped = Output(Bool())
+  })
+
+  val valid = RegInit(VecInit(Seq.fill(entries)(false.B)))
+  val lines = Reg(Vec(entries, new L2PrefetchBuffer.Line))
+  // Match L2VPipeSNP's to-invalid classification, including forwarding/stash.
+  val invalidatingSnoop = io.rxsnp.valid && Seq(
+    CHI_SnpUnique, CHI_SnpPreferUnique, CHI_SnpCleanInvalid, CHI_SnpMakeInvalid,
+    CHI_SnpUniqueStash, CHI_SnpMakeInvalidStash, CHI_SnpUniqueFwd, CHI_SnpPreferUniqueFwd
+  ).map(op => io.rxsnp.bits.Opcode.get === op.asUInt).reduce(_ || _)
+  // CHI SNP Addr omits PA[2:0]; storage omits PA[5:0].
+  val snoopBlockPA = io.rxsnp.bits.Addr.get >> 3
+
+  val hits = io.lookup.map { query =>
+    VecInit((0 until entries).map(i => query.valid && valid(i) && lines(i).blockPA === query.bits))
+  }
+  for (port <- 0 until lookupPorts) {
+    val killed = invalidatingSnoop && snoopBlockPA === io.lookup(port).bits
+    io.result(port).hit := hits(port).asUInt.orR && !killed
+    io.result(port).line := Mux1H(hits(port), lines)
+    assert(PopCount(hits(port)) <= 1.U, "duplicate PA in prefetch buffer")
+    assert(!io.consume(port) || io.result(port).hit, "consuming a missing prefetch line")
+  }
+
+  val remove = VecInit((0 until entries).map { i =>
+    (invalidatingSnoop && snoopBlockPA === lines(i).blockPA) ||
+      (0 until lookupPorts).map(port => io.consume(port) && hits(port)(i)).reduce(_ || _)
+  })
+  val free = VecInit((0 until entries).map(i => !valid(i) || remove(i)))
+  val duplicate = (0 until entries).map(i => valid(i) && lines(i).blockPA === io.fill.bits.blockPA).reduce(_ || _)
+  val fillKilled = (invalidatingSnoop && snoopBlockPA === io.fill.bits.blockPA) ||
+    (0 until lookupPorts).map(port => io.consume(port) && io.lookup(port).bits === io.fill.bits.blockPA).reduce(_ || _)
+  val install = io.fill.fire && free.asUInt.orR && !duplicate && !fillKilled
+  val target = PriorityEncoderOH(free.asUInt)
+  // A full buffer drops the arriving clean line; it never waits for eviction.
+  io.fill.ready := true.B
+  io.dropped := io.fill.fire && !install
+  for (i <- 0 until entries) {
+    when(remove(i)) { valid(i) := false.B }
+    when(install && target(i)) { valid(i) := true.B; lines(i) := io.fill.bits }
+  }
+  io.occupancy := PopCount(valid)
+  XSPerfAccumulate("pfbuf_fill", install)
+  XSPerfAccumulate("pfbuf_drop", io.dropped)
+  XSPerfAccumulate("pfbuf_consume", PopCount(io.consume))
+  XSPerfAccumulate("pfbuf_snoop_invalidate", PopCount((0 until entries).map(i =>
+    valid(i) && invalidatingSnoop && snoopBlockPA === lines(i).blockPA)))
+}

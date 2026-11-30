@@ -104,7 +104,8 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       // second SRAM hit reads 0; train=0, internal fills=0, no upstream response.
       // Replacement: P(set 2) is inserted in way 0. External stash 0x12080,
       // 0x14080,0x16080 fill ways 1,2,3 without training or client presence.
-      // PLRU touches 0,1,2,3 leave victim way 0. Demand 0x18080(set 2) must pick
+      // Both PLRU and the current DRRIP pick way 0 after these cold fills.
+      // Demand 0x18080(set 2) must pick
       // P with SRAM victim bit=1 and install a NEW tag with bit=0 AND mask=1.
       // Final external StashShared hit on 0x18080 must read bit=0 from SRAM.
       // Total train=2 (D + replacement miss); two BOP prefetch fills use sets 2,4.
@@ -125,8 +126,9 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       // issued_downstream=0, useful=0. Its silent hit must not re-mark P.
       // Useless eviction: four cold demands D=0x10000/12000/14000/16000
       // produce internal P=D+0x80 in the SAME set 2, prefetched=1, S, no clients.
-      // Four empty ways fill, PLRU order 0,1,2,3 => victim 0. Demand misses
-      // 0x18080 and 0x1a080 then replace prefetched ways 0 and 2 respectively.
+      // Four empty ways fill in order 0,1,2,3. DRRIP inserts at RRPV=0
+      // without aging invalid slots. First eviction selects way 0 (tie),
+      // ages the others to 3, then the second selects way 1 (lowest max).
       // Each replacement counts once at the victim host's actual valid->I
       // REQ meta write: useless_evict=2, not at ReplRd or EVB acceptance.
       // Six trains produce six downstream internal prefetches; none is useful.
@@ -136,6 +138,20 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       // Repeat SnpUnique on now-invalid P: no further valid->I, still count=1.
       val up = new L2TopUpstreamModel(dut, spec)
       val dn = new L2TopDownstreamModel(dut, spec)
+      // Predict from the scripted cold fills, before observing any victim.
+      // This host oracle neither reads replacement registers nor calls RTL helpers.
+      val uselessVictims = if (variant == "useless-evict") {
+        require(config(L2ParamsKey).replacement == "drrip")
+        val ages = Array.fill(4)(0)
+        val predictions = (0 until 2).map { _ =>
+          val way = ages.indexOf(ages.max)
+          val age = 3 - ages(way)
+          for (i <- ages.indices) ages(i) = if (i == way) 0 else ages(i) + age
+          target + way * 0x2000
+        }
+        println(s"BOP_DRRIP_ORACLE victims=${predictions.map(_.toString(16)).mkString(",")}")
+        predictions
+      } else Seq.empty
       val dataQ = mutable.Queue.empty[PendingDnComp]
       val rspQ = mutable.Queue.empty[PendingDnRsp]
       val ackQ = mutable.Queue.empty[PendingUpAck]
@@ -324,7 +340,7 @@ object TestTop_L2Prefetched extends App with ChiselSim {
             assert(perf(L2BOPPerf.UselessEvict) == 0)
             assert(resident.count(_._2) == index + 1)
           } else {
-            val expectedVictim = if (index == 4) target else BigInt("14080", 16)
+            val expectedVictim = uselessVictims(index - 4)
             assert(victims.toSeq == Seq((expectedVictim, true)), s"prefetched victim=$victims expected=$expectedVictim")
             assert(perf(L2BOPPerf.UselessEvict) == index - 3)
             assert(resident.count(_._2) == 4)
@@ -423,7 +439,8 @@ object TestTop_L2Prefetched extends App with ChiselSim {
         assert(resident.count(_._2) == (if (variant == "useless-evict") 4 else 0))
         if (variant == "useless-evict") {
           assert(resident.collect { case (a, true) => a }.toSet ==
-            Seq("12080", "16080", "18100", "1a100").map(BigInt(_, 16)).toSet)
+            (Seq("10080", "12080", "14080", "16080").map(BigInt(_, 16)).toSet -- uselessVictims) ++
+              Seq("18100", "1a100").map(BigInt(_, 16)).toSet)
         }
         println(s"BOP_USELESS_RESULT pass=true case=$name " + L2BOPPerf.names.zip(perf).map { case (n,v) => s"$n=$v" }.mkString(" ") +
           s" resident=${resident.count(_._2)} snoopResponses=$snoopResponses")

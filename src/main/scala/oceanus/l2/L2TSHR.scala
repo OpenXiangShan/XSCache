@@ -64,6 +64,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     val toDS = Output(new L2DataStorage.PathTSHRToDataStorage)
     val fromDS = Input(new L2DataStorage.PathDataStorageToTSHR)
 
+    val pfLookup = Option.when(paramL2.prefetchBufferEntries > 0)(
+      Output(Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
+    val pfResult = Option.when(paramL2.prefetchBufferEntries > 0)(Input(new L2PrefetchBuffer.Result))
+    val pfConsume = Option.when(paramL2.prefetchBufferEntries > 0)(Output(Bool()))
+    val pfFill = Option.when(paramL2.prefetchBufferEntries > 0)(Decoupled(new L2PrefetchBuffer.Line))
+
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
     val fromAlloc = Input(new L2TSHRAlloc.PathToTSHR)
 
@@ -294,6 +300,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
 
   
   // TSHR Buffer
+  val pfResult = io.pfResult.getOrElse(0.U.asTypeOf(new L2PrefetchBuffer.Result))
+  val pfRefill = WireDefault(false.B)
+  val pfStoreDone = WireDefault(false.B)
   val tshr_buffer_0 = Reg(UInt(256.W))
   val tshr_buffer_2 = Reg(UInt(256.W))
 
@@ -369,6 +378,18 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
 
   when (tshr_buffer_commit || tshr_buffer_drop) {
     tshr_buffer_fullModified_q := false.B
+  }
+
+  // PF hit is a local full-line transfer, not a fabricated CHI response.
+  when(pfRefill) {
+    assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2,
+      "PF refill collided with RXDAT")
+    tshr_buffer_0 := pfResult.line.data(255, 0)
+    tshr_buffer_2 := pfResult.line.data(511, 256)
+    tshr_buffer_halfWritten_0_q := false.B
+    tshr_buffer_halfWritten_2_q := false.B
+    tshr_buffer_fullModified_q := true.B
+    tshr_buffer_wen_last := true.B
   }
 
   /*
@@ -493,6 +514,34 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   val vPipeREQ = Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum, pfTrainEnable))
   val snoopAgent = Module(new L2SnoopAgent(sliceNum))
 
+  // Query while Directory is being read, independently of its hit result;
+  // re-check the live tag until the queued REQ actually executes.
+  io.pfLookup.foreach { query =>
+    query.valid := rbeREQ.io.valid
+    query.bits := tshr_paddr >> 6
+  }
+  vPipeREQ.io.pfResult := pfResult
+  pfRefill := vPipeREQ.io.pfRefill
+  io.pfConsume.foreach(_ := vPipeREQ.io.pfConsume)
+  vPipeREQ.io.pfStoreDone := pfStoreDone
+  io.pfFill.foreach { fill =>
+    val unique = RegInit(false.B)
+    when(io.DnRXDAT.valid && vPipeREQ.io.pfBypass) {
+      val resp = io.DnRXDAT.bits.Resp.get
+      assert(resp === oceanus.chi.field.CHIFieldResp.CompData_UC.U ||
+        resp === oceanus.chi.field.CHIFieldResp.CompData_SC.U,
+        "PF ReadClean must return clean U/S data")
+      unique := resp === oceanus.chi.field.CHIFieldResp.CompData_UC.U
+    }
+    fill.valid := vPipeREQ.io.pfBypass && tshr_buffer_fullModified_q
+    fill.bits.blockPA := tshr_paddr >> 6
+    fill.bits.data := Cat(tshr_buffer_2, tshr_buffer_0)
+    fill.bits.unique := unique
+    fill.bits.pfSource := vPipeREQ.io.bopPerf.activePrefetchSource
+    fill.bits.pfDepth := vPipeREQ.io.pfDepth
+    pfStoreDone := fill.fire
+  }
+
   vPipeEVT.io.consts := io.consts
   vPipeSNP.io.consts := io.consts
   vPipeREQ.io.consts := io.consts
@@ -571,7 +620,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
       vPipeREQ.io.bopPerf.activePrefetch && cdpPending &&
       !cdpContext.isHit && cdpContext.pfSource === L2PfSource.CDP.U
     val cdpMergeWaiting = cdpMergedWait || cdpMergeEnter
-    val cdpMergedStart = cdpMergedWait && cdpStart.valid && cdpStart.bits.isHit
+    val cdpMergedStart = cdpMergedWait && cdpStart.valid && (cdpStart.bits.isHit || pfRefill)
     when(tshr_dealloc || vPipeREQ.io.UpRXREQ.valid) { cdpMergedWait := false.B }
     when(cdpMergeEnter) { cdpMergedWait := true.B }
     val cdpCurrent = Mux(cdpStart.valid, cdpStart.bits, cdpContext)
@@ -602,12 +651,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     io.cdpData.bits.eventType := Mux(cdpMergedStart, L2CDPEvent.Refill.U, cdpCurrent.eventType)
     // The buffer registers change AFTER this edge. Match their write priority
     // (downstream over upstream over DS) when forwarding the completing beat.
-    val cdpLow = Mux(tshr_buffer_wen_DnRXDAT_0, io.DnRXDAT.bits.Data.get,
+    val cdpLow = Mux(pfRefill, pfResult.line.data(255, 0),
+      Mux(tshr_buffer_wen_DnRXDAT_0, io.DnRXDAT.bits.Data.get,
       Mux(tshr_buffer_wen_UpRXDAT_0, io.UpRXDAT.bits.Data,
-        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(255, 0), tshr_buffer_0)))
-    val cdpHigh = Mux(tshr_buffer_wen_DnRXDAT_2, io.DnRXDAT.bits.Data.get,
+        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(255, 0), tshr_buffer_0))))
+    val cdpHigh = Mux(pfRefill, pfResult.line.data(511, 256),
+      Mux(tshr_buffer_wen_DnRXDAT_2, io.DnRXDAT.bits.Data.get,
       Mux(tshr_buffer_wen_UpRXDAT_2, io.UpRXDAT.bits.Data,
-        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(511, 256), tshr_buffer_2)))
+        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(511, 256), tshr_buffer_2))))
     io.cdpData.bits.data := Cat(cdpHigh, cdpLow)
     when(vPipeREQ.io.UpRXREQ.valid || tshr_dealloc) { cdpPending := false.B }
     when(cdpStart.valid) {
@@ -729,7 +780,17 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   tag_write_REQ_mask := vPipeREQ.io.tshr_tag_write_en
 
   meta_drop := vPipeREQ.io.dir_wb_cancel
-  tshr_buffer_drop := vPipeREQ.io.ds_wb_cancel || vPipeSNP.io.ds_wb_cancel
+  // A bypass prefetch owns its RX data until the PF destination handshakes.
+  // SNP's DS cancellation concerns L2 storage, not this separate destination;
+  // dropping its last-beat completeness here would strand REQ.w_pf_store.
+  // This does not cancel an outstanding prefetch or suppress the buffer's
+  // same-cycle accepted-snoop invalidation/fill priority.
+  tshr_buffer_drop := (if (paramL2.prefetchBufferEntries > 0) {
+    vPipeREQ.io.ds_wb_cancel ||
+      (vPipeSNP.io.ds_wb_cancel && !vPipeREQ.io.pfBypass) || pfStoreDone
+  } else {
+    vPipeREQ.io.ds_wb_cancel || vPipeSNP.io.ds_wb_cancel || pfStoreDone
+  })
 
   io.toPCreditPool := vPipeREQ.io.toPCreditPool
   vPipeREQ.io.fromPCreditPool := io.fromPCreditPool
@@ -871,7 +932,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
 
   tshr_wb_done_ds := proxyDS.io.wb_done
 
-  proxyDS.io.RXDAT_fire := io.UpRXDAT.fire || io.DnRXDAT.fire
+  // Local PF data also completes/cancels the DS read state. Keep data-ready
+  // asserted after the modified bit is cleared by an early SRAM commit.
+  proxyDS.io.RXDAT_fire := io.UpRXDAT.fire || io.DnRXDAT.fire || pfRefill
 
 
   // 'wb_locked' refuses Directory Write & Data Storage Write on write-ready state
@@ -883,7 +946,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   vPipeREQ.io.dir_wb_done := proxyDir.io.wb_done
 
   proxyDir.io.wb_cancel := vPipeREQ.io.dir_wb_cancel
-  proxyDS.io.wb_cancel := vPipeREQ.io.ds_wb_cancel || vPipeSNP.io.ds_wb_cancel
+  proxyDS.io.wb_cancel := vPipeREQ.io.ds_wb_cancel || vPipeSNP.io.ds_wb_cancel || pfStoreDone
   
   proxyDS.io.wb_aux := vPipeREQ.io.ds_wb_aux
 }
