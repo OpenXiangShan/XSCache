@@ -50,6 +50,12 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
     CHI_SnpUnique, CHI_SnpPreferUnique, CHI_SnpCleanInvalid, CHI_SnpMakeInvalid,
     CHI_SnpUniqueStash, CHI_SnpMakeInvalidStash, CHI_SnpUniqueFwd, CHI_SnpPreferUniqueFwd
   ).map(op => io.rxsnp.bits.Opcode.get === op.asUInt).reduce(_ || _)
+  // These snoops leave the local copy shared. Keep the prefetched data, but
+  // stop advertising unique permission after the accepted snoop.
+  val downgradingSnoop = io.rxsnp.valid && Seq(
+    CHI_SnpClean, CHI_SnpNotSharedDirty, CHI_SnpShared,
+    CHI_SnpSharedFwd, CHI_SnpCleanFwd, CHI_SnpNotSharedDirtyFwd
+  ).map(op => io.rxsnp.bits.Opcode.get === op.asUInt).reduce(_ || _)
   // CHI SNP Addr omits PA[2:0]; storage omits PA[5:0].
   val snoopBlockPA = io.rxsnp.bits.Addr.get >> 3
 
@@ -79,6 +85,9 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   io.dropped := io.fill.fire && !install
   for (i <- 0 until entries) {
     when(remove(i)) { valid(i) := false.B }
+    when(downgradingSnoop && snoopBlockPA === lines(i).blockPA && valid(i) && !remove(i)) {
+      lines(i).unique := false.B
+    }
     when(install && target(i)) { valid(i) := true.B; lines(i) := io.fill.bits }
   }
   io.occupancy := PopCount(valid)
