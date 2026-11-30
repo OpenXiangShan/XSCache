@@ -113,6 +113,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       buffer.io.lookup(i) := t.io.pfLookup.get
       t.io.pfResult.get := buffer.io.result(i)
       buffer.io.consume(i) := t.io.pfConsume.get
+      t.io.pfSnoopAccepted.get := io.DnRXSNP.fire
       fills.io.in(i) <> t.io.pfFill.get
     }
     buffer.io.fill <> fills.io.out

@@ -8,6 +8,7 @@ import chisel3._
 import chisel3.util._
 import utility._
 import oceanus.chi.bundle._
+import oceanus.chi.opcode.CHIRNFOpcodesSNP
 import oceanus.compactchi._
 import oceanus.compactchi.CCHIOpcode._
 import oceanus.l2._
@@ -39,7 +40,8 @@ class L2TSHRConsts(sliceNum: Int)(implicit p: Parameters) extends L2SliceConsts(
 
 class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params
-    with HasCCHIParameters {
+    with HasCCHIParameters
+    with CHIRNFOpcodesSNP {
 
   val io = IO(new Bundle {
 
@@ -69,6 +71,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     val pfResult = Option.when(paramL2.prefetchBufferEntries > 0)(Input(new L2PrefetchBuffer.Result))
     val pfConsume = Option.when(paramL2.prefetchBufferEntries > 0)(Output(Bool()))
     val pfFill = Option.when(paramL2.prefetchBufferEntries > 0)(Decoupled(new L2PrefetchBuffer.Line))
+    val pfSnoopAccepted = Option.when(paramL2.prefetchBufferEntries > 0)(Input(Bool()))
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
     val fromAlloc = Input(new L2TSHRAlloc.PathToTSHR)
@@ -533,10 +536,36 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
         "PF ReadClean must return clean U/S data")
       unique := resp === oceanus.chi.field.CHIFieldResp.CompData_UC.U
     }
+    val invalidatingPFsnoop = io.pfSnoopAccepted.get && Seq(
+      CHI_SnpUnique, CHI_SnpPreferUnique, CHI_SnpCleanInvalid, CHI_SnpMakeInvalid,
+      CHI_SnpUniqueStash, CHI_SnpMakeInvalidStash, CHI_SnpUniqueFwd, CHI_SnpPreferUniqueFwd
+    ).map(op => io.DnRXSNP.Opcode.get === op.asUInt).reduce(_ || _)
+    val downgradingPFsnoop = io.pfSnoopAccepted.get && Seq(
+      CHI_SnpClean, CHI_SnpNotSharedDirty, CHI_SnpShared,
+      CHI_SnpSharedFwd, CHI_SnpCleanFwd, CHI_SnpNotSharedDirtyFwd
+    ).map(op => io.DnRXSNP.Opcode.get === op.asUInt).reduce(_ || _)
+    // CHI SNP Addr omits PA[2:0], while the PF stores PA[5:0] as a block tag.
+    val snoopMatchesPrefetch = (io.DnRXSNP.Addr.get >> 3) ===
+      (Mux(tshr_alloc, io.fromAlloc.paddr, tshr_paddr) >> 6)
+    val invalidatedWhileRefilling = RegInit(false.B)
+    val downgradedWhileRefilling = RegInit(false.B)
+    when(tshr_alloc) {
+      invalidatedWhileRefilling := false.B
+      downgradedWhileRefilling := false.B
+    }
+    when(io.pfSnoopAccepted.get && vPipeREQ.io.pfBypass && snoopMatchesPrefetch) {
+      when(invalidatingPFsnoop) { invalidatedWhileRefilling := true.B }
+      when(downgradingPFsnoop) { downgradedWhileRefilling := true.B }
+    }
+    when(fill.fire) {
+      invalidatedWhileRefilling := false.B
+      downgradedWhileRefilling := false.B
+    }
     fill.valid := vPipeREQ.io.pfBypass && tshr_buffer_fullModified_q
     fill.bits.blockPA := tshr_paddr >> 6
     fill.bits.data := Cat(tshr_buffer_2, tshr_buffer_0)
-    fill.bits.unique := unique
+    fill.bits.unique := unique && !downgradedWhileRefilling && !downgradingPFsnoop
+    fill.bits.snoopedInvalidation := invalidatedWhileRefilling || invalidatingPFsnoop
     fill.bits.pfSource := vPipeREQ.io.bopPerf.activePrefetchSource
     fill.bits.pfDepth := vPipeREQ.io.pfDepth
     pfStoreDone := fill.fire

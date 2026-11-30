@@ -12,6 +12,7 @@ object L2PrefetchBuffer {
     val blockPA = UInt((paramL2.physicalAddrWidth - 6).W)
     val data = UInt(512.W)
     val unique = Bool()
+    val snoopedInvalidation = Bool()
     val pfSource = UInt(L2PfSource.Width.W)
     val pfDepth = UInt(2.W)
   }
@@ -78,7 +79,8 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   val duplicate = (0 until entries).map(i => valid(i) && lines(i).blockPA === io.fill.bits.blockPA).reduce(_ || _)
   val fillKilled = (invalidatingSnoop && snoopBlockPA === io.fill.bits.blockPA) ||
     (0 until lookupPorts).map(port => io.consume(port) && io.lookup(port).bits === io.fill.bits.blockPA).reduce(_ || _)
-  val install = io.fill.fire && free.asUInt.orR && !duplicate && !fillKilled
+  val install = io.fill.fire && free.asUInt.orR && !duplicate && !fillKilled &&
+    !io.fill.bits.snoopedInvalidation
   val target = PriorityEncoderOH(free.asUInt)
   // A full buffer drops the arriving clean line; it never waits for eviction.
   io.fill.ready := true.B

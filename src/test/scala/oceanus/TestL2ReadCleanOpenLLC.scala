@@ -520,7 +520,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
       waitFor(stores.size==st0+1);drain()
       val line=data(0)|(data(1)<<256)
-      assert(stores.last==(pa,line,resp==2),s"PF actual data/permission mismatch ${stores.last}")
+      val expectedPFUnique = resp==2 && name!="returning-snoop-early-ack-long-gap"
+      assert(stores.last==(pa,line,expectedPFUnique),s"PF actual data/permission mismatch ${stores.last}")
       assert(l2Reqs==r0+1&&memReads==m0+expectedReads&&memWrites==w0&&snps==s0+expectedSnps&&compAcks==a0+1&&lastCount==last0+1,s"case=$name counters actual=${Seq(l2Reqs-r0,memReads-m0,memWrites-w0,snps-s0,compAcks-a0,lastCount-last0)} expected=1,$expectedReads,0,$expectedSnps,1,1")
       val out=outputs.drop(d0).filter(_.txn<128).toSeq;assert(out.map(_.resp).forall(_==resp)&&out.map(_.data)==data&&out.map(_.id)==Seq(0,2))
       val q=queries.drop(q0).find(q=>q.op==2&&q.addr==pa&& !q.refill).get;check(q)
@@ -958,8 +959,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             assert(seenFirst>=0&&seenFirst<seenSnoop&&seenSnoop<seenSecond,
               s"did not reach true between-beat snoop first=$seenFirst snoop=$seenSnoop second=$seenSecond")
             val line=dut.storedValid.zip(dut.storedLines).find{case(v,l)=>b(v)&&n(l.blockPA)==(a>>6)}.get._2
-            assert(b(line.unique),"expected documented K3 stale unique was not reproduced")
-            println(s"KNOWN_PF_K3_SAME_CLASS earlyAck=true first=$seenFirst snoop=$seenSnoop second=$seenSecond ack=$forwardedAck remoteSC=true PFunique=${b(line.unique)} dataCorrect=true")
+            assert(!b(line.unique),"SnpClean between DAT beats must downgrade the delayed PF fill")
+            println(s"PF_INTERBEAT_SNPCLEAN_DOWNGRADE_PASS earlyAck=true first=$seenFirst snoop=$seenSnoop second=$seenSecond ack=$forwardedAck remoteSC=true PFunique=${b(line.unique)} dataCorrect=true")
           })
           prefetch("returning-snoop-early-ack-long-gap",a,clean(a),2,2,1)(q=>assert(!q.self))
         case "sf-multiple-peers" =>
