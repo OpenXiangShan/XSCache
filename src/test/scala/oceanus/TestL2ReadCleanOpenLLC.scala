@@ -65,6 +65,18 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
   Constantin.init(false)
   val rns = args.find(_.startsWith("--rns=")).map(_.drop(6).toInt).getOrElse(1)
   val reverseTransport = args.contains("--reverse-transport")
+  // Opt-in host stimulus only; default directed tests retain their exact timing.
+  val stressSeed = args.find(_.startsWith("--stress-seed=")).map(_.drop(14).toLong)
+  val stressRandom = new scala.util.Random(stressSeed.getOrElse(0L))
+  def stressRange(base: Int, low: Int, high: Int): Int =
+    if(stressSeed.isEmpty)base else low+stressRandom.nextInt(high-low+1)
+  val stressReuseCycles = stressRange(64,128,256)
+  val stressVictimSpacing = stressRange(40,80,120)
+  val stressSnoopGap = stressRange(160,240,320)
+  val stressAckDelay = stressRange(210,240,320)
+  val stressReadyPhase = stressRange(0,0,8)
+  val stressDataMask = if(stressSeed.isEmpty)BigInt(0) else BigInt(256,stressRandom)
+  println(s"READCLEAN_STRESS_CONFIG seed=$stressSeed reuseCycles=$stressReuseCycles victimPeerSpacing=$stressVictimSpacing snoopGap=$stressSnoopGap ackDelay=$stressAckDelay readyPhase=$stressReadyPhase dataMask=0x${stressDataMask.toString(16)}")
   val remaining = args.find(_.startsWith("--remaining=")).map(_.drop(12))
   val splitOrder = args.find(_.startsWith("--split-order=")).map(_.drop(14)).getOrElse("rsp-first")
   require(Set("rsp-first","rsp-middle","rsp-last")(splitOrder))
@@ -140,7 +152,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var currentPA=BigInt(0)
     var currentExpectedResp=0
     val expectedByPA=mutable.Map.empty[BigInt,(Seq[BigInt],Int)]
-    var extraBeatGap=13
+    var extraBeatGap=stressRange(13,20,40)
     var postStoreCheck:Option[()=>Unit]=None
     var firstBeatStalls=0;var secondBeatStalls=0
     val datDue=mutable.Map.empty[(Int,BigInt,Int),Int]
@@ -283,7 +295,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       val rspFire=b(dut.hn.rn.tx.rsp.valid)&&b(dut.hn.rn.tx.rsp.ready)
       val memFire=b(dut.hn.sn.rx.dat.valid)&&b(dut.hn.sn.rx.dat.ready)
       val memRspFire=b(dut.hn.sn.rx.rsp.valid)&&b(dut.hn.sn.rx.rsp.ready)
-      dut.hn.rn.rx.dat.ready.poke((cycle>=stallUntil && cycle>=holdSecondUntil && cycle%9>=4).B)
+      dut.hn.rn.rx.dat.ready.poke((cycle>=stallUntil && cycle>=holdSecondUntil && (cycle+stressReadyPhase)%9>=4).B)
       if(b(dut.hn.query.valid)) {
         val q=dut.hn.query.bits;val d=dut.hn.directory;val w=dut.hn.writes
         val addr=(n(q.tag)<<10)|(n(q.set)<<6)
@@ -515,7 +527,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       val fb0=firstBeatStalls;val sb0=secondBeatStalls
       // R1 now waits for the slow peer's tail before producing CompData.
       // Keep first-beat backpressure active through that longer wait.
-      stallUntil=cycle+(if(name.startsWith("two-shared-peers"))100 else 40)
+      stallUntil=cycle+(if(stressSeed.nonEmpty)300 else if(name.startsWith("two-shared-peers"))100 else 40)
       val recv=dut.io.pfRecv.get;recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(pa.U)
       recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
       waitFor(stores.size==st0+1);drain()
@@ -544,7 +556,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     dut.hn.sn.tx.req.ready.poke(true.B);dut.hn.sn.tx.dat.ready.poke(true.B)
     dut.reset.poke(true.B);dut.clock.step(8);dut.reset.poke(false.B);dn.activateRxLink()
     for(_<-0 until 160)tick()
-    def clean(pa:BigInt)=Seq(BigInt("0123456789abcdef"*4,16)^pa,BigInt("fedcba9876543210"*4,16)^pa)
+    def clean(pa:BigInt)=Seq(BigInt("0123456789abcdef"*4,16)^pa^stressDataMask,BigInt("fedcba9876543210"*4,16)^pa^stressDataMask)
     def dirty(pa:BigInt)=clean(pa).map(_^BigInt("aa55aa55aa55aa55"*4,16))
     if(remaining.nonEmpty) {
       require(rns==3 || (remaining.contains("split-dynamic")&&rns==1) || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
@@ -734,7 +746,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             // Replacement SnpUnique invalidates both: RN1 hands dirty to HN.
             peer((a,1))=(4,dirty(a),false);peer((a,2))=(0,dirty(a),false)
           }
-          peerOrderReverse=reverse;peerSpacing=40
+          peerOrderReverse=reverse;peerSpacing=stressVictimSpacing
           val target=base+BigInt(4*0x800);memory(target)=clean(target)
           val q0=queries.size;val s0=snoopEvents.size
           prefetch("sf-dirty-peers-target",target,clean(target),2,1,1)(q=>assert(!q.self&& !q.clients))
@@ -751,7 +763,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           val a=BigInt(0x3780);val data=clean(a);memory(a)=data
           currentCase="returning-snoop-SnpUnique-early-ack"
           currentPA=a;currentExpected=data;currentExpectedResp=2;expectedByPA(a)=(data,2)
-          ackDelay=0;extraBeatGap=160;stallUntil=cycle+40
+          ackDelay=0;extraBeatGap=stressSnoopGap;stallUntil=cycle+40
           val out0=setupDat.size;var peerID=BigInt(-1)
           concurrentAtFirst=Some(()=>{
             setupTxn+=1;peerID=setupTxn;autoAckTxn=Some(peerID)
@@ -799,7 +811,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           currentPA=original;currentExpected=clean(original);currentExpectedResp=if(replacement)2 else 1
           expectedByPA(original)=(clean(original),currentExpectedResp)
           expectedByPA(targetB)=(clean(targetB),1)
-          peerSpacing=8;ackDelay=210;stallUntil=cycle+40
+          peerSpacing=stressRange(8,16,32);ackDelay=stressAckDelay;stallUntil=cycle+40
           val q0=queries.size;val s0=snoopEvents.size;val st0=stores.size;val ack0=compAcks;val r0=l2Reqs
           def startPrefetch(pa:BigInt):Unit={
             val recv=dut.io.pfRecv.get
@@ -824,7 +836,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
               "R1: old response released or peer completed before its tail")
             tailProtected+=1
           }
-          for(_<-0 until 64){checkPendingTail();tick()}
+          for(_<-0 until stressReuseCycles){checkPendingTail();tick()}
           val wrap=BigInt(1)<<dut.hnNextID.getWidth
           var filler=0
           // Keep the old transaction alive while the real pool naturally wraps.
@@ -840,7 +852,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           println(s"R1_POOL_WRAPPED_WITH_OLD_TAIL_PENDING cycle=$cycle reqID=$r1OldID width=${dut.hnNextID.getWidth} fillers=$filler protectedCycles=$tailProtected")
           r1ReuseActive=true;startPrefetch(targetB)
           waitFor(b(dut.hnBusTask.valid)&&n(dut.hnBusTask.bits.reqID)==r1OldID)
-          for(_<-0 until 64){
+          for(_<-0 until stressReuseCycles){
             checkPendingTail()
             assert(b(dut.hnBusTask.valid)&&n(dut.hnBusTask.bits.reqID)==r1OldID&& !b(dut.hnBusReady),
               "R1: new request entered MainPipe with old reqID still live")
@@ -861,7 +873,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           assert(withheldNew.map(_.src).toSeq==Seq(1,1)&&withheldNew.forall(_.txn==r1OldID))
           val before=outputs.count(_.txn<128)
           datQ.enqueue(withheldNew.head);waitFor(datQ.isEmpty)
-          for(_<-0 until 64){
+          for(_<-0 until stressReuseCycles){
             assert(outputs.count(_.txn<128)==before,"R1: new transaction completed from old tail plus new first beat")
             assert(!stores.exists(_._1==targetB),"R1: old tail data installed in new PF entry")
             tick()
@@ -875,7 +887,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           }
           if(replacement)assert(queries.drop(q0).exists(q=>q.refill&&q.addr==victim&&q.validAfter&&q.dirtyAfter),
             "replacement victim lost retained dirty responsibility")
-          assert(l2Reqs==r0+2&&compAcks==ack0+2&&memWrites==0&&r1BlockedCycles==64)
+          assert(l2Reqs==r0+2&&compAcks==ack0+2&&memWrites==0&&r1BlockedCycles==stressReuseCycles)
           println(s"R1_LIFECYCLE_REUSE_PASS replacement=$replacement reqID=$r1OldID tailDelivered=$tailCycle tailProtectedCycles=$tailProtected blockedReuseCycles=$r1BlockedCycles naturalWrap=true newEntryEmpty=true newFirstBeatCannotComplete=true correctPFAndDS=true PD0=true dirtyRetained=$replacement ackProtectedCycles=$ackProtectedCycles drained=true")
         case "retained-and-order" =>
           // Dirty remote data is first collected by a legal RN2 ReadClean;
@@ -927,7 +939,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         case "early-ack-snoop" =>
           val a=BigInt(0xb180);memory(a)=clean(a)
           val out0=setupDat.size;var peerID=BigInt(-1)
-          ackDelay=0;extraBeatGap=160
+          ackDelay=0;extraBeatGap=stressSnoopGap
           concurrentAtFirst=Some(()=>{setupTxn+=1;peerID=setupTxn;autoAckTxn=Some(peerID);reqQ.enqueue(Req(2,a,peerID,1,true))})
           postStoreCheck=Some(()=>{
             val peerOut=setupDat.drop(out0).toSeq
@@ -1051,7 +1063,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           prefetch("remote-dirty-second-actual-L2-read",a,dirty(a),1,0,1)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
           println(s"REMOTE_DIRTY_LIFECYCLE_PASS actualL2ReadCleanCountForA=2 retainedDirtyAfterLegitimateSnpUnique=true oldMemoryRemainsStale=${memory(a)==clean(a)} latestDataAtL2=true memWrites=0")
         case "compack-lifetime" =>
-          val a=BigInt(0x62c0);memory(a)=clean(a);ackDelay=210
+          val a=BigInt(0x62c0);memory(a)=clean(a);ackDelay=stressAckDelay
           val p0=ackProtectedCycles
           prefetch("compack-resource-lifetime",a,clean(a),2,1,0)(q=>assert(!q.self&& !q.clients))
           assert(ackProtectedCycles-p0>=200&&dut.hnResponses.forall(e=> !b(e.valid)))
