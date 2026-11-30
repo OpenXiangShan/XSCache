@@ -1,0 +1,133 @@
+package oceanus
+
+import chisel3._
+import chisel3.util._
+import chisel3.util.experimental.BoringUtils
+import chisel3.simulator.{ChiselSim, HasSimulator}
+import freechips.rocketchip.diplomacy.LazyModule
+import org.chipsalliance.cde.config.{Config, Parameters}
+import oceanus.l2._
+import oceanus.compactchi.CCHIOpcode
+import utility._
+import scala.collection.mutable
+
+/** The existing Dummy AXI memory harness and a real L2, joined by a
+  * field-preserving host transport. This has no retained dirty HN cache. */
+class L2ReadCleanDummyTop(cfg: L2Configuration)(implicit p: Parameters) extends PrefetchBufferTop(cfg) {
+  val dummy = Module(LazyModule(new DummyReadCleanHarness(1)).module)
+  val hn = IO(dummy.io.cloneType)
+  hn <> dummy.io
+  val stores = IO(Output(Valid(new L2PrefetchBuffer.Line)))
+  stores.valid := BoringUtils.bore(slice.prefetchBuffer.get.io.fill.valid) &&
+    BoringUtils.bore(slice.prefetchBuffer.get.io.fill.ready)
+  stores.bits := BoringUtils.bore(slice.prefetchBuffer.get.io.fill.bits)
+  val last = IO(Output(Vec(nMSHR, Bool())))
+  slice.tshrs.zipWithIndex.foreach { case(t,i) => last(i) := BoringUtils.bore(t.tshr_buffer_wen_last) }
+}
+
+object TestL2ReadCleanDummy extends App with ChiselSim {
+  utility.Constantin.init(false)
+  val cfg = new L2Configuration(0, true, Seq(0), pfRecvEnable=true)
+  val params = new Config((_,_,_) => {
+    case L2ParamsKey => L2Params(mshrSize=8, ways=4, sets=32, replacement="plru", prefetchBufferEntries=2)
+  }) ++ PrefetchBufferTestParams(2) ++ ReadCleanTestConfig(1)
+  implicit val simulator: HasSimulator = ReadCleanTestConfig.bounded
+  simulate(new L2ReadCleanDummyTop(cfg)(params)) { dut =>
+    def b(x: Bool)=x.peek().litToBoolean
+    def n(x: UInt)=x.peek().litValue
+    val spec=CaseSpec("l2-readclean-dummy", UpConfig(Seq(MasterId.t1p0),
+      ExplicitRequestStream(Seq.empty,Seq.empty),SnoopPolicy.SnpRespI),
+      DnConfig(FixedLatency(25),FixedOutstanding(64),ImmediateCreditPolicy()),
+      20000,(0,20000),Seq.empty)
+    val up=new L2TopUpstreamModel(dut,spec)
+    val dn=new L2TopDownstreamModel(dut,spec);dn.useExternalCHIOrdering()
+    case class Req(op:BigInt,pa:BigInt,txn:BigInt,src:BigInt,tgt:BigInt,mem:BigInt)
+    case class Dat(op:BigInt,txn:BigInt,src:BigInt,tgt:BigInt,db:BigInt,home:BigInt,resp:BigInt,id:BigInt,data:BigInt)
+    val reqQ=mutable.Queue.empty[Req];val ackQ=mutable.Queue.empty[(Int,BigInt,BigInt)]
+    val datQ=mutable.Queue.empty[Dat];val received=mutable.ArrayBuffer.empty[Dat]
+    val data=Seq(BigInt("12345678",16),BigInt("76543210",16))
+    var cycle=0;var reqs=0;var acks=0;var fills=0;var lasts=0;var stalls=0;var holdUntil=0
+    def tick():Unit={
+      assert(cycle<3000,"Dummy/L2 watchdog")
+      up.clearResponses();dn.clearResponses()
+      if(b(dut.io.chi.txreq.flitv)){
+        val f=dut.io.chi.txreq.flit
+        assert(n(f.Opcode.get)==2&&n(f.SrcID.get)==0&&n(f.ExpCompAck.get)==1&&n(f.SnpAttr_DoDWT.get)==1)
+        reqQ.enqueue(Req(n(f.Opcode.get),n(f.Addr.get),n(f.TxnID.get),n(f.SrcID.get),n(f.TgtID.get),n(f.MemAttr.get)))
+        reqs+=1;println(s"DUMMY_REAL_L2_REQ cycle=$cycle opcode=2 txn=${n(f.TxnID.get)}")
+      }
+      if(b(dut.io.chi.txrsp.flitv)){
+        val f=dut.io.chi.txrsp.flit;assert(n(f.Opcode.get)==2)
+        ackQ.enqueue((cycle+30,n(f.TxnID.get),n(f.SrcID.get)));acks+=1
+      }
+      assert(!b(dut.io.chi.txdat.flitv),"unexpected L2 data response in clean single RN case")
+      val rn=dut.hn.rn(0)
+      rn.tx.req.valid.poke(reqQ.nonEmpty.B)
+      reqQ.headOption.foreach{q=>val f=rn.tx.req.bits
+        f.poke(0.U.asTypeOf(f));f.opcode.poke(q.op.U);f.addr.poke(q.pa.U);f.txnID.poke(q.txn.U)
+        f.srcID.poke(q.src.U);f.tgtID.poke(q.tgt.U);f.size.poke(6.U);f.expCompAck.poke(true.B);f.snpAttr.poke(true.B)
+        f.memAttr.allocate.poke(((q.mem&8)!=0).B);f.memAttr.cacheable.poke(((q.mem&4)!=0).B)
+        f.memAttr.device.poke(((q.mem&2)!=0).B);f.memAttr.ewa.poke(((q.mem&1)!=0).B)
+      }
+      val ackReady=ackQ.headOption.exists(_._1<=cycle)
+      rn.tx.rsp.valid.poke(ackReady.B)
+      ackQ.headOption.foreach{case(_,db,src)=>val f=rn.tx.rsp.bits
+        f.poke(0.U.asTypeOf(f));f.opcode.poke(2.U);f.txnID.poke(db.U);f.srcID.poke(src.U)
+      }
+      rn.rx.dat.ready.poke((cycle>=holdUntil&&cycle%9>=4).B)
+      assert(!b(rn.rx.snp.valid)&& !b(rn.rx.rsp.valid),"unexpected Dummy snoop or response")
+      val reqFire=b(rn.tx.req.valid)&&b(rn.tx.req.ready)
+      val ackFire=b(rn.tx.rsp.valid)&&b(rn.tx.rsp.ready)
+      if(b(rn.rx.dat.valid)){
+        if(b(rn.rx.dat.ready)){
+          val f=rn.rx.dat.bits
+          val d=Dat(n(f.opcode),n(f.txnID),n(f.srcID),n(f.tgtID),n(f.dbID),n(f.homeNID),n(f.resp),n(f.dataID),n(f.data))
+          assert(d.op==4&&d.resp==1&&d.data==data((d.id/2).toInt))
+          received+=d;datQ.enqueue(d);if(d.id==0)holdUntil=cycle+20
+          println(s"DUMMY_ORIGINAL_DAT cycle=$cycle txn=${d.txn} id=${d.id} resp=${d.resp} db=${d.db} home=${d.home} data=${d.data}")
+        }else stalls+=1
+      }
+      if(datQ.nonEmpty&&dn.canDriveRxDat){
+        val d=datQ.dequeue();val f=dut.io.chi.rxdat.flit
+        f.poke(0.U.asTypeOf(f));dut.io.chi.rxdat.flitv.poke(true.B);dut.io.chi.rxdat.flitpend.poke(true.B)
+        f.Opcode.get.poke(d.op.U);f.TxnID.get.poke(d.txn.U);f.SrcID.get.poke(d.src.U);f.TgtID.get.poke(d.tgt.U)
+        f.DBID.get.poke(d.db.U);f.HomeNID.get.poke(d.home.U);f.Resp.get.poke(d.resp.U)
+        f.DataID.get.poke(d.id.U);f.Data.get.poke(d.data.U);f.BE.get.poke(((BigInt(1)<<32)-1).U)
+      }
+      if(b(dut.stores.valid)){
+        val f=dut.stores.bits;fills+=1
+        assert(n(f.blockPA)==BigInt(0x3880>>6)&&n(f.data)==(data(0)|(data(1)<<256))&& !b(f.unique))
+        println(s"DUMMY_REAL_L2_PF_STORE cycle=$cycle complete512b=true unique=false")
+      }
+      lasts+=dut.last.count(b)
+      assert(n(dut.hn.awCount)==0&&n(dut.hn.wCount)==0)
+      dn.stepWithCredits(cycle);cycle+=1
+      if(reqFire)reqQ.dequeue();if(ackFire)ackQ.dequeue()
+    }
+    def waitFor(cond: =>Boolean):Unit={var i=0;while(!cond&&i<500){tick();i+=1};assert(cond,s"Dummy/L2 timeout cycle=$cycle")}
+    def quiet:Boolean= !b(dut.hn.busy)&&reqQ.isEmpty&&ackQ.isEmpty&&datQ.isEmpty&&dut.observation.dirProbeBySlice.head.forall(x=> !b(x.valid))
+    def drain():Unit={for(_<-0 until 15)tick();waitFor(quiet);for(_<-0 until 8)tick()}
+    ReadCleanTestConfig.zero(dut.hn);up.initInputs();dn.initInputs()
+    dut.io.pfRecv.get.poke(0.U.asTypeOf(dut.io.pfRecv.get));dut.log.dump.poke(false.B);dut.log.clean.poke(false.B)
+    dut.hn.allowB.poke(true.B);dut.hn.rn(0).rx.rsp.ready.poke(true.B);dut.hn.rn(0).rx.snp.ready.poke(true.B)
+    dut.reset.poke(true.B);dut.clock.step(8);dut.reset.poke(false.B);dn.activateRxLink()
+    for(_<-0 until 160)tick()
+    val pa=BigInt(0x3880);val recv=dut.io.pfRecv.get
+    recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(pa.U)
+    recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+    waitFor(fills==1);drain()
+    assert(reqs==1&&acks==1&&lasts==1&&stalls>0&&received.map(_.id).toSeq==Seq(BigInt(0),BigInt(2)))
+    for(pass<-0 until 2){
+      up.driveRead(UpRequestSpec(MasterId.t4p0,pass+1,cfg.upstream.type4.head.nid,0,CCHIOpcode.ReadOnce.opcode,pa,expCompData=true))
+      waitFor(b(dut.io.t4p.head.UpREQ.ready));tick();up.clearUpReq()
+      val out=mutable.ArrayBuffer.empty[(Int,BigInt)]
+      while(out.size<2){val port=dut.io.t4p.head.DnDAT
+        if(b(port.valid)&&b(port.ready)){assert(n(port.bits.TxnID)==pass+1);out+=((n(port.bits.DataID).toInt,n(port.bits.Data)))}
+        tick()
+      }
+      assert(out.toSeq==Seq((0,data(0)),(1,data(1))));drain()
+    }
+    assert(reqs==1&&fills==1&&acks==1)
+    println(s"DUMMY_REAL_L2_READCLEAN_PASS rns=1 actualOpcode=2 responseSC=true PD0=true complete512bPF=true PF_AND_DS_READBACK=true AXIwrites=0 stalledCycles=$stalls drained=true")
+  }
+}

@@ -111,6 +111,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var currentCase="init"
     var held:Option[Dat]=None
     var reversePending:Option[Dat]=None
+    val interleavePending=mutable.ArrayBuffer.empty[Dat]
+    val interleaveDelivered=mutable.ArrayBuffer.empty[(BigInt,Int)]
     var peerOrderReverse=false
     var peerSpacing=0
     var currentExpected=Seq.empty[BigInt]
@@ -180,6 +182,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         f.Opcode.get.poke(d.op.U);f.TxnID.get.poke(d.txn.U);f.Resp.get.poke(d.resp.U)
         f.Data.get.poke(d.data.U);f.DataID.get.poke(d.id.U);f.SrcID.get.poke(d.src.U);f.TgtID.get.poke(d.tgt.U)
         f.HomeNID.get.poke(d.home.U);f.DBID.get.poke(d.db.U);f.BE.get.poke(((BigInt(1)<<32)-1).U)
+        if(remaining.contains("parallel-interleave"))interleaveDelivered+=((d.txn,d.id))
         l2Accepted+=1;if(d.id==0)seenFirst=cycle else seenSecond=cycle;println(s"L2_LINK_DAT cycle=$cycle case=$currentCase txn=${d.txn} id=${d.id} resp=${d.resp} data=0x${d.data.toString(16)}")
       }
       if(l2RspQ.nonEmpty && dn.canDriveRxRsp) {
@@ -281,7 +284,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val f=dut.hn.rn.rx.snp.bits;val mask=dut.hn.snpMask.map(b).toSeq
         snps+=1;val pa=n(f.addr)<<3
         snoopEvents+=((cycle,n(f.opcode).toInt,pa,mask))
-        if(currentCase=="R1-original")r1OldID=n(f.txnID)
+        if(currentCase=="R1-original"||currentCase=="R1-replacement-original")r1OldID=n(f.txnID)
         if(currentCase=="sf-dirty-peers-target")replacementID=n(f.txnID)
         println(s"LLC_SNOOP cycle=$cycle op=${n(f.opcode)} pa=0x${pa.toString(16)} mask=$mask")
         if(mask.head && currentCase.startsWith("returning-snoop")){
@@ -297,7 +300,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             if(noData)rspQ.enqueue(Rsp(1,n(f.txnID),i,resp))
             else {
               val d0=Dat(1,n(f.txnID),resp,data(0),0,i);val d2=Dat(1,n(f.txnID),resp,data(1),2,i)
-              if(currentCase=="R1-original" && i==2){
+              if((currentCase=="R1-original"||currentCase=="R1-replacement-original") && i==2){
                 datQ.enqueue(d0);withheldTail=Some(d2)
                 println(s"R1_HOLD_OLD_TAIL cycle=$cycle src=$i reqID=${d2.txn} id=${d2.id}")
               } else if(currentCase=="R1-reuse")withheldNew++=Seq(d0,d2)
@@ -329,7 +332,17 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             } else assert(d.data==expectedData(d.id/2),s"LLC data mismatch case=$currentCase DataID=${d.id}")
             assert(d.resp==expectedResp,s"LLC response mismatch case=$currentCase actual=${d.resp} expected=$expectedResp")
             if(l2OpcodeByTxn(d.txn)==2)assert(d.resp==1||d.resp==2,s"illegal ReadClean Resp/PD=${d.resp}")
-            if(reverseTransport && d.id==0)reversePending=Some(d)
+            if(remaining.contains("parallel-interleave")){
+              interleavePending+=d
+              if(interleavePending.size==4){
+                val txns=interleavePending.map(_.txn).distinct.toSeq
+                assert(txns.size==2)
+                val order=Seq((txns(0),0),(txns(1),0),(txns(1),2),(txns(0),2))
+                order.foreach{case(t,id)=>l2DatQ.enqueue(interleavePending.find(x=>x.txn==t&&x.id==id).get)}
+                println(s"PARALLEL_INTERLEAVE_TRANSPORT order=$order unchangedGenuineLLCFields=true")
+              }
+            }
+            else if(reverseTransport && d.id==0)reversePending=Some(d)
             else if(reverseTransport){l2DatQ.enqueue(d,reversePending.get);reversePending=None}
             else l2DatQ.enqueue(d)
           }
@@ -467,7 +480,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     def clean(pa:BigInt)=Seq(BigInt("0123456789abcdef"*4,16)^pa,BigInt("fedcba9876543210"*4,16)^pa)
     def dirty(pa:BigInt)=clean(pa).map(_^BigInt("aa55aa55aa55aa55"*4,16))
     if(remaining.nonEmpty) {
-      require(rns==3 || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
+      require(rns==3 || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
       remaining.get match {
         case "sc-local-rs" | "sc-local-ru" =>
           val a=BigInt(0x3480);memory(a)=clean(a)
@@ -664,6 +677,73 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           println(s"SNPUNIQUE_EARLY_ACK_STATE first=$seenFirst ack=$forwardedAck snoop=$seenSnoop second=$seenSecond remoteRU_UC=true localPFresident=${residents.nonEmpty} localUnique=${residents.exists(x=>b(x._2.unique))} reqIDReuse=false multiPeer=false drained=true")
           assert(residents.isEmpty,"NEW_CORRECTNESS_SNPUNIQUE_LATE_PF_RESURRECTION: invalidating snoop completed but delayed tail installed old PF copy while remote RN holds UC")
           println("SNPUNIQUE_EARLY_ACK_CHARACTERIZED noLatePFResurrection=true remoteUC=true overallValidationPassed=false")
+        case "replacement-tail-reuse" =>
+          require(rns==3)
+          val targetB=BigInt(0x7240);memory(targetB)=clean(targetB)
+          currentCase="R1-replacement-prepare-B";setupRead(targetB,1,clean(targetB))
+          peer((targetB,1))=(1,clean(targetB),false)
+          val base=BigInt(0x3a00);val lines=(0 until 4).map(k=>base+BigInt(k*0x800))
+          currentCase="R1-replacement-prepare-victims"
+          for(pa<-lines){
+            memory(pa)=clean(pa);setupRead(pa,1,clean(pa))
+            peer((pa,1))=(3,dirty(pa),false);setupRead(pa,2,dirty(pa),1)
+            peer((pa,1))=(4,dirty(pa),false);peer((pa,2))=(0,dirty(pa),false)
+          }
+          val target=base+BigInt(4*0x800);memory(target)=clean(target)
+          val s0=snoopEvents.size;val q0=queries.size
+          peerSpacing=8
+          prefetch("R1-replacement-original",target,clean(target),2,1,1)(q=>assert(!q.self&& !q.clients))
+          val ev=snoopEvents.drop(s0).toSeq
+          assert(ev.size==1&&ev.head._2==7&&lines.contains(ev.head._3)&&ev.head._4==Seq(false,true,true))
+          val a=ev.head._3
+          assert(withheldTail.exists(d=>d.txn==r1OldID&&d.id==2&&d.src==2&&d.resp==0&&d.data==dirty(a)(1)))
+          assert(r1RefillEarly&&queries.drop(q0).exists(q=>q.refill&&q.addr==a&&q.validAfter&&q.dirtyAfter))
+          assert(dut.hnResponses.forall(e=> !b(e.valid)||n(e.task.reqID)!=r1OldID))
+          assert(dut.hnRefills.forall(e=> !b(e.valid)||n(e.task.reqID)!=r1OldID))
+          println(s"R1_REPLACEMENT_EARLY_RELEASE_CONFIRMED cycle=$cycle victim=0x${a.toString(16)} reqID=$r1OldID oldTailStillPending=true dirtyRetained=true targetDataAtPFAndDS=true")
+          val wrap=BigInt(1)<<dut.hnNextID.getWidth
+          var filler=0
+          currentCase="R1-wrap-filler"
+          // One RXREQ allocation per Evict; use the real pool, never force IDs.
+          while(n(dut.hnNextID)!=r1OldID){
+            evict(BigInt(0xe000),1);filler+=1
+            assert(BigInt(filler)<wrap,s"reqID did not naturally wrap within $wrap allocations")
+          }
+          println(s"R1_POOL_WRAPPED cycle=$cycle idWidth=${dut.hnNextID.getWidth} wrap=$wrap fillers=$filler next=$r1OldID")
+          currentCase="R1-reuse";currentPA=targetB;currentExpected=clean(targetB);currentExpectedResp=1
+          stallUntil=cycle+25;holdSecondUntil=0
+          val recv=dut.io.pfRecv.get
+          recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(targetB.U)
+          recv.pf_source.poke(MemReqSource.Prefetch2L2BOP.id.U);tick();recv.addr_valid.poke(false.B)
+          waitFor(withheldNew.size==2)
+          waitFor(dut.hnResponses.exists(e=>b(e.valid)&&n(e.task.reqID)==r1OldID) &&
+            dut.hnRefills.exists(e=>b(e.valid)&&n(e.task.reqID)==r1OldID))
+          val stale=withheldTail.get
+          println(s"R1_REUSED_ENTRY_READY cycle=$cycle reqID=$r1OldID newPA=0x${targetB.toString(16)} injectingOldSrc=${stale.src} oldDataID=${stale.id}")
+          datQ.enqueue(stale);withheldTail=None
+          tick();tick()
+          val re=dut.hnResponses.find(e=>b(e.valid)&&n(e.task.reqID)==r1OldID).get
+          val rf=dut.hnRefills.find(e=>b(e.valid)&&n(e.task.reqID)==r1OldID).get
+          assert(n(re.data.data(1).data)==stale.data && b(re.beatValids(1)))
+          assert(n(rf.data.data(1).data)==stale.data && b(rf.beatValids(1)))
+          println(s"R1_STALE_TAIL_MATCHED_BOTH_BUFFERS cycle=$cycle reqID=$r1OldID newPA=0x${targetB.toString(16)} responseBeat1=oldA refillBeat1=oldA")
+          // B's valid first beat combines with the late A second beat. Keep B's
+          // own second beat pending so the cross-transaction corruption is seen.
+          datQ.enqueue(withheldNew.head);allowExpectedR1Corruption=true
+          waitFor(r1Corruption.nonEmpty)
+          // Complete the evidence chain with the genuine bad LLC payload:
+          // link -> TSHR -> PF -> ReadOnce -> real L2 DS. The expected failure
+          // remains enabled; this is a test observation, never a design fix.
+          waitFor(stores.lastOption.exists(_._1==targetB))
+          val corrupt=Seq(clean(targetB)(0),dirty(a)(1))
+          assert(stores.last==(targetB,corrupt(0)|(corrupt(1)<<256),false))
+          assert(corrupt!=clean(targetB)&&memory(targetB)==clean(targetB))
+          println(s"R1_WRONG_DATA_AT_L2_PF cycle=$cycle pa=0x${targetB.toString(16)} id2FromOldA=true respSC=true PD=0 unique=false last=true")
+          readBack(targetB,corrupt)
+          println(s"R1_WRONG_DATA_AT_L2_DS cycle=$cycle pa=0x${targetB.toString(16)} PF_AND_DS_READBACK_MATCH_CORRUPT=true differsFromMemory=true")
+          println(s"R1_CONFIRMED_CORRECTNESS_FAILURE reqID=$r1OldID oldTailAliasedNewAddress=true pendingNewTail=true")
+          println("R1_REPLACEMENT_REUSE_CONFIRMED sourceSnoop=SnpUnique oldPeerTailAliasedNewReadClean=true overallValidationPassed=false")
+          assert(false,"R1_CONFIRMED: late peer tail after reqID reuse corrupts new ReadClean CompData")
         case "peer-tail-reuse" =>
           // Establish B first, with an external clean unique owner. No PF
           // downgrade or snoop-to-L2 is involved in this entire experiment.
@@ -748,7 +828,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           prefetch("reverse-UC",c,clean(c),2,1,0)(q=>assert(!q.self&& !q.clients))
           val d=BigInt(0x9180);memory(d)=clean(d);setupRead(d,1,clean(d));wb(d,1,dirty(d),6)
           prefetch("reverse-SC-retained-dirty",d,dirty(d),1,0,0)(q=>assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
-        case "parallel-l2" =>
+        case "parallel-l2" | "parallel-interleave" =>
           val addrs=Seq(BigInt(0xa100),BigInt(0xa140))
           currentCase="parallel-l2";val req0=l2Reqs;val st0=stores.size;val out0=outputs.size;val m0=memReads;val a0=compAcks
           stallUntil=cycle+130
@@ -768,6 +848,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             val ds=out.filter(d=>requestAddr(d.txn)==pa);assert(ds.map(_.id)==Seq(0,2)&&ds.map(_.data)==clean(pa)&&ds.forall(_.resp==2))
             assert(stores.drop(st0).exists(x=>x==(pa,clean(pa)(0)|(clean(pa)(1)<<256),true)))
             val before=l2Reqs;readBack(pa,clean(pa));assert(l2Reqs==before)
+          }
+          if(remaining.contains("parallel-interleave")){
+            val ts=interleavePending.map(_.txn).distinct.toSeq
+            assert(interleaveDelivered.toSeq==Seq((ts(0),0),(ts(1),0),(ts(1),2),(ts(0),2)))
+            println(s"PARALLEL_INTERLEAVE_PASS linkOrder=$interleaveDelivered distinctTxnIDs=2 latestDataAtPFAndDS=true PD0=true drained=true")
           }
           println(s"PARALLEL_L2_PASS distinctTxnIDs=2 distinctAddressData=true PF_AND_DS_READBACK=true memWrites=0 drained=true")
         case "early-ack-snoop" =>
