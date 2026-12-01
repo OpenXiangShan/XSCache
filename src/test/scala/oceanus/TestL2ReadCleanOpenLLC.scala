@@ -27,10 +27,14 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
   storedValid := BoringUtils.bore(slice.prefetchBuffer.get.valid)
   storedLines := BoringUtils.bore(slice.prefetchBuffer.get.lines)
   // Read-only lifetime/reqID probes for the previously untested tail window.
+  val pfAcceptedSnoop = IO(Output(Valid(new oceanus.chi.bundle.CHIBundleSNP)))
+  pfAcceptedSnoop := BoringUtils.bore(slice.prefetchBuffer.get.io.rxsnp)
+  val pfResultUnique = IO(Output(Vec(nMSHR, Bool())))
   val reqExecute = IO(Output(Vec(nMSHR, Bool())))
   val reqOpcode = IO(Output(Vec(nMSHR, UInt(8.W))))
   val reqDirHit = IO(Output(Vec(nMSHR, Bool())))
   slice.tshrs.zipWithIndex.foreach { case(t,i) =>
+    pfResultUnique(i) := BoringUtils.bore(t.io.pfResult.get.line.unique)
     reqExecute(i) := BoringUtils.bore(t.vPipeREQ.io.UpRXREQ.valid)
     reqOpcode(i) := BoringUtils.bore(t.vPipeREQ.io.UpRXREQ.bits.Opcode)
     reqDirHit(i) := BoringUtils.bore(t.vPipeREQ.io.tshr_dirResult.hit)
@@ -145,6 +149,10 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var pfDirect:Option[(BigInt,BigInt,Boolean)]=None
     var pfDirectHits=0
     var pfDirectRefills=0
+    var snoopReleaseCycle=0
+    var sameCyclePA:Option[BigInt]=None
+    var sameCycleAccepted= -1
+    var sameCycleConsumed= -1
     var currentCase="init"
     var held:Option[Dat]=None
     var reversePending:Option[Dat]=None
@@ -272,8 +280,9 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           println(s"SPLIT_LINK_RSP cycle=$cycle txn=${d.txn} resp=${d.resp} db=${d.db} home=${d.src}")
         }
       }
-      if(l2SnpQ.nonEmpty && dn.canDriveRxSnp) {
+      if(l2SnpQ.nonEmpty && cycle>=snoopReleaseCycle && dn.canDriveRxSnp) {
         val s=l2SnpQ.dequeue();val f=dut.io.chi.rxsnp.flit
+        if(sameCyclePA.nonEmpty)println(s"PF_SAMECYCLE_LINK_SNP cycle=$cycle op=${s.op} pa=0x${(s.addr<<3).toString(16)}")
         f.poke(0.U.asTypeOf(f));dut.io.chi.rxsnp.flitv.poke(true.B);dut.io.chi.rxsnp.flitpend.poke(true.B)
         f.Opcode.get.poke(s.op.U);f.TxnID.get.poke(s.txn.U);f.SrcID.get.poke(s.src.U);f.Addr.get.poke(s.addr.U)
         f.DoNotGoToSD_DoNotDataPull.get.poke((if(s.dng)3 else 0).U);f.RetToSrc.get.poke((if(s.ret)1 else 0).U)
@@ -520,12 +529,27 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
       }
+      sameCyclePA.foreach { pa =>
+        val snp=dut.pfAcceptedSnoop
+        if(b(snp.valid) && (n(snp.bits.Addr.get)>>3)==(pa>>6)) {
+          assert(n(snp.bits.Opcode.get)==2,"same-cycle fixture must accept actual SnpClean")
+          sameCycleAccepted=cycle
+          println(s"PF_SAMECYCLE_ACCEPT cycle=$cycle pa=0x${pa.toString(16)} op=2")
+        }
+      }
       pfDirect.foreach { case(pa,op,exclusive) =>
         for(i<-0 until dut.refill.size) {
           if(b(dut.reqExecute(i)) && n(dut.reqOpcode(i))==op && n(dut.requestPA(i))==pa) {
             assert(b(dut.queryHit(i)) && b(dut.consume(i)),"direct PF test did not consume a live matching entry")
             assert(!b(dut.reqDirHit(i)),"direct PF test accidentally used a Directory hit")
             assert(b(dut.refill(i)) == !exclusive,"PF refill on RU/MU execution edge or lost RS refill")
+            sameCyclePA.foreach { target =>
+              assert(target==pa)
+              sameCycleConsumed=cycle
+              println(s"PF_SAMECYCLE_CONSUME cycle=$cycle accepted=$sameCycleAccepted resultUnique=${b(dut.pfResultUnique(i))}")
+              assert(sameCycleAccepted==cycle,"fixture did not overlap accepted SnpClean and ReadShared consumption")
+              assert(!b(dut.pfResultUnique(i)),"same-cycle SnpClean must downgrade the consumed snapshot")
+            }
             pfDirectHits+=1
             println(s"PF_DIRECT_EXEC cycle=$cycle pa=0x${pa.toString(16)} op=$op dirHit=false pfHit=true consume=true pfRefill=${b(dut.refill(i))}")
           }
@@ -692,6 +716,44 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             println(s"SPLIT_DYNAMIC_PASS rns=$rns dirty=$isDirty order=$splitOrder reverse=$reverseTransport delivered=$splitDelivered ack=$splitAckCycle waitCheckedCycles=$splitWaitCycles actualDataSepResp=2 actualRespSepData=1 PD0=true PF_AND_DS_READBACK=true dirtyRetained=$isDirty memWrites=0 drained=true overallValidationPassed=false")
             splitTxn=None
           }
+        case "pf-samecycle" =>
+          require(rns==3)
+          val delay=args.find(_.startsWith("--snoop-delay=")).map(_.drop(14).toInt).getOrElse(2)
+          val a=BigInt(0x3480);val other=BigInt(0x3500);val data=clean(a)
+          memory(a)=data;memory(other)=clean(other)
+          prefetch("pf-samecycle-unrelated",other,clean(other),2,1,0,doReadBack=false)(q=>assert(!q.self))
+          prefetch("pf-samecycle-unique-resident",a,data,2,1,0,doReadBack=false)(q=>assert(!q.self))
+          def resident(pa:BigInt)=dut.storedValid.zip(dut.storedLines).find{case(v,l)=>b(v)&&n(l.blockPA)==(pa>>6)}
+          assert(resident(a).exists(x=>b(x._2.unique)) && resident(other).exists(x=>b(x._2.unique)))
+          // Hold a genuine LLC SnpClean in the lossless host transport until
+          // the selected send cycle. Only link timing changes; flits stay intact.
+          currentCase="pf-samecycle-demand";snoopReleaseCycle=Int.MaxValue
+          setupTxn+=1;val remote=BigInt(setupTxn);autoAckTxn=Some(remote)
+          reqQ.enqueue(Req(2,a,remote,1,true))
+          waitFor(l2SnpQ.nonEmpty)
+          assert(l2SnpQ.size==1 && l2SnpQ.front.op==2 && l2SnpQ.front.addr==(a>>3))
+          val r0=l2Reqs;val m0=memReads;val w0=memWrites;val remote0=setupDat.size
+          captureDemand=true;sameCyclePA=Some(a);pfDirect=Some((a,CCHIOpcode.ReadShared.opcode,false))
+          upTxn+=1
+          up.driveRead(UpRequestSpec(MasterId.t1p0,upTxn,cfg.upstream.type1.head.nid,0,
+            CCHIOpcode.ReadShared.opcode,a,expCompData=true))
+          waitFor(b(dut.io.t1p.head.UpREQ.ready))
+          snoopReleaseCycle=cycle+delay
+          println(s"PF_SAMECYCLE_DEMAND_ACCEPT cycle=$cycle snoopRelease=$snoopReleaseCycle delay=$delay")
+          tick();up.clearUpReq()
+          waitFor(demandData.size==2 && setupDat.size==remote0+2);drain()
+          captureDemand=false;pfDirect=None;sameCyclePA=None
+          assert(sameCycleAccepted==sameCycleConsumed && sameCycleAccepted>=0)
+          assert(pfDirectHits==1 && pfDirectRefills==1)
+          assert(demandComps.isEmpty && demandData.map(_._1).forall(_==upTxn))
+          assert(demandData.map(_._2).toSeq==Seq(0,1) && demandData.map(_._3).toSeq==data)
+          assert(demandData.forall(_._4==1),"ReadShared must return SC/PD=0 after same-cycle downgrade")
+          val remoteOut=setupDat.drop(remote0).toSeq
+          assert(remoteOut.map(_.txn)==Seq(remote,remote) && remoteOut.map(_.id)==Seq(0,2))
+          assert(remoteOut.map(_.data)==data && remoteOut.forall(_.resp==1),"remote requester must also receive SC/PD=0")
+          assert(resident(a).isEmpty && resident(other).exists(x=>b(x._2.unique)) && n(dut.occupancy)==1)
+          assert(l2Reqs==r0 && memReads==m0+1 && memWrites==w0)
+          println(s"PF_SAMECYCLE_PASS accepted=$sameCycleAccepted consumed=$sameCycleConsumed localSC=true remoteSC=true PD0=true unrelatedUnique=true localDownstreamRequests=0 drained=true")
         case "pf-direct" =>
           val permission=args.find(_.startsWith("--pf-permission=")).get.drop(16)
           val kind=args.find(_.startsWith("--pf-op=")).get.drop(8)

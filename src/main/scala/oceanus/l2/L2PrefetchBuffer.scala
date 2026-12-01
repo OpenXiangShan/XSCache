@@ -66,7 +66,12 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   for (port <- 0 until lookupPorts) {
     val killed = invalidatingSnoop && snoopBlockPA === io.lookup(port).bits
     io.result(port).hit := hits(port).asUInt.orR && !killed
-    io.result(port).line := Mux1H(hits(port), lines)
+    val line = Mux1H(hits(port), lines)
+    io.result(port).line := line
+    // The consumer snapshots this result on the same edge as an accepted
+    // snoop. Forward its matching downgrade before the resident register update.
+    io.result(port).line.unique := line.unique &&
+      !(downgradingSnoop && snoopBlockPA === io.lookup(port).bits)
     assert(PopCount(hits(port)) <= 1.U, "duplicate PA in prefetch buffer")
     assert(!io.consume(port) || io.result(port).hit, "consuming a missing prefetch line")
   }

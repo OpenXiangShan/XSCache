@@ -101,6 +101,23 @@ object TestTop_L2PrefetchBufferStorage extends App with ChiselSim {
     }
     snoop(a, 0x09); fill(b); dut.clock.step(); idle()
     assert(query(b), "unrelated snoop does not discard the incoming line")
+    for (op <- Seq(0x02, 0x04, 0x01, 0x11, 0x12, 0x14); port <- 0 until 2) {
+      idle(); dut.reset.poke(true.B); dut.clock.step(4); dut.reset.poke(false.B)
+      fill(a, 123); dut.clock.step(); idle()
+      fill(b, 456); dut.clock.step(); idle()
+      snoop(a + 40, op)
+      assert(query(a, port) && query(b, 1 - port))
+      dut.io.result(port).line.unique.expect(false.B)
+      dut.io.result(port).line.data.expect(123.U)
+      dut.io.result(1 - port).line.unique.expect(true.B)
+      dut.io.result(1 - port).line.data.expect(456.U)
+      dut.io.consume(port).poke(true.B); dut.clock.step(); idle()
+      assert(!query(a, port) && query(b, 1 - port))
+      dut.io.occupancy.expect(1.U)
+      dut.io.result(1 - port).line.unique.expect(true.B)
+      dut.io.result(1 - port).line.data.expect(456.U)
+      println(s"PF_DOWNGRADE_PORT_PASS op=$op port=$port consumedShared=true unrelatedDataAndUniquePreserved=true")
+    }
     println("PREFETCH_BUFFER_STORAGE_PASS full/drop duplicate parallel-consume snoop-classification snoop-fill-priority")
   }
 }
@@ -112,6 +129,13 @@ class PrefetchBufferDemandTop(implicit val p: Parameters) extends Module {
   val io = IO(new Bundle {
     val fill = Flipped(Decoupled(new L2PrefetchBuffer.Line))
     val request = Input(Bool())
+    val rxsnp = Flipped(Valid(new oceanus.chi.bundle.CHIBundleSNP))
+    val resultUnique = Output(Bool())
+    val resultData = Output(UInt(512.W))
+    val refillUnique = Output(Bool())
+    val refillDone = Output(Bool())
+    val rdDataUC = Output(Bool())
+    val rdDataSC = Output(Bool())
     val dirHit = Input(Bool())
     val dirState = Input(UInt(2.W))
     val opcode = Input(UInt(8.W))
@@ -136,8 +160,13 @@ class PrefetchBufferDemandTop(implicit val p: Parameters) extends Module {
   zeroInputs(pipe.io)
   val buffer = Module(new L2PrefetchBuffer(2, 1))
   buffer.io.fill <> io.fill
-  buffer.io.rxsnp.valid := false.B
-  buffer.io.rxsnp.bits := 0.U.asTypeOf(buffer.io.rxsnp.bits)
+  buffer.io.rxsnp := io.rxsnp
+  io.resultUnique := buffer.io.result(0).line.unique
+  io.resultData := buffer.io.result(0).line.data
+  io.refillUnique := BoringUtils.bore(pipe.pfRefillUnique)
+  io.refillDone := BoringUtils.bore(pipe.pfRefillDone)
+  io.rdDataUC := BoringUtils.bore(pipe.rd_data_UC)
+  io.rdDataSC := BoringUtils.bore(pipe.rd_data_SC)
   buffer.io.lookup(0).valid := io.request
   buffer.io.lookup(0).bits := (0x10000 >> 6).U
   buffer.io.consume(0) := pipe.io.pfConsume
@@ -164,6 +193,8 @@ object TestTop_L2PrefetchBufferDemand extends App with ChiselSim {
   Constantin.init(false)
   implicit val simulator: HasSimulator = PFSimulator.bounded
   simulate(new PrefetchBufferDemandTop()(PrefetchBufferTestParams(2))) { dut =>
+    dut.io.rxsnp.valid.poke(false.B)
+    dut.io.rxsnp.bits.poke(0.U.asTypeOf(dut.io.rxsnp.bits))
     dut.io.opcode.poke(CCHIOpcode.ReadShared.U)
     dut.io.dirState.poke(L2Directory.MetaState.S)
     for (cacheHit <- Seq(false, true); bufferHit <- Seq(false, true)) {
@@ -215,6 +246,50 @@ object TestTop_L2PrefetchBufferDemand extends App with ChiselSim {
       println(s"PF_EXCLUSIVE_DIRECTORY_PASS op=$chiOp unique=$unique state=$state sameCycleRefill=false consumed=true targetAbsent=true unrelatedOccupancy=1 downstream=$issued")
     }
     println("PREFETCH_BUFFER_DEMAND_PASS all-four-combinations double-hit-invalidates miss-training-preserved")
+  }
+}
+
+/** Real PF lookup and REQ permission latch, including the consumption edge. */
+object TestTop_L2PrefetchBufferSameCycle extends App with ChiselSim {
+  Constantin.init(false)
+  implicit val simulator: HasSimulator = PFSimulator.bounded
+  simulate(new PrefetchBufferDemandTop()(PrefetchBufferTestParams(2))) { dut =>
+    // Six to-shared snoops use the production classification; the first is SnpClean.
+    val downgrading = Seq(0x02, 0x04, 0x01, 0x11, 0x12, 0x14)
+    for (op <- downgrading; timing <- Seq("same-cycle", "resident-earlier", "unrelated")) {
+      dut.io.request.poke(false.B); dut.io.dirHit.poke(false.B)
+      dut.io.dirState.poke(L2Directory.MetaState.I)
+      dut.io.opcode.poke(CCHIOpcode.ReadShared.U)
+      dut.io.fill.valid.poke(false.B); dut.io.fill.bits.poke(0.U.asTypeOf(dut.io.fill.bits))
+      dut.io.rxsnp.valid.poke(false.B); dut.io.rxsnp.bits.poke(0.U.asTypeOf(dut.io.rxsnp.bits))
+      dut.reset.poke(true.B); dut.clock.step(4); dut.reset.poke(false.B)
+      for (pa <- Seq(0x10000, 0x10040)) {
+        dut.io.fill.valid.poke(true.B); dut.io.fill.bits.blockPA.poke((pa >> 6).U)
+        dut.io.fill.bits.data.poke(123.U); dut.io.fill.bits.unique.poke(true.B)
+        dut.clock.step(); dut.io.fill.valid.poke(false.B)
+      }
+      dut.io.occupancy.expect(2.U)
+      dut.io.rxsnp.valid.poke(true.B); dut.io.rxsnp.bits.Opcode.get.poke(op.U)
+      dut.io.rxsnp.bits.Addr.get.poke(((if (timing == "unrelated") 0x10040 else 0x10000) >> 3).U)
+      if (timing == "resident-earlier") {
+        dut.clock.step(); dut.io.rxsnp.valid.poke(false.B)
+        dut.io.occupancy.expect(2.U) // Resident downgrade retains data and valid.
+      }
+      dut.io.request.poke(true.B)
+      dut.io.pfHit.expect(true.B); dut.io.consume.expect(true.B); dut.io.refill.expect(true.B)
+      dut.io.resultData.expect(123.U)
+      val unique = timing == "unrelated"
+      println(s"PF_DOWNGRADE_CONSUME_EDGE op=$op timing=$timing hit=true consume=true refill=true resultUnique=${dut.io.resultUnique.peek().litToBoolean} expectedUnique=$unique")
+      dut.io.resultUnique.expect(unique.B)
+      dut.clock.step(); dut.io.request.poke(false.B); dut.io.rxsnp.valid.poke(false.B)
+      dut.io.occupancy.expect(1.U); dut.io.refillDone.expect(true.B)
+      dut.io.refillUnique.expect(unique.B)
+      dut.io.rdDataUC.expect(unique.B); dut.io.rdDataSC.expect((!unique).B)
+      dut.io.request.poke(true.B); dut.io.pfHit.expect(false.B); dut.io.request.poke(false.B)
+      dut.clock.step(6)
+      println(s"PF_DOWNGRADE_CONSUME_PASS op=$op timing=$timing refillUnique=$unique rdDataUC=$unique rdDataSC=${!unique} unrelatedOccupancy=1")
+    }
+    println("PREFETCH_BUFFER_SAME_CYCLE_PASS six-opcodes same-cycle resident-earlier unrelated")
   }
 }
 
