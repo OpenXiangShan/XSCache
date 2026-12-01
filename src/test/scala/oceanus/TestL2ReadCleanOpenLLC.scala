@@ -171,6 +171,18 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     var autoAckTxn:Option[BigInt]=None
     var ackProtectedCycles=0
     val scheduledReq=mutable.Queue.empty[(Int,Req)]
+    // Only this fixture admits capacity writes, using the actual refill victim.
+    // Data expectations come from the RN writebacks, never from RTL write data.
+    case class SelfLine(pa:BigInt,valid:Boolean,dirty:Boolean,retained:Boolean)
+    case class CapacityVictim(reqID:BigInt,pa:BigInt,set:BigInt,way:BigInt,refillPA:BigInt)
+    val singleRNSelf=mutable.Map.empty[(BigInt,BigInt),SelfLine]
+    val singleRNDirtyData=mutable.Map.empty[BigInt,Seq[BigInt]]
+    val singleRNSnoops=mutable.Map.empty[BigInt,BigInt]
+    val singleRNSnoopBeats=mutable.Map.empty[BigInt,Set[Int]].withDefaultValue(Set.empty)
+    val singleRNEvictions=mutable.ArrayBuffer.empty[CapacityVictim]
+    val singleRNPending=mutable.Map.empty[(BigInt,BigInt),CapacityVictim]
+    var singleRNCapacityCheck=false
+    var singleRNProtected:Option[(BigInt,BigInt,BigInt)]=None
     def tick():Unit={
       assert(cycle<250000,s"watchdog case=$currentCase")
       up.clearResponses();dn.clearResponses()
@@ -304,6 +316,39 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           b(w.selfMetaWReq.bits.wmeta.valid),b(w.selfMetaWReq.bits.wmeta.dirty),b(w.clientMetaWReq.valid),
           w.clientMetaWReq.bits.wmeta.map(x=>b(x.valid)).toSeq,b(q.refillTask))
         println(s"LLC_QUERY cycle=$cycle case=$currentCase q=${queries.last}")
+        if(remaining.contains("sf-single-rn")){
+          if(singleRNCapacityCheck && b(q.refillTask) && !b(d.self.hit) && b(d.self.meta.valid) && b(d.self.meta.dirty)){
+            val id=n(q.reqID);val pa=(n(d.self.tag)<<10)|(n(d.self.set)<<6)
+            assert(n(q.chiOpcode)==2 && b(q.replSnp) && n(q.resp)==0,
+              "capacity write must originate from a clean SF replacement refill")
+            assert(singleRNSnoops.get(id).contains(addr) && singleRNSnoopBeats(id)==Set(0,2),
+              "capacity refill did not follow the actual completed SF victim snoop")
+            val old=singleRNSelf((n(d.self.set),n(d.self.way)))
+            assert(old.pa==pa && old.valid && old.dirty && singleRNDirtyData.contains(pa))
+            assert(singleRNProtected.exists{case(target,_,_)=>pa!=target},"ReadClean target must retain dirty in LLC")
+            val ev=CapacityVictim(id,pa,n(d.self.set),n(d.self.way),addr)
+            assert(!singleRNPending.contains((id,pa)))
+            singleRNEvictions+=ev;singleRNPending((id,pa))=ev
+            expectedWriteData(pa)=singleRNDirtyData(pa)
+            println(s"SINGLE_RN_CAPACITY_VICTIM cycle=$cycle reqID=$id refillPA=0x${addr.toString(16)} victimPA=0x${pa.toString(16)} set=${ev.set} way=${ev.way} valid=true dirty=true")
+          }
+          if(b(w.selfTagWReq.valid)){
+            val t=w.selfTagWReq.bits;val key=(n(t.set),n(t.way))
+            val old=singleRNSelf.getOrElse(key,SelfLine(0,false,false,false))
+            singleRNSelf(key)=old.copy(pa=(n(t.wtag)<<10)|(n(t.set)<<6))
+          }
+          if(b(w.selfMetaWReq.valid)){
+            val m=w.selfMetaWReq.bits
+            for(way<-0 until 4 if n(m.wayOH).testBit(way)){
+              val key=(n(m.set),BigInt(way));val old=singleRNSelf(key)
+              singleRNSelf(key)=old.copy(valid=b(m.wmeta.valid),dirty=b(m.wmeta.dirty),retained=b(m.wmeta.readCleanShared))
+            }
+          }
+          singleRNProtected.foreach{case(pa,set,way)=>
+            val line=singleRNSelf((set,way))
+            assert(line.pa==pa && line.valid && line.dirty,"ReadClean target lost retained LLC dirty state")
+          }
+        }
       }
       if(b(dut.hn.sn.tx.req.valid)&&b(dut.hn.sn.tx.req.ready)) {
         val f=dut.hn.sn.tx.req.bits;val op=n(f.opcode).toInt;val pa=n(f.addr)
@@ -317,6 +362,13 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           if(!memoryWritesEnabled){println(s"UNEXPECTED_MEM_WRITE cycle=$cycle op=$op pa=0x${pa.toString(16)}");sys.error("unexpected memory write; stop, preserve RTL")}
           assert(op==0x1d&&expectedWriteData.contains(pa),s"unexpected capacity write op=$op pa=$pa")
           val tid=n(f.txnID);val db=BigInt(0x800+writeCaptures.size)
+          if(singleRNCapacityCheck){
+            val ev=singleRNPending.remove((tid,pa)).getOrElse(sys.error("write has no actual dirty capacity victim"))
+            val e=dut.hnMemory.find(e=>b(e.valid)&&n(e.task.reqID)==tid&&n(e.task.chiOpcode)==0x1d&&
+              n(e.task.tag)==(pa>>10)&&n(e.task.set)==ev.set).get
+            assert(b(e.task.refillTask)&&b(e.task.replSnp)&&e.beatValids.forall(b))
+            assert(e.data.data.map(x=>n(x.data)).toSeq==singleRNDirtyData(pa),"capacity buffer does not contain victim latest data")
+          }
           if(readDelivered.contains(tid))assert(readDelivered(tid)==Set(0,2),"same reqID write preceded full read response")
           writeCaptures+=WriteCapture(tid,pa,db,mutable.Map.empty)
           memRspQ.enqueue(MemRsp(6,tid,db,cycle+5))
@@ -340,6 +392,10 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       if(b(dut.hn.rn.rx.snp.valid)&&b(dut.hn.rn.rx.snp.ready)) {
         val f=dut.hn.rn.rx.snp.bits;val mask=dut.hn.snpMask.map(b).toSeq
         snps+=1;val pa=n(f.addr)<<3
+        if(singleRNCapacityCheck){
+          assert(n(f.opcode)==7 && mask==Seq(true) && !singleRNSnoops.contains(n(f.txnID)))
+          singleRNSnoops(n(f.txnID))=pa
+        }
         snoopEvents+=((cycle,n(f.opcode).toInt,pa,mask))
         if(currentCase=="R1-original"||currentCase=="R1-replacement-original")r1OldID=n(f.txnID)
         if(currentCase=="sf-dirty-peers-target")replacementID=n(f.txnID)
@@ -478,7 +534,18 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         }
       }
       dn.stepWithCredits(cycle);cycle+=1
-      if(reqFire)reqQ.dequeue();if(datFire){val d=datQ.dequeue();datDue.remove((d.src,d.txn,d.id));if(d.op==1)println(s"PEER_DAT cycle=${cycle-1} src=${d.src} txn=${d.txn} id=${d.id} resp=${d.resp}")};if(rspFire)rspQ.dequeue()
+      if(reqFire)reqQ.dequeue();if(datFire){
+        val d=datQ.dequeue();datDue.remove((d.src,d.txn,d.id))
+        if(d.op==1){
+          if(singleRNCapacityCheck){
+            val pa=singleRNSnoops(d.txn)
+            assert(d.src==0 && d.resp==0 && Set(0,2)(d.id) && !singleRNSnoopBeats(d.txn)(d.id))
+            assert(d.data==singleRNDirtyData.getOrElse(pa,memory(pa))(d.id/2),"SF victim snoop data mismatch")
+            singleRNSnoopBeats(d.txn)=singleRNSnoopBeats(d.txn)+d.id
+          }
+          println(s"PEER_DAT cycle=${cycle-1} src=${d.src} txn=${d.txn} id=${d.id} resp=${d.resp}")
+        }
+      };if(rspFire)rspQ.dequeue()
       if(memFire){val d=memQ.dequeue();memDatDue.remove((d.txn,d.id));readDelivered(d.txn)=readDelivered(d.txn)+d.id;println(s"MEM_READ_DAT cycle=${cycle-1} txn=${d.txn} id=${d.id}")}
       if(memRspFire){val r=memRspQ.dequeue();if(r.op==4){val w=writeCaptures.find(_.txn==r.txn).get;memory(w.pa)=Seq(w.beats(0),w.beats(2))};println(s"MEM_WRITE_RSP cycle=${cycle-1} opcode=${r.op} txn=${r.txn}")}
     }
@@ -522,6 +589,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
       currentCase=name;println(s"CASE_BEGIN name=$name rns=$rns cycle=$cycle")
       val r0=l2Reqs;val m0=memReads;val w0=memWrites;val s0=snps;val st0=stores.size;val a0=compAcks;val last0=lastCount;val d0=outputs.size;val q0=queries.size
+      val ev0=singleRNEvictions.size
       currentPA=pa;currentExpected=data;currentExpectedResp=resp
       expectedByPA(pa)=(data,resp)
       val fb0=firstBeatStalls;val sb0=secondBeatStalls
@@ -534,7 +602,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       val line=data(0)|(data(1)<<256)
       val expectedPFUnique = resp==2 && name!="returning-snoop-early-ack-long-gap"
       assert(stores.last==(pa,line,expectedPFUnique),s"PF actual data/permission mismatch ${stores.last}")
-      assert(l2Reqs==r0+1&&memReads==m0+expectedReads&&memWrites==w0&&snps==s0+expectedSnps&&compAcks==a0+1&&lastCount==last0+1,s"case=$name counters actual=${Seq(l2Reqs-r0,memReads-m0,memWrites-w0,snps-s0,compAcks-a0,lastCount-last0)} expected=1,$expectedReads,0,$expectedSnps,1,1")
+      val capacityWrites=if(singleRNCapacityCheck)singleRNEvictions.size-ev0 else 0
+      assert(l2Reqs==r0+1&&memReads==m0+expectedReads&&memWrites==w0+capacityWrites&&snps==s0+expectedSnps&&compAcks==a0+1&&lastCount==last0+1,s"case=$name counters actual=${Seq(l2Reqs-r0,memReads-m0,memWrites-w0,snps-s0,compAcks-a0,lastCount-last0)} expected=1,$expectedReads,$capacityWrites,$expectedSnps,1,1")
       val out=outputs.drop(d0).filter(_.txn<128).toSeq;assert(out.map(_.resp).forall(_==resp)&&out.map(_.data)==data&&out.map(_.id)==Seq(0,2))
       val q=queries.drop(q0).find(q=>q.op==2&&q.addr==pa&& !q.refill).get;check(q)
       assert(dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(pa>>6)&&n(l.data)==line},"PF SRAM/register installation absent")
@@ -1018,7 +1087,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             val lines=(0 until 4).map(k=>base+BigInt(k*0x800))
             for(a<-lines){
               memory(a)=clean(a)
-              if(isDirty){currentCase="prepare-single-rn-retained-dirty";setupRead(a,0,clean(a));wb(a,0,dirty(a),6)}
+              if(isDirty){currentCase="prepare-single-rn-retained-dirty";setupRead(a,0,clean(a));wb(a,0,dirty(a),6);singleRNDirtyData(a)=dirty(a)}
               prefetch(s"prepare-single-rn-SF-dirty=$isDirty",a,if(isDirty)dirty(a)else clean(a),if(isDirty)1 else 2,if(isDirty)0 else 1,0)(q=>
                 assert(if(isDirty)q.self&&q.dirty else !q.self&& !q.clients))
             }
@@ -1032,7 +1101,17 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             assert(refill.dirtyAfter==isDirty,"clean snoop return lost retained dirty state")
             println(s"SINGLE_RN_SF_VICTIM_PASS dirty=$isDirty victim=0x${victim.toString(16)} realL2SnpUnique=true HNdirtyAfter=${refill.dirtyAfter} memWrites=0")
             if(isDirty){
+              val ((set,way),_)=singleRNSelf.find{case(_,l)=>l.pa==victim&&l.valid&&l.dirty}.get
+              singleRNProtected=Some((victim,set,way))
+              singleRNCapacityCheck=true;memoryWritesEnabled=true;releaseWriteComp=true
               prefetch("single-rn-dirty-victim-read-again",victim,dirty(victim),1,0,1)(q=>assert(q.self&&q.dirty&&q.dirtyAfter))
+              assert(singleRNPending.isEmpty && writeCaptures.size==singleRNEvictions.size)
+              for(w<-writeCaptures)assert(w.beats.keySet==Set(0,2)&&memory(w.pa)==singleRNDirtyData(w.pa))
+              val retained=singleRNSelf((set,way))
+              assert(retained.pa==victim&&retained.valid&&retained.dirty&&retained.retained&&memory(victim)==clean(victim))
+              assert(quiet&&dut.hnMemory.forall(e=> !b(e.valid))&&dut.hnResponses.forall(e=> !b(e.valid)))
+              println(s"SINGLE_RN_RETAINED_DIRTY_PASS cycle=$cycle pa=0x${victim.toString(16)} set=$set way=$way HNdirty=true SC=true PD=0 capacityWrites=${writeCaptures.size} latestVictimsAtMemory=true PF_AND_DS_READBACK=true CompAck=true drained=true")
+              singleRNCapacityCheck=false;memoryWritesEnabled=false;singleRNProtected=None
             }
           }
         case "remote-dirty-lifecycle" =>
