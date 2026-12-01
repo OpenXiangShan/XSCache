@@ -447,8 +447,7 @@ class Directory(implicit p: Parameters) extends L2Module {
      (req_s3.replacerInfo.channel(2) && (req_s3.replacerInfo.opcode === Release || req_s3.replacerInfo.opcode === ReleaseData)))
   } else {
     aHit_s3 && (replacerInfo_s3.opcode === AcquirePerm || replacerInfo_s3.opcode === AcquireBlock ||
-      (cacheParams.replacement == "sdbp" || cacheParams.replacement == "lru").B && replacerInfo_s3.opcode === Get ||
-      (cacheParams.replacement == "lru").B && replacerInfo_s3.opcode === Hint)
+      (cacheParams.replacement == "sdbp").B && replacerInfo_s3.opcode === Get)
   }
   val updateRefill = refillReqValid_s3 && !refillRetry
   // update replacer when A/C hit or refill
