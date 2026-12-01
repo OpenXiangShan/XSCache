@@ -564,8 +564,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     fill.valid := vPipeREQ.io.pfBypass && tshr_buffer_fullModified_q
     fill.bits.blockPA := tshr_paddr >> 6
     fill.bits.data := Cat(tshr_buffer_2, tshr_buffer_0)
-    fill.bits.unique := unique && !downgradedWhileRefilling && !downgradingPFsnoop
-    fill.bits.snoopedInvalidation := invalidatedWhileRefilling || invalidatingPFsnoop
+    // The accepted snoop is broadcast to every TSHR in the slice. Qualify the
+    // same-cycle bypass by block PA, just as for the refill history above.
+    fill.bits.unique := unique && !downgradedWhileRefilling &&
+      !(downgradingPFsnoop && snoopMatchesPrefetch)
+    fill.bits.snoopedInvalidation := invalidatedWhileRefilling ||
+      (invalidatingPFsnoop && snoopMatchesPrefetch)
     fill.bits.pfSource := vPipeREQ.io.bopPerf.activePrefetchSource
     fill.bits.pfDepth := vPipeREQ.io.pfDepth
     pfStoreDone := fill.fire
