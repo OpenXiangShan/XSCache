@@ -125,15 +125,16 @@ trait HasBOPParams extends HasPrefetcherHelper {
 
   def scores = offsetList.length
   def offsetWidth = log2Up(offsetList.max) + 2 // -32 <= offset <= 31
-  def roundBits = log2Up(roundMax)
+  def runtimeRoundMax = 255
+  def roundBits = log2Up(runtimeRoundMax + 1)
   def scoreMax = (1 << scoreBits) - 1
   def scoreTableIdxBits = log2Up(scores)
   def studentPoolIdxBits = log2Up(studentPoolSize)
   def studentFilterIdxBits = log2Up(studentFilterTableBits)
   // Signed confidence values are -1, 0, or +1.
   def studentConfBits = 2
-  def studentPhaseTrainBits = log2Up(scores * (roundMax + 2) + 1)
-  def studentPhaseTrainMax = scores * (roundMax + 2)
+  def studentPhaseTrainBits = log2Up(scores * (runtimeRoundMax + 2) + 1)
+  def studentPhaseTrainMax = scores * (runtimeRoundMax + 2)
   // val prefetchIdWidth = log2Up(inflightEntries)
 
   def signedExtend(x: UInt, width: Int): UInt = {
@@ -154,6 +155,34 @@ abstract class BOPModule(implicit val p: Parameters) extends Module with HasBOPP
         else prefix + "_pos_" + off.toString
       XSPerfAccumulate(counterName, enable && offset === off.S(offsetWidth.W))
     }
+  }
+
+  protected def learningControl(name: String, congestion: BopCongestionControl): BopLearningControl = {
+    val badDefaults = Seq(10, 20, 30, 30)
+    val roundDefaults = Seq(100, 100, 64, 48)
+    val hart = cacheParams.hartId
+    val badScores = VecInit(badDefaults.zipWithIndex.map { case (value, state) =>
+      BopRuntimeConstant(s"${name}_badScore_s${state}_hart$hart", value, 0, scoreMax)
+    })
+    val rounds = VecInit(roundDefaults.zipWithIndex.map { case (value, state) =>
+      BopRuntimeConstant(s"${name}_roundMax_s${state}_hart$hart", value, 1, runtimeRoundMax)
+    })
+    val control = Wire(new BopLearningControl)
+    control.enabled := congestion.enabled
+    control.badScore := badScores(congestion.state)
+    control.roundMax := rounds(congestion.state)
+    control
+  }
+
+  protected def congestionAdmit(control: BopCongestionControl, qualified: Bool): Bool = {
+    !control.enabled || (qualified && !(control.hardDisable && control.state === 3.U))
+  }
+
+  protected def recordCongestion(
+    name: String, candidate: Bool, enabled: Bool, allowed: Bool, phaseEnd: Bool, qualified: Bool
+  ): Unit = {
+    XSPerfAccumulate(name + "_congestion_drop", candidate && enabled && !allowed)
+    XSPerfAccumulate(name + "_congestion_qualified_phase", phaseEnd && qualified)
   }
 
   protected def issueConf(phaseEnd: Bool, teacherDisable: Bool): Bool = {
@@ -200,6 +229,7 @@ class TestOffsetBundle(implicit p: Parameters) extends BOPBundle {
 
 class RecentRequestTable(name: String)(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
+    val reliableTests = Input(Bool())
     val w = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
     val r = Flipped(new TestOffsetBundle)
   })
@@ -241,7 +271,7 @@ class RecentRequestTable(name: String)(implicit p: Parameters) extends BOPModule
 
   val rAddr = io.r.req.bits.addr - signedExtend((io.r.req.bits.testOffset << offsetBits), fullAddrBits)
   val rData = Wire(rrTableEntry())
-  rrTable.io.r.req.valid := io.r.req.fire
+  rrTable.io.r.req.valid := io.r.req.valid
   rrTable.io.r.req.bits.setIdx := idx(rAddr)
   rData := rrTable.io.r.resp.data(0)
 
@@ -257,7 +287,8 @@ class RecentRequestTable(name: String)(implicit p: Parameters) extends BOPModule
   val s2_valid = RegNext(s1_valid, false.B)
 
   io.w.ready := rrTable.io.w.req.ready && !io.r.req.valid
-  io.r.req.ready := true.B
+  // During SRAM initialization a test has no response. New modes must not count it as accepted.
+  io.r.req.ready := Mux(io.reliableTests, rrTable.io.r.req.ready, true.B)
   io.r.resp.valid := s2_valid
   io.r.resp.bits.ptr := RegEnable(s1_ptr, s1_valid)
   io.r.resp.bits.hit := RegEnable(s1_hit, s1_valid)
@@ -275,6 +306,7 @@ class RecentRequestTable(name: String)(implicit p: Parameters) extends BOPModule
 class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
     val req = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
+    val learning = Input(new BopLearningControl)
     val prefetchOffset = Output(UInt(offsetWidth.W))
     val prefetchDisable = Output(Bool())
     val phaseEndPulse = Output(Bool())
@@ -287,6 +319,14 @@ class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPMod
 
   private val badscoreConstant = Constantin.createRecord(name+"_badScore", bopParams.badScore)
   private val roundMaxConstant = Constantin.createRecord(name+"_roundMax", roundMax)
+
+  val phaseBadScore = RegInit(bopParams.badScore.U(scoreBits.W))
+  val phaseRoundMax = RegInit(roundMax.U(roundBits.W))
+  val activeBadScore = Mux(io.learning.enabled, phaseBadScore, badscoreConstant)
+  val activeRoundMax = Mux(io.learning.enabled, phaseRoundMax, roundMaxConstant)
+  when(io.learning.enabled) {
+    assert(io.learning.roundMax =/= 0.U)
+  }
 
   val prefetchOffset = RegInit(2.U(offsetWidth.W))
   val prefetchDisable = RegInit(false.B)
@@ -311,21 +351,23 @@ class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPMod
   val renewOffset = respHit && newScore > bestScore
   val committedBestOffset = Mux(renewOffset, respOffset, bestOffset)
   val committedBestScore = Mux(renewOffset, newScore, bestScore)
-  val committedIsBad = committedBestScore < badscoreConstant
+  val committedIsBad = committedBestScore < activeBadScore
   // def winner(e1: ScoreTableEntry, e2: ScoreTableEntry): ScoreTableEntry = {
   //   val w = Wire(new ScoreTableEntry)
   //   w := Mux(e1.score > e2.score, e1, e2)
   //   w
   // }
 
-  val s_idle :: s_learn :: Nil = Enum(2)
+  val s_idle :: s_learn :: s_drain :: Nil = Enum(3)
   val state = RegInit(s_idle)
 
   // 1. At the start of a learning phase
   // All the scores are reset to 0.
   // At the end of every learning phase, the prefetch offset is updated as the one with the highest score.
-  val isBad = bestScore < badscoreConstant
+  val isBad = bestScore < activeBadScore
   when(state === s_idle) {
+    phaseBadScore := io.learning.badScore
+    phaseRoundMax := io.learning.roundMax
     st.foreach(_.score := 0.U)
     ptr := 0.U
     round := 0.U
@@ -343,30 +385,49 @@ class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPMod
   // The current learning phase finishes at the end of a round when:
   // (1) one of the score equals SCOREMAX, or
   // (2) the number of rounds equals ROUNDMAX.
+  // New modes drain all accepted RRT tests before committing the phase.
+  // Legacy mode retains its original phase timing for the same-EMU baseline.
+  val outstanding = RegInit(0.U(8.W))
+  val pending = outstanding + io.test.req.fire.asUInt - io.test.resp.valid.asUInt
+  when(io.learning.enabled) {
+    assert(!io.test.resp.valid || outstanding =/= 0.U || io.test.req.fire)
+    outstanding := pending
+    when(state === s_idle) { assert(outstanding === 0.U) }
+  }.otherwise {
+    outstanding := 0.U
+  }
+
   when(state === s_learn) {
     when(io.test.req.fire) {
       val roundFinish = ptr === (scores - 1).U
       ptr := Mux(roundFinish, 0.U, ptr + 1.U)
       round := Mux(roundFinish, round + 1.U, round)
+      when(io.learning.enabled && roundFinish && round === activeRoundMax - 1.U) {
+        state := s_drain
+      }
     }
-
-    // (2) the number of rounds equals ROUNDMAX.
-    when(round >= roundMaxConstant) {
+    when(!io.learning.enabled && round >= activeRoundMax) {
       state := s_idle
       phaseEndCommit := true.B
     }
+  }
 
-    when(respHit) {
-      st(respPtr).score := newScore
-      // bestOffset := winner((new ScoreTableEntry).apply(offset, newScore), bestOffset)
-      bestOffset := committedBestOffset
-      bestScore := Mux(renewOffset, newScore, bestScore)
-      // (1) one of the score equals SCOREMAX
-      when(newScore >= scoreMax.U) {
+  when((state === s_learn || (io.learning.enabled && state === s_drain)) && respHit) {
+    st(respPtr).score := newScore
+    bestOffset := committedBestOffset
+    bestScore := Mux(renewOffset, newScore, bestScore)
+    when(state === s_learn && newScore >= scoreMax.U) {
+      when(io.learning.enabled) {
+        state := s_drain
+      }.otherwise {
         state := s_idle
         phaseEndCommit := true.B
       }
     }
+  }
+  when(state === s_drain && pending === 0.U) {
+    state := s_idle
+    phaseEndCommit := true.B
   }
 
   when(phaseEndCommit) {
@@ -374,7 +435,7 @@ class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPMod
     phaseIssueEnable := !committedIsBad
   }
 
-  io.req.ready := state === s_learn
+  io.req.ready := state === s_learn && (!io.learning.enabled || io.test.req.ready)
   io.prefetchOffset := prefetchOffset
   io.prefetchScore := bestScore
   io.prefetchDisable := prefetchDisable
@@ -386,6 +447,7 @@ class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPMod
   io.test.req.bits.testOffset := testOffset
   io.test.req.bits.ptr := ptr
 
+  XSPerfAccumulate("learning_drain_cycles", state === s_drain)
   XSPerfAccumulate("total_learn_phase", state === s_idle)
   XSPerfAccumulate("total_bop_disable", state === s_idle && isBad)
   XSPerfAccumulate("total_bop_high_confidence", state === s_idle && bestScore === scoreMax.U)
@@ -1131,6 +1193,7 @@ class DelayQueue(name: String = "")(implicit p: Parameters) extends  BOPModule{
 class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle() {
     val enable = Input(Bool())
+    val congestion = Input(new BopCongestionControl)
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
     val fdbkDegree = Input(UInt(degreeBits.W))
     val train = Flipped(DecoupledIO(new PrefetchTrain))
@@ -1146,6 +1209,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val delayQueue = Module(new DelayQueue("vbop"))
   val rrTable = Module(new RecentRequestTable("vbop"))
   val scoreTable = Module(new OffsetScoreTable("vbop"))
+  scoreTable.io.learning := learningControl("vbop", io.congestion)
   val reqFilter = Module(new PrefetchReqBuffer)
   val student = if (enableStudentCover) Some(Module(new StudentCoverageLearner("vbop"))) else None
   val studentTrainReady = student.map(_.io.train.ready).getOrElse(true.B)
@@ -1163,7 +1227,8 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val studentSelectedEnable = student.map(_.io.selectedEnable).getOrElse(false.B)
   val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset, teacherOffset)
   val issueGate = if (issueGateEnable) issueConf(phaseEnd, teacherDisable) else true.B
-  val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate
+  val congestionAllows = congestionAdmit(io.congestion, scoreTable.io.phaseIssueEnable)
+  val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate && congestionAllows
   // NOTE: vaddr from l1 to l2 has no offset bits
   val s0_oldFullAddr = Cat(io.train.bits.vaddr.getOrElse(0.U), 0.U(offsetBits.W))
   val s0_oldFullAddrNoOff = s0_oldFullAddr(s0_oldFullAddr.getWidth-1, offsetBits)
@@ -1171,6 +1236,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val s0_newPaddr = io.train.bits.addr + signedExtend((issueOffset << offsetBits), fullAddressBits)
   val s0_crossPage = getPPN(s0_newFullAddr) =/= getPPN(s0_oldFullAddr) // unequal tags
 
+  rrTable.io.reliableTests := io.congestion.enabled
   rrTable.io.r <> scoreTable.io.test
   rrTable.io.w <> delayQueue.io.out
   delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
@@ -1237,6 +1303,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("bop_req", io.req.fire)
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqFilter.io.out_issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
+  recordCongestion("vbop", s0_fire, enable, congestionAllows, phaseEnd, scoreTable.io.phaseIssueEnable)
   XSPerfAccumulate("bop_resp", io.resp.fire)
   XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.req.ready)
   XSPerfAccumulate("bop_train_stall_for_stu_not_ready", io.train.valid && !studentTrainReady)
@@ -1251,6 +1318,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
 class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle() {
     val enable = Input(Bool())
+    val congestion = Input(new BopCongestionControl)
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
     val fdbkDegree = Input(UInt(degreeBits.W))
     val train = Flipped(DecoupledIO(new PrefetchTrain))
@@ -1265,6 +1333,7 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val delayQueue = Module(new DelayQueue("pbop"))
   val rrTable = Module(new RecentRequestTable("pbop"))
   val scoreTable = Module(new OffsetScoreTable("pbop"))
+  scoreTable.io.learning := learningControl("pbop", io.congestion)
   val student = if (enableStudentCover) Some(Module(new StudentCoverageLearner("pbop"))) else None
   val studentTrainReady = student.map(_.io.train.ready).getOrElse(true.B)
 
@@ -1281,12 +1350,14 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val studentSelectedEnable = student.map(_.io.selectedEnable).getOrElse(false.B)
   val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset, teacherOffset)
   val issueGate = if (issueGateEnable) issueConf(phaseEnd, teacherDisable) else true.B
-  val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate
+  val congestionAllows = congestionAdmit(io.congestion, scoreTable.io.phaseIssueEnable)
+  val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate && congestionAllows
   val s0_oldAddr = io.train.bits.addr
   val s0_oldAddrNoOff = s0_oldAddr(s0_oldAddr.getWidth-1, offsetBits)
   val s0_newAddr = s0_oldAddr + signedExtend((issueOffset << offsetBits), fullAddressBits)
   val s0_crossPage = getPPN(s0_newAddr) =/= getPPN(s0_oldAddr) // unequal tags
 
+  rrTable.io.reliableTests := io.congestion.enabled
   rrTable.io.r <> scoreTable.io.test
   rrTable.io.w <> delayQueue.io.out
   delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
@@ -1353,6 +1424,7 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("bop_req", io.req.fire)
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqSkidBuffer.io.deq.bits.issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
+  recordCongestion("pbop", s0_fire, enable, congestionAllows, phaseEnd, scoreTable.io.phaseIssueEnable)
   XSPerfAccumulate("bop_resp", io.resp.fire)
   XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.req.ready)
   XSPerfAccumulate("bop_train_stall_for_stu_not_ready", io.train.valid && !studentTrainReady)

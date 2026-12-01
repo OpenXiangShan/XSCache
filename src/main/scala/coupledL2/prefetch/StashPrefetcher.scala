@@ -126,11 +126,13 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
   l3PftQueue.io.enq.bits.addr := io.recv.addr(fullAddressBits - 1, 0)
   l3PftQueue.io.enq.bits.pfSource := io.recv.pf_source
 
+  // Keep a displayed request eligible until TXREQ accepts it, even if pressure rises.
+  val presentedOH = RegInit(0.U(stashPrefetchEntryCount.W))
   val stashPrefetchEntries = Seq.tabulate(stashPrefetchEntryCount) { i =>
     val entry = Module(new StashPrefetchEntry)
     entry.io.id := i.U
     val entryBank = if (bankBits == 0) 0.U else entry.io.txreq.bits.addr(offsetBits + bankBits - 1, offsetBits)
-    entry.io.allow := io.allow(entryBank)
+    entry.io.allow := io.allow(entryBank) || presentedOH(i)
     entry
   }
 
@@ -151,13 +153,19 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
 
   val txreqArb = Module(new TwoLevelRRArbiter(chiselTypeOf(io.txreq.bits), stashPrefetchEntries.size))
   txreqArb.suggestName("stash_prefetch_txreq_arb")
-  stashPrefetchEntries.map(_.io.txreq).zip(txreqArb.io.in).foreach { case (req, in) =>
+  stashPrefetchEntries.map(_.io.txreq).zip(txreqArb.io.in).zipWithIndex.foreach { case ((req, in), i) =>
     val reqBank = if (bankBits == 0) 0.U else req.bits.addr(offsetBits + bankBits - 1, offsetBits)
-    in.valid := req.valid && io.allow(reqBank)
+    val eligible = Mux(presentedOH.orR, presentedOH(i), io.allow(reqBank))
+    in.valid := req.valid && eligible
     in.bits := req.bits
-    req.ready := in.ready && io.allow(reqBank)
+    req.ready := in.ready && eligible
   }
   io.txreq <> txreqArb.io.out
+  when(io.txreq.fire) {
+    presentedOH := 0.U
+  }.elsewhen(io.txreq.valid && !presentedOH.orR) {
+    presentedOH := txreqArb.io.chosenOH
+  }
 
   val l3PrefetchReq = io.recv.addr_valid && io.recv.pf_en
   val l3PrefetchPipeReq = l3PftQueue.io.deq.fire

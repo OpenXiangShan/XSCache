@@ -532,6 +532,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case BankBitsKey => bankBits
     }
     val prefetcher = prefetchOpt.map(_ => Module(new Prefetcher()(pftParams)))
+    prefetcher.foreach { pf =>
+      pf.io.bopCBusySamples := 0.U.asTypeOf(pf.io.bopCBusySamples)
+    }
     val hermesTxReq = Wire(DecoupledIO(new CHIREQ))
     hermesTxReq.valid := false.B
     hermesTxReq.bits := 0.U.asTypeOf(new CHIREQ)
@@ -962,6 +965,22 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       linkMonitor.io.nodeID := io.nodeID
       linkMonitor.io.exitco.foreach { _ :=
         Cat(slices.zipWithIndex.map { case (s, i) => s.io.l2FlushDone.getOrElse(false.B)}).andR && io.cpu_wfi.getOrElse(false.B)
+      }
+    }
+
+    // Decode actual completer IDs, not the destination L2 slice encoded in txnID.
+    val bopCompleters = (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct
+    prefetcher.foreach { pf =>
+      Seq(
+        (rxrsp.fire && !rxrspIsMMIO, rxrsp.bits.srcID, rxrsp.bits.cBusy),
+        (rxdat.fire && !rxdatIsMMIO, rxdat.bits.srcID, rxdat.bits.cBusy)
+      ).zipWithIndex.foreach { case ((fire, src, busy), lane) =>
+        val matches = bopCompleters.map(id => src === id.U)
+        pf.io.bopCBusySamples(lane).valid :=
+          fire && busy.isDefined.B && (if (matches.nonEmpty) VecInit(matches).asUInt.orR else false.B)
+        pf.io.bopCBusySamples(lane).bits.endpoint :=
+          (if (matches.nonEmpty) OHToUInt(VecInit(matches)) else 0.U)
+        pf.io.bopCBusySamples(lane).bits.busy := busy.getOrElse(0.U)
       }
     }
 

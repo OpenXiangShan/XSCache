@@ -368,6 +368,9 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val stash_rxrsp = Flipped(DecoupledIO(new CHIRSP))
   val hnCBusy = Input(Vec(1 << bankBits, UInt(3.W)))
   val snCBusy = Input(UInt(3.W))
+  val bopCBusySamples = Flipped(Vec(2, Valid(new BopCBusySample(
+    math.max(1, (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct.size)
+  ))))
   val txreqHardStall = Input(Bool())
   val l2PfqBusy = Output(Bool())
   // Per bank per engine: the minimum confidence tier admitted under the
@@ -412,9 +415,10 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val vbopDegree = prefetchController.io.l2PfFbCtrl.vbopDegree
   val pbopDegree = prefetchController.io.l2PfFbCtrl.pbopDegree
   val tpDegree = prefetchController.io.l2PfFbCtrl.tpDegree
+  val cdpDegree = prefetchController.io.l2PfFbCtrl.cdpDegree
 
-  // NoC pressure tier per bank: CHI E.b CBusy[1:0] of the target bank HN
-  // folded with the global SN hint (00 <50%, 01 >50%, 10 >75%, 11 >90%).
+  // All prefetch policies share sampled external pressure; local backpressure stays separate.
+  private val completers = (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct
   val confTierVec = prefetchController.io.confTier
   val confHartId = cacheParams.hartId
   // Runtime throttle controls. Bits 0..8 select Stream, Stride, Berti, SMS,
@@ -433,12 +437,33 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val smsAccuracyMinScore = Constantin.createRecord(s"l2pf_smsAccuracyMinScore$confHartId", initValue = 8)
   // L2-native sources use Event512 after their source-level history is ready;
   // pfConf remains the cold-start fallback.
-  val nocTier = RegInit(VecInit(Seq.fill(banks)(0.U(2.W))))
-  for (i <- 0 until banks) {
-    val hnTier = io.hnCBusy(i)(1, 0)
-    val snTier = io.snCBusy(1, 0)
-    nocTier(i) := Mux(hnTier > snTier, hnTier, snTier)
+  private val pressureMode = utility.CBusyRuntimeConfig.mode(
+    s"prefetchCBusyMode$confHartId", if (completers.nonEmpty) 2 else 0
+  )
+  private val pressurePredictor = Module(new BopCongestionPredictor(math.max(1, completers.size)))
+  utility.CBusyRuntimeConfig.connect(pressurePredictor.io.config, "bopCbusy", confHartId.toString)
+  pressurePredictor.io.samples := io.bopCBusySamples
+  for (lane <- 0 until 2) {
+    pressurePredictor.io.samples(lane).valid := io.bopCBusySamples(lane).valid && pressureMode === 2.U
   }
+  if (completers.isEmpty) {
+    assert(pressureMode =/= 2.U, "Predictive CBusy requires explicit completer node IDs")
+  }
+  private val predictedPressure = utility.CBusyPolicy.max(pressurePredictor.io.state.toSeq)
+  private val predictedSnPressure = utility.CBusyPolicy.max(completers.zipWithIndex.collect {
+    case (id, i) if cacheParams.snNodeIds.contains(id) => pressurePredictor.io.state(i)
+  })
+  private val snPressure = utility.CBusyPolicy.select(pressureMode, io.snCBusy, predictedSnPressure)
+  // HN address-bank selection differs from L2 slice selection: aggregate actual endpoints conservatively.
+  private val rawNocTier = RegInit(VecInit(Seq.fill(banks)(0.U(2.W))))
+  for (i <- 0 until banks) {
+    val hn = io.hnCBusy(i)(1, 0)
+    val sn = io.snCBusy(1, 0)
+    rawNocTier(i) := Mux(hn > sn, hn, sn)
+  }
+  val nocTier = VecInit(rawNocTier.map { raw =>
+    utility.CBusyPolicy.select(pressureMode, Cat(0.U(1.W), raw), predictedPressure)
+  })
   def throttleActive(pfSource: UInt): Bool =
     throttleEn =/= 0.U && PfPolicy.event512FilterSource(pfSource) &&
       ((throttleMask >> PfPolicy.sourceIndex(pfSource))(0) === 1.U)
@@ -534,7 +559,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   io.tlb_req.resp.ready := true.B
 
   val stashPrefetcher = Module(new StashPrefetcher)
-  // Stop L3 stash issue on the busy bank when CBusy[1:0] is >75% or TXREQ stays backpressured.
+  // External pressure and sustained local TXREQ suppression can be disabled independently.
+  val stashCBusyGateEnable = Constantin.createRecord(s"stashCBusyGateEnable$confHartId", initValue = true)
+  val stashTxreqGateEnable = Constantin.createRecord(s"stashTxreqGateEnable$confHartId", initValue = true)
   val l2HardCnt = RegInit(0.U(3.W))
   when(io.txreqHardStall) {
     l2HardCnt := Mux(l2HardCnt === 7.U, l2HardCnt, l2HardCnt + 1.U)
@@ -543,10 +570,30 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   val l2Hard = l2HardCnt >= 2.U
   stashPrefetcher.io.recv := io.l3_recv
-  stashPrefetcher.io.allow := VecInit(nocTier.map(t => t < 2.U && !l2Hard))
+  stashPrefetcher.io.allow := VecInit(nocTier.map { tier =>
+    utility.CBusyPolicy.allowStash(stashCBusyGateEnable, stashTxreqGateEnable, tier, l2Hard)
+  })
   XSPerfAccumulate("pftq_l2hard", l2Hard)
   io.stash_txreq <> stashPrefetcher.io.txreq
   stashPrefetcher.io.rxrsp <> io.stash_rxrsp
+
+  // Learning mode is independent of whether the external pressure source is off, raw or predictive.
+  private val bopHart = cacheParams.hartId
+  private val bopMode = BopRuntimeConstant(s"bopCongestionMode$bopHart", 0, 0, 2)
+  private val bopFixedState = BopRuntimeConstant(s"bopFixedState$bopHart", 0, 0, 3)
+  private val bopHardDisable = BopRuntimeConstant(s"bopCbusyHardDisable$bopHart", 1, 0, 1)
+  val bopControl = Wire(new BopCongestionControl)
+  bopControl.enabled := bopMode =/= 0.U
+  bopControl.state := Mux(bopMode === 2.U, utility.CBusyPolicy.max(nocTier.toSeq), bopFixedState)
+  bopControl.hardDisable := bopHardDisable.asBool
+  XSPerfAccumulate("bop_cbusy_samples", PopCount(pressurePredictor.io.samples.map(_.valid)))
+  XSPerfAccumulate("bop_cbusy_unexpected", PopCount(pressurePredictor.io.unexpectedBusy))
+  XSPerfAccumulate("bop_cbusy_windows", PopCount(pressurePredictor.io.windowDone))
+  XSPerfAccumulate("bop_cbusy_steps", PopCount(pressurePredictor.io.stepDone))
+  XSPerfAccumulate("bop_cbusy_idle_cool", PopCount(pressurePredictor.io.idleCool))
+  for (state <- 0 until 4) {
+    XSPerfAccumulate(s"bop_congestion_state_$state", bopControl.enabled && bopControl.state === state.U)
+  }
 
   // =================== Prefetchers =====================
   // TODO: consider separate VBOP and PBOP in prefetch param
@@ -608,6 +655,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
         )
     })))
   ) else None
+
+  pbop.foreach(_.io.congestion := bopControl)
+  vbop.foreach(_.io.congestion := bopControl)
 
   val tp = if (hasTPPrefetcher) Some(Module(new TemporalPrefetch())) else None
   // define Next-Line Prefetcher
@@ -718,6 +768,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   if (hasCDP) {
     cdp.get.io.enable := cdp_en
+    cdp.get.io.fdbkDegree := cdpDegree
 
     // Train
     cdp.get.io.vpnTrain.valid  := train.valid && train.bits.cdp_vpn_train_valid.get && train.bits.reqsource =/= MemReqSource.L1DataPrefetch.id.U
@@ -906,7 +957,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val hermesReqQ = Module(new Queue(new PrefetchReq, entries = 8))
   val hermesReqGate = Module(new DecoupledBusyGate(new PrefetchReq))
   val hermesCBusyGateEnable = Constantin.createRecord("hermesCBusyGateEnable", initValue = true)
-  hermesReqGate.io.busy := hermesCBusyGateEnable.orR && io.snCBusy(1, 0) >= 2.U
+  hermesReqGate.io.busy := hermesCBusyGateEnable.orR && snPressure >= 2.U
   val hermesReqVec = VecInit(reqsValid.zip(policyReqsBits).map { case (valid, req) => valid && req.hermes })
   val hermesReqOH = PriorityEncoderOH(hermesReqVec.asUInt)
   val hermesArb = Module(new RRArbiter(new PrefetchReq, 2))
