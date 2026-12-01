@@ -229,8 +229,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   } else false.B
   val pfRefill = if (usePrefetchBuffer) {
     rxreq_fire && rxreq_demand && !dirResult.hit && pfHit &&
-    (rxreq_readshared || rxreq_readunique || rxreq_readonce || rxreq_makeunique)
+    (rxreq_readshared || rxreq_readonce)
   } else false.B
+  // RU/MU discard the matching PF copy through pfConsume below and obtain
+  // exclusive permission through the normal Directory/downstream path, even
+  // when the PF copy advertises unique. Never transfer its data on this edge.
   // Keep Directory miss visible to training. Only the data source changes.
   io.pfRefill := pfRefill
   io.pfConsume := rxreq_fire && rxreq_demand && pfHit

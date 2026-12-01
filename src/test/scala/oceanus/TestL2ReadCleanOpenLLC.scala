@@ -27,6 +27,14 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
   storedValid := BoringUtils.bore(slice.prefetchBuffer.get.valid)
   storedLines := BoringUtils.bore(slice.prefetchBuffer.get.lines)
   // Read-only lifetime/reqID probes for the previously untested tail window.
+  val reqExecute = IO(Output(Vec(nMSHR, Bool())))
+  val reqOpcode = IO(Output(Vec(nMSHR, UInt(8.W))))
+  val reqDirHit = IO(Output(Vec(nMSHR, Bool())))
+  slice.tshrs.zipWithIndex.foreach { case(t,i) =>
+    reqExecute(i) := BoringUtils.bore(t.vPipeREQ.io.UpRXREQ.valid)
+    reqOpcode(i) := BoringUtils.bore(t.vPipeREQ.io.UpRXREQ.bits.Opcode)
+    reqDirHit(i) := BoringUtils.bore(t.vPipeREQ.io.tshr_dirResult.hit)
+  }
   val hnResponses = IO(Output(chiselTypeOf(llc.slice.responseUnit.buffer)))
   hnResponses := BoringUtils.bore(llc.slice.responseUnit.buffer)
   val hnRefills = IO(Output(chiselTypeOf(llc.slice.refillUnit.buffer)))
@@ -133,6 +141,10 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     val l2OpcodeByTxn=mutable.Map.empty[BigInt,Int]
     val demandData=mutable.ArrayBuffer.empty[(BigInt,Int,BigInt,BigInt,BigInt)]
     var captureDemand=false
+    val demandComps=mutable.ArrayBuffer.empty[(BigInt,BigInt,BigInt)]
+    var pfDirect:Option[(BigInt,BigInt,Boolean)]=None
+    var pfDirectHits=0
+    var pfDirectRefills=0
     var currentCase="init"
     var held:Option[Dat]=None
     var reversePending:Option[Dat]=None
@@ -487,7 +499,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           setupResponseResp(n(f.txnID))=n(f.resp).toInt
           println(s"EXTERNAL_RN_RSP cycle=$cycle txn=${n(f.txnID)} op=${n(f.opcode)} resp=${n(f.resp)} db=${n(f.dbID)}")
         }
-        else l2RspQ.enqueue(Rsp(n(f.opcode).toInt,n(f.txnID),n(f.srcID).toInt,n(f.resp).toInt,n(f.tgtID).toInt))
+        else l2RspQ.enqueue(Rsp(n(f.opcode).toInt,n(f.txnID),n(f.srcID).toInt,n(f.resp).toInt,n(f.tgtID).toInt,n(f.dbID)))
       }
       dut.rxData.zipWithIndex.foreach {case(v,i)=>if(b(v.valid)) {
         val f=v.bits;val id=n(f.DataID.get).toInt;val before=tshrBeats(i)
@@ -508,7 +520,29 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
       }
+      pfDirect.foreach { case(pa,op,exclusive) =>
+        for(i<-0 until dut.refill.size) {
+          if(b(dut.reqExecute(i)) && n(dut.reqOpcode(i))==op && n(dut.requestPA(i))==pa) {
+            assert(b(dut.queryHit(i)) && b(dut.consume(i)),"direct PF test did not consume a live matching entry")
+            assert(!b(dut.reqDirHit(i)),"direct PF test accidentally used a Directory hit")
+            assert(b(dut.refill(i)) == !exclusive,"PF refill on RU/MU execution edge or lost RS refill")
+            pfDirectHits+=1
+            println(s"PF_DIRECT_EXEC cycle=$cycle pa=0x${pa.toString(16)} op=$op dirHit=false pfHit=true consume=true pfRefill=${b(dut.refill(i))}")
+          }
+          if(b(dut.refill(i))) {
+            assert(!exclusive,"RU/MU used PF data")
+            pfDirectRefills+=1
+          }
+        }
+      }
       if(captureDemand){
+        val rsp=dut.io.t1p.head.DnRSP
+        if(b(rsp.valid)&&b(rsp.ready)) {
+          assert(n(rsp.bits.Opcode)==CCHIOpcode.Comp.opcode)
+          demandComps+=((n(rsp.bits.TxnID),n(rsp.bits.Resp),n(rsp.bits.DBID)))
+          upAck=Some(n(rsp.bits.DBID))
+          println(s"PF_DIRECT_COMP cycle=$cycle txn=${n(rsp.bits.TxnID)} resp=${n(rsp.bits.Resp)}")
+        }
         val port=dut.io.t1p.head.DnDAT
         if(b(port.valid)&&b(port.ready)){
           val f=port.bits
@@ -585,7 +619,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         drain()
       }
     }
-    def prefetch(name:String,pa:BigInt,data:Seq[BigInt],resp:Int,expectedReads:Int,expectedSnps:Int)(check:Query=>Unit):Unit={
+    def prefetch(name:String,pa:BigInt,data:Seq[BigInt],resp:Int,expectedReads:Int,expectedSnps:Int,doReadBack:Boolean=true)(check:Query=>Unit):Unit={
       require(pa>=0&&pa<(BigInt(1)<<dut.hn.sn.tx.req.bits.addr.getWidth),"test address exceeds configured HN address width")
       currentCase=name;println(s"CASE_BEGIN name=$name rns=$rns cycle=$cycle")
       val r0=l2Reqs;val m0=memReads;val w0=memWrites;val s0=snps;val st0=stores.size;val a0=compAcks;val last0=lastCount;val d0=outputs.size;val q0=queries.size
@@ -615,9 +649,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         assert(!b(local.unique),"KNOWN_PF_K3: SnpClean completed and remote RN received SC, but resident PF still grants unique")
       }
       postStoreCheck.foreach(_());postStoreCheck=None
-      val before=l2Reqs;readBack(pa,data);assert(l2Reqs==before,"PF/DS readback generated extra downstream request")
+      if(doReadBack) {
+        val before=l2Reqs;readBack(pa,data);assert(l2Reqs==before,"PF/DS readback generated extra downstream request")
+      }
       assert(firstBeatStalls>fb0&&secondBeatStalls>sb0,"both DAT beats must see actual backpressure")
-      println(s"L2_LLC_CASE_PASS name=$name rns=$rns resp=$resp PD=0 bytes=64 memReads=${memReads-m0} memWrites=${memWrites-w0} snoops=${snps-s0} last=${lastCount-last0} compAck=${compAcks-a0} PF_AND_DS_READBACK=true drained=true")
+      println(s"L2_LLC_CASE_PASS name=$name rns=$rns resp=$resp PD=0 bytes=64 memReads=${memReads-m0} memWrites=${memWrites-w0} snoops=${snps-s0} last=${lastCount-last0} compAck=${compAcks-a0} PF_AND_DS_READBACK=$doReadBack drained=true")
     }
     ReadCleanTestConfig.zero(dut.hn);up.initInputs();dn.initInputs()
     dut.io.pfRecv.get.poke(0.U.asTypeOf(dut.io.pfRecv.get));dut.log.dump.poke(false.B);dut.log.clean.poke(false.B)
@@ -656,6 +692,61 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             println(s"SPLIT_DYNAMIC_PASS rns=$rns dirty=$isDirty order=$splitOrder reverse=$reverseTransport delivered=$splitDelivered ack=$splitAckCycle waitCheckedCycles=$splitWaitCycles actualDataSepResp=2 actualRespSepData=1 PD0=true PF_AND_DS_READBACK=true dirtyRetained=$isDirty memWrites=0 drained=true overallValidationPassed=false")
             splitTxn=None
           }
+        case "pf-direct" =>
+          val permission=args.find(_.startsWith("--pf-permission=")).get.drop(16)
+          val kind=args.find(_.startsWith("--pf-op=")).get.drop(8)
+          require(Set("sc","uc")(permission)&&Set("ru","mu","rs")(kind)&&rns==3)
+          val a=BigInt(0x3480);val other=BigInt(0x3500)
+          val data=if(permission=="sc")dirty(a) else clean(a)
+          memory(a)=clean(a);memory(other)=clean(other)
+          if(permission=="sc") {
+            currentCase="pf-direct-prepare-retained-dirty"
+            setupRead(a,1,clean(a));wb(a,1,data,6)
+          }
+          // Both helper calls leave PF resident; neither issues ReadOnce.
+          prefetch("pf-direct-unrelated",other,clean(other),2,1,0,doReadBack=false)(q=>assert(!q.self))
+          prefetch(s"pf-direct-$permission-resident",a,data,if(permission=="sc")1 else 2,
+            if(permission=="sc")0 else 1,0,doReadBack=false)(q=>
+              if(permission=="sc")assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter) else assert(!q.self))
+          def resident(pa:BigInt)=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(pa>>6)}
+          assert(resident(a)&&resident(other)&&n(dut.occupancy)==2)
+          val op=kind match {
+            case "ru"=>CCHIOpcode.ReadUnique.opcode
+            case "mu"=>CCHIOpcode.MakeUnique.opcode
+            case "rs"=>CCHIOpcode.ReadShared.opcode
+          }
+          val exclusive=kind!="rs"
+          currentCase=s"pf-direct-$permission-$kind"
+          val r0=l2Reqs;val q0=queries.size;val m0=memReads;val w0=memWrites;val d0=outputs.size
+          expectedL2Opcode=if(kind=="mu")12 else 7
+          expectedByPA(a)=(data,if(permission=="sc")6 else 2)
+          pfDirect=Some((a,op,exclusive));captureDemand=true;upTxn+=1
+          up.driveRead(UpRequestSpec(MasterId.t1p0,upTxn,cfg.upstream.type1.head.nid,0,op,a,expCompData=kind!="mu"))
+          waitFor(b(dut.io.t1p.head.UpREQ.ready));tick();up.clearUpReq()
+          if(kind=="mu")waitFor(demandComps.size==1) else waitFor(demandData.size==2)
+          drain();captureDemand=false;pfDirect=None
+          assert(pfDirectHits==1&&pfDirectRefills==(if(exclusive)0 else 1))
+          assert(!resident(a)&&resident(other)&&n(dut.occupancy)==1,"PF deletion affected wrong address")
+          assert(l2Reqs==r0+(if(exclusive)1 else 0),"missing original RU/MU or unexpected RS request")
+          // A clean UC PF-only line has no HN self data. After discarding it,
+          // RU must fetch the original line from memory; MU remains dataless.
+          val demandMemoryReads=if(permission=="uc"&&kind=="ru")1 else 0
+          assert(memReads==m0+demandMemoryReads&&memWrites==w0,
+            s"PF fallback memory traffic reads=${memReads-m0} expected=$demandMemoryReads writes=${memWrites-w0}")
+          if(exclusive) {
+            val q=queries.drop(q0).filter(q=>q.addr==a&& !q.refill)
+            assert(q.size==1&&q.head.op==expectedL2Opcode,"downstream request did not retain RU/MU opcode")
+            if(permission=="sc")assert(q.head.self&&q.head.dirty&& !q.head.validAfter,"HN dirty self not withdrawn by legitimate exclusive request")
+          }
+          if(kind=="mu") {
+            assert(demandComps.head._1==upTxn&&demandComps.head._2==2)
+            assert(demandData.isEmpty&&outputs.size==d0,"MakeUnique unexpectedly received data")
+          } else {
+            assert(demandComps.isEmpty&&demandData.map(_._1).forall(_==upTxn))
+            assert(demandData.map(_._2).toSeq==Seq(0,1)&&demandData.map(_._3).toSeq==data)
+            assert(demandData.forall(_._4==(if(exclusive||permission=="uc")2 else 1)),"upstream response permission mismatch")
+          }
+          println(s"PF_DIRECT_PASS permission=$permission kind=$kind sameCycleRefill=${!exclusive} targetRemoved=true unrelatedPreserved=true downstreamOpcode=${if(exclusive)expectedL2Opcode else -1} downstreamRequests=${l2Reqs-r0} PFCompletion=${!exclusive} complete=true drained=true")
         case "sc-local-rs" | "sc-local-ru" =>
           val a=BigInt(0x3480);memory(a)=clean(a)
           currentCase="sc-demand-prepare-retained-dirty"

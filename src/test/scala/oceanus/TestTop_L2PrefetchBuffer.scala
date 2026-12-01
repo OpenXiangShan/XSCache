@@ -113,6 +113,11 @@ class PrefetchBufferDemandTop(implicit val p: Parameters) extends Module {
     val fill = Flipped(Decoupled(new L2PrefetchBuffer.Line))
     val request = Input(Bool())
     val dirHit = Input(Bool())
+    val dirState = Input(UInt(2.W))
+    val opcode = Input(UInt(8.W))
+    val txreq = Output(Bool())
+    val txOpcode = Output(UInt(8.W))
+    val txAddr = Output(UInt(48.W))
     val pfHit = Output(Bool())
     val consume = Output(Bool())
     val refill = Output(Bool())
@@ -140,9 +145,12 @@ class PrefetchBufferDemandTop(implicit val p: Parameters) extends Module {
   pipe.io.consts.pfSrcID := 1.U
   pipe.io.tshr_paddr := 0x10000.U
   pipe.io.tshr_dirResult.hit := io.dirHit
-  pipe.io.tshr_dirResult.state := Mux(io.dirHit, L2Directory.MetaState.S, L2Directory.MetaState.I)
+  pipe.io.tshr_dirResult.state := Mux(io.dirHit, io.dirState, L2Directory.MetaState.I)
   pipe.io.UpRXREQ.valid := io.request
-  pipe.io.UpRXREQ.bits.Opcode := CCHIOpcode.ReadShared.U
+  pipe.io.UpRXREQ.bits.Opcode := io.opcode
+  io.txreq := pipe.io.DnTXREQ.valid
+  io.txOpcode := pipe.io.DnTXREQ.bits.Opcode.get
+  io.txAddr := pipe.io.DnTXREQ.bits.Addr.get
   pipe.io.UpRXREQ.bits.SrcID := 0.U
   pipe.io.UpRXREQ.bits.ExpCompData := true.B
   io.pfHit := buffer.io.result(0).hit
@@ -156,6 +164,8 @@ object TestTop_L2PrefetchBufferDemand extends App with ChiselSim {
   Constantin.init(false)
   implicit val simulator: HasSimulator = PFSimulator.bounded
   simulate(new PrefetchBufferDemandTop()(PrefetchBufferTestParams(2))) { dut =>
+    dut.io.opcode.poke(CCHIOpcode.ReadShared.U)
+    dut.io.dirState.poke(L2Directory.MetaState.S)
     for (cacheHit <- Seq(false, true); bufferHit <- Seq(false, true)) {
       dut.io.request.poke(false.B); dut.io.dirHit.poke(cacheHit.B)
       dut.io.fill.valid.poke(false.B); dut.io.fill.bits.poke(0.U.asTypeOf(dut.io.fill.bits))
@@ -172,6 +182,37 @@ object TestTop_L2PrefetchBufferDemand extends App with ChiselSim {
       dut.io.train.expect((!cacheHit).B)
       dut.clock.step(); dut.io.request.poke(false.B)
       dut.io.occupancy.expect(0.U)
+    }
+    // Real REQ + real PF tags: SC and UC are both discarded for RU/MU.
+    // Keep an unrelated line resident to catch any broad invalidation.
+    for ((op,chiOp) <- Seq((CCHIOpcode.ReadUnique.opcode,7),(CCHIOpcode.MakeUnique.opcode,12));
+         unique <- Seq(false,true); state <- Seq(0,1,2)) {
+      dut.io.request.poke(false.B);dut.io.dirHit.poke((state!=0).B)
+      dut.io.dirState.poke(state.U);dut.io.opcode.poke(op.U)
+      dut.io.fill.valid.poke(false.B);dut.io.fill.bits.poke(0.U.asTypeOf(dut.io.fill.bits))
+      dut.reset.poke(true.B);dut.clock.step(4);dut.reset.poke(false.B)
+      for(pa<-Seq(0x10000,0x10040)) {
+        dut.io.fill.valid.poke(true.B);dut.io.fill.bits.blockPA.poke((pa>>6).U)
+        dut.io.fill.bits.data.poke(123.U);dut.io.fill.bits.unique.poke(unique.B)
+        dut.clock.step();dut.io.fill.valid.poke(false.B)
+      }
+      dut.io.occupancy.expect(2.U)
+      dut.io.request.poke(true.B)
+      dut.io.pfHit.expect(true.B);dut.io.consume.expect(true.B);dut.io.refill.expect(false.B)
+      dut.clock.step();dut.io.request.poke(false.B)
+      dut.io.occupancy.expect(1.U)
+      // Querying A after the consumption edge must miss; B's slot remains.
+      dut.io.request.poke(true.B);dut.io.pfHit.expect(false.B);dut.io.request.poke(false.B)
+      var issued=false
+      for(_<-0 until 8) {
+        dut.io.refill.expect(false.B)
+        if(dut.io.txreq.peek().litToBoolean) {
+          issued=true;dut.io.txOpcode.expect(chiOp.U);dut.io.txAddr.expect(0x10000.U)
+        }
+        dut.clock.step()
+      }
+      assert(issued==(state<2),s"normal Directory path op=$op unique=$unique state=$state issued=$issued")
+      println(s"PF_EXCLUSIVE_DIRECTORY_PASS op=$chiOp unique=$unique state=$state sameCycleRefill=false consumed=true targetAbsent=true unrelatedOccupancy=1 downstream=$issued")
     }
     println("PREFETCH_BUFFER_DEMAND_PASS all-four-combinations double-hit-invalidates miss-training-preserved")
   }
