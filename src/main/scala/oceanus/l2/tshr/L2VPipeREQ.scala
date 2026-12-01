@@ -86,6 +86,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val pfRefill = Output(Bool())
     val pfConsume = Output(Bool())
     val pfBypass = Output(Bool())
+    val pfBypassStart = Output(Bool())
     val pfDepth = Output(UInt(2.W))
     val pfStoreDone = Input(Bool())
 
@@ -243,6 +244,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     pfBufferEnabled && rxreq_fire && rxreq_stashshared &&
     !rxreq_demand && !dirResult.hit && !pfHit
   } else false.B
+  io.pfBypassStart := pfBypassStart
   // Old-directory demand reads, including Type-4 ReadOnce/Get equivalents.
   val demandRead = rxreq_fire && rxreq_demand &&
     (rxreq_readshared || rxreq_readunique || rxreq_readonce || rxreq_makeunique)

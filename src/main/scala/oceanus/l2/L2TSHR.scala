@@ -549,11 +549,15 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
       (Mux(tshr_alloc, io.fromAlloc.paddr, tshr_paddr) >> 6)
     val invalidatedWhileRefilling = RegInit(false.B)
     val downgradedWhileRefilling = RegInit(false.B)
-    when(tshr_alloc) {
+    // A queued REQ can start another bypass without reallocating this TSHR.
+    // Clear the previous refill's history on execution of each new bypass.
+    when(tshr_alloc || vPipeREQ.io.pfBypassStart) {
       invalidatedWhileRefilling := false.B
       downgradedWhileRefilling := false.B
     }
-    when(io.pfSnoopAccepted.get && vPipeREQ.io.pfBypass && snoopMatchesPrefetch) {
+    // A matching snoop on the start edge belongs to the new refill; let it
+    // take priority over the history clear, as do later in-flight snoops.
+    when(io.pfSnoopAccepted.get && (vPipeREQ.io.pfBypass || vPipeREQ.io.pfBypassStart) && snoopMatchesPrefetch) {
       when(invalidatingPFsnoop) { invalidatedWhileRefilling := true.B }
       when(downgradingPFsnoop) { downgradedWhileRefilling := true.B }
     }
