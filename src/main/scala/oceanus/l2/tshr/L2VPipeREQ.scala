@@ -354,8 +354,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val rxreq_client = io.fromClientTable
   val p_rxreq_client = io.fromClientTable
 
+  val req_clients = Mux(p_prefill_any, p_prefill_miss_meta.clients, dirResult.clients)
+
   val rxreq_client_present = (rxreq_client.asUInt & dirResult.clients.asUInt).orR
-  val p_rxreq_client_present = (p_rxreq_client.asUInt & dirResult.clients.asUInt).orR
+  val p_rxreq_client_present = (p_rxreq_client.asUInt & req_clients.asUInt).orR
 
   val rxreq_peer_present = (~rxreq_client.asUInt & dirResult.clients.asUInt).orR
   val p_rxreq_peer_present = (~p_rxreq_client.asUInt & dirResult.clients.asUInt).orR
@@ -1280,11 +1282,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // - StashUnique related meta/tag updates
   val meta_wr_state_stashunique_UU_unsat = active && p_rxreq_stashunique &&
                                            (dn_rxdat_compdata_first || dn_rxdat_datasepresp_first || dn_rxrsp_comp) &&
-                                           !(dirResult.hit && dirResult.clients.orR)
+                                           !(dirResult.hit && req_clients.asUInt.orR)
 
   val meta_wr_state_stashunique_US_unsat = active && p_rxreq_stashunique &&
                                            (dn_rxdat_compdata_first || dn_rxdat_datasepresp_first || dn_rxrsp_comp) &&
-                                           dirResult.hit && dirResult.clients.orR
+                                           dirResult.hit && req_clients.asUInt.orR
 
   assert(!(meta_wr_state_stashunique_US_unsat && dn_rxdat_compdata_first && !dn_rxdat_compdata_first_UC && !dn_rxdat_compdata_first_UD_PD),
     "The subsequent of upstream StashUnique received CompData with unexpected Resp from downstream (expecting UC, UD_PD)")
