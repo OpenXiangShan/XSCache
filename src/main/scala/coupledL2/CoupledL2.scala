@@ -673,13 +673,15 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case (((in, edgeIn), (out, edgeOut)), i) =>
         require(in.params.dataBits == out.params.dataBits)
         val rst_L2 = reset
-        val slice = withReset(rst_L2) {
-          Module(new Slice()(p.alterPartial {
+        val slice: CHISlice = withReset(rst_L2) {
+          val sliceParams = p.alterPartial {
             case EdgeInKey => edgeIn
             case EdgeOutKey => edgeOut
             case BankBitsKey => bankBits
             case SliceIdKey => i
-          }))
+          }
+          if (cacheParams.enableDualSetBankPipe) Module(new DualSetBankSlice()(sliceParams))
+          else Module(new Slice()(sliceParams))
         }
         slice.io.in <> in
         if (enableHintGuidedGrant) {
@@ -695,13 +697,22 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
           releaseSourceD(i) := sliceCanFire && !slice.io.in.d.valid
 
-          in.d.valid := slice.io.in.d.valid && (sliceCanFire || allCanFire)
-          slice.io.in.d.ready := in.d.ready && (sliceCanFire || allCanFire)
+          val packetHeld = if (cacheParams.enableDualSetBankPipe) {
+            val held = RegInit(false.B)
+            val last = edgeIn.last(in.d)
+            when(in.d.valid) { held := !in.d.fire || !last }
+            held
+          } else false.B
+          val allowD = sliceCanFire || allCanFire || packetHeld
+          in.d.valid := slice.io.in.d.valid && allowD
+          slice.io.in.d.ready := in.d.ready && allowD
         }
         in.b.bits.address := restoreAddress(slice.io.in.b.bits.address, i)
         slice.io.sliceId := i.U
 
-        slice.io.error.ready := enableECC.asBool // TODO: fix the datapath as optional
+        if (!cacheParams.enableDualSetBankPipe || !enableECC) {
+          slice.io.error.ready := enableECC.asBool
+        }
 
         slice.io.l2Flush.foreach(_ := io.l2Flush.getOrElse(false.B))
 
@@ -744,9 +755,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
             s.tlb_req.resp.ready := true.B
         }
 
-        if (hasCDP) {
-          prefetcher.get.cdpio.cdp_trigger.get(i) <> slice.io_cdp_triggers.get
-        }
+        slice.io_cdp_triggers.foreach(_.zipWithIndex.foreach { case (trigger, pipe) =>
+          prefetcher.get.cdpio.cdp_trigger.get(i * setBankPipeCount + pipe) := trigger
+        })
 
         slice
     }
@@ -786,7 +797,12 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     fastArb(slices.map(_.io.out.tx.rsp), txrsp, Some("txrsp"))
 
     val txdat = Wire(DecoupledIO(new CHIDAT))
-    fastArb(slices.map(_.io.out.tx.dat) :+ mmio.io.tx.dat, txdat, Some("txdat"))
+    val txdatInputs = slices.map(_.io.out.tx.dat) :+ mmio.io.tx.dat
+    if (cacheParams.enableDualSetBankPipe) {
+      SetBankArbiter(txdatInputs, txdat, slices.map(_.txDatLast.get) :+ true.B)
+    } else {
+      fastArb(txdatInputs, txdat, Some("txdat"))
+    }
 
     val rxsnp = Wire(DecoupledIO(new CHISNP))
     val rxsnpSliceID = if (banks <= 1) 0.U else (rxsnp.bits.addr >> (offsetBits - 3))(bankBits - 1, 0)
@@ -938,7 +954,20 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     generatePerfEvent()
 
     // ECC error
-    if (enableECC) {
+    if (enableECC && cacheParams.enableDualSetBankPipe) {
+      val report = Wire(DecoupledIO(new L2CacheErrorInfo()(l2ECCParams)))
+      val reports = slices.zipWithIndex.map { case (slice, index) =>
+        val restored = Wire(DecoupledIO(new L2CacheErrorInfo()(l2ECCParams)))
+        restored <> slice.io.error
+        restored.bits.address := restoreAddress(slice.io.error.bits.address, index)
+        restored
+      }
+      if (banks == 1) report <> reports.head
+      else SetBankArbiter.singleBeat(reports, report)
+      report.ready := true.B
+      io.error.valid := report.fire && report.bits.valid
+      io.error.address := report.bits.address
+    } else if (enableECC) {
       val l2ECCArb = Module(new Arbiter(new L2CacheErrorInfo()(l2ECCParams), slices.size))
       val slices_l2ECC = slices.zipWithIndex.map {
         case (s, i) =>
