@@ -38,6 +38,8 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXDATBlockBundle)
+    val last = Option.when(cacheParams.enableDualSetBankPipe)(Output(Bool()))
+    val pending = Option.when(localSetBankFlush)(Output(Bool()))
   })
 
   assert(!io.in.valid || io.in.bits.task.toTXDAT, "txChannel is wrong for TXDAT")
@@ -45,11 +47,10 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   require(chiOpt.isDefined)
   require(beatBytes * 8 == DATA_WIDTH)
 
-  // TODO: an mshrsAll-entry queue is too much, evaluate for a proper size later
   // Use customized SRAM: dual_port, max 256bits:
-  val queue = Module(new Queue(new TaskBundle(), entries = mshrsAll, flow = true))
-  val queueData0 = Module(new Queue(new DSBeat(), entries = mshrsAll, flow = true))
-  val queueData1 = Module(new Queue(new DSBeat(), entries = mshrsAll, flow = true))
+  val queue = Module(new Queue(new TaskBundle(), entries = pipeQueueEntries, flow = true))
+  val queueData0 = Module(new Queue(new DSBeat(), entries = pipeQueueEntries, flow = true))
+  val queueData1 = Module(new Queue(new DSBeat(), entries = pipeQueueEntries, flow = true))
   queue.io.enq.valid := io.in.valid
   queue.io.enq.bits := io.in.bits.task
   io.in.ready := queue.io.enq.ready
@@ -72,10 +73,10 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     PopCount(Cat(pipeStatus_s2_s3.map(s => s.valid && Mux(s.bits.mshrTask, s.bits.toTXDAT, s.bits.fromB)))) +
     queueCnt
 
-  assert(inflightCnt <= mshrsAll.U, "in-flight overflow at TXDAT")
+  assert(inflightCnt <= pipeQueueEntries.U, "in-flight overflow at TXDAT")
 
-  val noSpaceForSinkBReq = inflightCnt >= mshrsAll.U
-  val noSpaceForMSHRReq = inflightCnt >= (mshrsAll-2).U
+  val noSpaceForSinkBReq = inflightCnt >= pipeQueueEntries.U
+  val noSpaceForMSHRReq = inflightCnt >= (pipeQueueEntries - 2).U
 
   io.toReqArb.blockSinkBReqEntrance := noSpaceForSinkBReq
   io.toReqArb.blockMSHRReqEntrance := noSpaceForMSHRReq
@@ -97,6 +98,8 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val data = taskR.data.data
   val beatsOH = beatValids.asUInt
   val (beat, next_beatsOH) = getBeat(data, beatsOH)
+  io.last.foreach(_ := !next_beatsOH.orR)
+  io.pending.foreach(_ := taskValid || queue.io.deq.valid)
 
   io.out.valid := taskValid
   io.out.bits := toCHIDATBundle(taskR.task, beat, beatsOH)

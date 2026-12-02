@@ -111,9 +111,9 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
 
   // val grantQueue = Module(new Queue(new GrantQueueTask(), entries = mshrsAll))
   // Use customized SRAM: dual_port, max 256bits:
-  val grantQueue = Module(new Queue(new GrantQueueTask(), entries = mshrsAll))
-  val grantQueueData0 = Module(new Queue(new GrantQueueData(), entries = mshrsAll))
-  val grantQueueData1 = Module(new Queue(new GrantQueueData(), entries = mshrsAll))
+  val grantQueue = Module(new Queue(new GrantQueueTask(), entries = grantBufSize))
+  val grantQueueData0 = Module(new Queue(new GrantQueueData(), entries = grantBufSize))
+  val grantQueueData1 = Module(new Queue(new GrantQueueData(), entries = grantBufSize))
 
   val inflightGrant = RegInit(VecInit(Seq.fill(grantBufInflightSize){
     0.U.asTypeOf(Valid(new InflightGrantEntry))
@@ -294,17 +294,17 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   // so that GrantBuffer will not exceed capacity [back pressure]
   val noSpaceForSinkReq = PopCount(VecInit(io.pipeStatusVec.tail.map { case s =>
     s.valid && (s.bits.fromA || s.bits.fromC)
-  }).asUInt) + grantQueueCnt >= mshrsAll.U
+  }).asUInt) + grantQueueCnt >= grantBufSize.U
   val noSpaceWaitSinkEForSinkReq = PopCount(VecInit(io.pipeStatusVec.tail.map { case s =>
     s.valid && s.bits.fromA
-  }).asUInt) + PopCount(VecInit(inflightGrant.map(x => x.valid))) >= mshrsAll.U
+  }).asUInt) + PopCount(VecInit(inflightGrant.map(x => x.valid))) >= grantBufInflightSize.U
   // for timing consideration, drop s1 info, so always reserve one entry for it
   val noSpaceForMSHRReq = PopCount(VecInit(io.pipeStatusVec.tail.map { case s =>
     s.valid && (s.bits.fromA || s.bits.fromC)
-  }).asUInt) + grantQueueCnt >= (mshrsAll-1).U
+  }).asUInt) + grantQueueCnt >= (grantBufSize - 1).U
   val noSpaceWaitSinkEForMSHRReq = PopCount(VecInit(io.pipeStatusVec.tail.map { case s =>
     s.valid && s.bits.fromA
-  }).asUInt) + PopCount(VecInit(inflightGrant.map(x => x.valid))) >= (mshrsAll - 1).U
+  }).asUInt) + PopCount(VecInit(inflightGrant.map(x => x.valid))) >= (grantBufInflightSize - 1).U
   // pftRespQueue also requires back pressure to ensure that it will not exceed capacity
   // Ideally, it should only block Prefetch from entering MainPipe
   // But since it is extremely rare that pftRespQueue of 10 would be full, we just block all Entrance here, simpler logic
