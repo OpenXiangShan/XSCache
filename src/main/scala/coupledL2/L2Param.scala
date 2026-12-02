@@ -18,7 +18,7 @@
 package xscache.coupledL2
 
 import chisel3._
-import chisel3.util.log2Ceil
+import chisel3.util.{isPow2, log2Ceil}
 import freechips.rocketchip.diplomacy.{AddressSet, BufferParams}
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.util._
@@ -146,6 +146,9 @@ case class L2Param(
   // Map each slice to the coherent L1 client it serves.
   sliceCoherentClientMap: Option[Seq[Int]] = None,
 
+  // Split each L2 slice into two pipelines selected by the local set LSB.
+  enableDualSetBankPipe: Boolean = false,
+
   // Enable sram test support
   hasMbist: Boolean = false,
   hasSramCtl: Boolean = false,
@@ -153,6 +156,12 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
+  if (enableDualSetBankPipe) {
+    require(dirSetSplit == 2 && dataSetSplit == 2, "Dual set-bank pipes require two directory and data set banks")
+    require(sets >= 2 && isPow2(sets), "Dual set-bank pipes require a power-of-two set count")
+    require(mshrs >= 6 && mshrs % 2 == 0, "Dual set-bank pipes require an even MSHR pool of at least six entries")
+  }
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
@@ -176,3 +185,5 @@ case object EdgeOutKey extends Field[TLEdgeOut]
 case object L2NBanksKey extends Field[Int]
 
 case object SliceIdKey extends Field[Int]
+
+private[coupledL2] case object SetBankIdKey extends Field[Option[Int]](None)
