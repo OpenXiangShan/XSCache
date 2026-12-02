@@ -132,7 +132,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   require(chiOpt.isDefined)
 
   val resetFinish = RegInit(false.B)
-  val resetIdx = RegInit((cacheParams.sets - 1).U)
+  val resetIdx = RegInit((localArraySets - 1).U)
   /* block reqs when reset */
   when (!resetFinish) {
     resetIdx := resetIdx - 1.U
@@ -603,7 +603,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.metaWReq.valid := !resetFinish || task_s3.valid && (
     metaW_valid_s3_a || metaW_valid_s3_b || metaW_valid_s3_c || metaW_valid_s3_mshr || metaW_valid_s3_cmo
   )
-  io.metaWReq.bits.set := Mux(resetFinish, req_s3.set, resetIdx)
+  io.metaWReq.bits.set := Mux(resetFinish, req_s3.set, fullSet(resetIdx))
   io.metaWReq.bits.wayOH := Mux(resetFinish, metaW_wayOH, Fill(cacheParams.ways, true.B))
   io.metaWReq.bits.wmeta := Mux(
     resetFinish,

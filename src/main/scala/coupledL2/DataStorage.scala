@@ -72,8 +72,11 @@ class DataStorage(implicit p: Parameters) extends L2Module {
     val wdata = Input(new DSBlock)
   })
 
-  private val bankedBlocks = blocks / dataSetSplit
+  private val bankedBlocks = localArraySets * cacheParams.ways / dataSetSplit
   private val currentReqFire = io.en && io.req.valid
+  if (setBankId.isDefined) {
+    assert(!currentReqFire || ownsSet(io.req.bits.set), "DataStorage request sent to the wrong set bank")
+  }
   private val currentReqBank = get_data_bank(io.req.bits.set)
   private val currentReqBankOH = UIntToOH(currentReqBank, dataSetSplit)
   private val readBankOH_s3 = Wire(UInt(dataSetSplit.W))
@@ -115,7 +118,8 @@ class DataStorage(implicit p: Parameters) extends L2Module {
   val bankReads = Wire(Vec(dataSetSplit, new DSECCBankBlock))
   val bankErrors = Wire(Vec(dataSetSplit, Bool()))
 
-  private def bankArrayIdx(req: DSRequest): UInt = Cat(req.way, req.set) >> dataSetBankBits
+  private val bankSelectBits = if (setBankId.isDefined) 1 else dataSetBankBits
+  private def bankArrayIdx(req: DSRequest): UInt = Cat(req.way, req.set) >> bankSelectBits
 
   arrays.zipWithIndex.foreach { case (array, i) =>
     val bankAccept = currentReqFire && currentReqBankOH(i)
