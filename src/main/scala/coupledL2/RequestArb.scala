@@ -41,6 +41,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     val sinkB    = Flipped(DecoupledIO(new TaskBundle))
     val sinkC    = Flipped(DecoupledIO(new TaskBundle))
     val mshrTask = Flipped(DecoupledIO(new TaskBundle))
+    val heldMSHR = Option.when(setBankId.isDefined)(Output(UInt(mshrsAll.W)))
 
     /* read/write directory */
     val dirRead_s1 = DecoupledIO(new DirRead())  // To directory, read meta/tag
@@ -61,6 +62,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     val status_s1 = Output(new PipeEntranceStatus) // set & tag of entrance status
     val status_vec = Vec(2, ValidIO(new PipeStatus))
     val status_vec_toTX = Vec(2, ValidIO(new PipeStatusWithCHI))
+    val txReqPending_s1 = Output(Bool())
 
     /* handle set conflict, capacity conflict */
     val fromMSHRCtl = Input(new BlockInfo())
@@ -79,7 +81,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
   /* ======== Reset ======== */
   val resetFinish = RegInit(false.B)
-  val resetIdx = RegInit((cacheParams.sets - 1).U)
+  val resetIdx = RegInit((localArraySets - 1).U)
   /* block reqs when reset */
   when(!resetFinish) {
     resetIdx := resetIdx - 1.U
@@ -93,6 +95,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
   val s1_cango  = Wire(Bool())
   val s2_ready  = Wire(Bool())
   val mshr_task_s1 = RegInit(0.U.asTypeOf(Valid(new TaskBundle())))
+  io.txReqPending_s1 := mshr_task_s1.valid && mshr_task_s1.bits.mshrTask && mshr_task_s1.bits.toTXREQ
 
   val s1_needs_replRead = mshr_task_s1.valid && mshr_task_s1.bits.fromA && mshr_task_s1.bits.replTask && (
     mshr_task_s1.bits.opcode === Grant ||
@@ -127,6 +130,10 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
   when (s0_fire) {
     mshr_task_s1.bits := io.mshrTask.bits
+  }
+  io.heldMSHR.foreach { held =>
+    val heldSlot = RegEnable(UIntToOH(io.mshrTask.bits.mshrId, mshrsAll), 0.U, s0_fire)
+    held := Mux(mshr_task_s1.valid, heldSlot, 0.U)
   }
 
 
@@ -190,8 +197,13 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.dirRead_s1.bits.replacerInfo.refill_prefetch := s1_needs_replRead && (mshr_task_s1.bits.opcode === HintAck && mshr_task_s1.bits.dsWen)
   io.dirRead_s1.bits.refill := s1_needs_replRead
   io.dirRead_s1.bits.mshrId := task_s1.bits.mshrId
-  io.dirRead_s1.bits.cmoAll := A_task.cmoAll
-  io.dirRead_s1.bits.cmoWay := A_task.way
+  if (localSetBankFlush) {
+    io.dirRead_s1.bits.cmoAll := !mshr_task_s1.valid && task_s1.bits.cmoAll
+    io.dirRead_s1.bits.cmoWay := task_s1.bits.way
+  } else {
+    io.dirRead_s1.bits.cmoAll := A_task.cmoAll
+    io.dirRead_s1.bits.cmoWay := A_task.way
+  }
 
   // block same-set A req
   io.s1Entrance.valid := mshr_task_s1.valid && s2_ready && mshr_task_s1.bits.metaWen || io.sinkC.fire || io.sinkB.fire
