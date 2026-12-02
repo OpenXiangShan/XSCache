@@ -20,6 +20,7 @@ package xscache.coupledL2
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
+import utility.ParallelPriorityMux
 import xscache.coupledL2.utils._
 
 class MSHRBufRead(implicit p: Parameters) extends L2Bundle {
@@ -37,10 +38,10 @@ class MSHRBufWrite(implicit p: Parameters) extends L2Bundle {
 }
 
 // MSHR Buffer is used when MSHR needs to save data, so each buffer entry corresponds to an MSHR
-class MSHRBuffer(wPorts: Int = 1)(implicit p: Parameters) extends L2Module {
+class MSHRBuffer(wPorts: Int = 1, rPorts: Int = 1)(implicit p: Parameters) extends L2Module {
   val io = IO(new Bundle() {
-    val r = Flipped(ValidIO(new MSHRBufRead))
-    val resp = new MSHRBufResp
+    val r = Flipped(Vec(rPorts, ValidIO(new MSHRBufRead)))
+    val resp = Vec(rPorts, new MSHRBufResp)
     val w = Vec(wPorts, Flipped(ValidIO(new MSHRBufWrite)))
   })
 
@@ -51,18 +52,21 @@ class MSHRBuffer(wPorts: Int = 1)(implicit p: Parameters) extends L2Module {
       val wens = VecInit(io.w.map(w => w.valid && w.bits.id === i.U)).asUInt
       assert(PopCount(wens) <= 2.U, "triple write to the same MSHR buffer entry")
 
-      val w_data = PriorityMux(wens, io.w.map(_.bits.data))
-      val w_beatSel = PriorityMux(wens, io.w.map(_.bits.beatMask))
+      val write = if (rPorts == 1) PriorityMux(wens, io.w.map(_.bits))
+        else ParallelPriorityMux(wens, io.w.map(_.bits))
       when(wens.orR) {
-        // block := w_data
-        block.zip(w_beatSel.asBools).zipWithIndex.foreach { case ((beat, sel), i) =>
-          when (sel) { beat := w_data.data((i+1) * beatBytes * 8 - 1, i * beatBytes * 8) }
+        block.zip(write.beatMask.asBools).zipWithIndex.foreach { case ((beat, sel), i) =>
+          when (sel) { beat := write.data.data((i+1) * beatBytes * 8 - 1, i * beatBytes * 8) }
         }
       }
   }
 
-  val rdata = buffer(io.r.bits.id).asUInt
-  io.resp.data.data := RegEnable(rdata, 0.U.asTypeOf(rdata), io.r.valid)
+  for ((read, response) <- io.r.zip(io.resp)) {
+    val slot = read.bits.id(log2Up(mshrsAll) - 1, 0)
+    val indexedData = buffer(slot).asUInt
+    val rdata = if (rPorts == 1) indexedData else Mux(read.bits.id < mshrsAll.U, indexedData, 0.U)
+    response.data.data := RegEnable(rdata, 0.U.asTypeOf(rdata), read.valid)
+  }
 }
 
 // may consider just choose an empty entry to insert
