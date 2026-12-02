@@ -71,6 +71,13 @@ class L2ReadCleanOpenLLCTop(cfg: L2Configuration)(implicit p: Parameters) extend
       BoringUtils.bore(t.vPipeREQ.w_rd_dn_data2), BoringUtils.bore(t.vPipeREQ.w_rd_dn_comp))
     tshrValid(i) := BoringUtils.bore(t.io.valid)
   }
+  val deferredCDP = Option.when(cfg.cdpObserveEnable)(IO(Output(Vec(nMSHR, new DeferredCDPProbe))))
+  deferredCDP.foreach { probes =>
+    slice.tshrs.zip(probes).foreach { case(t, out) => DeferredCDPProbe.connect(out, t) }
+  }
+  val deferredCaptured = Option.when(cfg.cdpStubEnable)(
+    IO(Output(chiselTypeOf(module.cdp.get.io.capturedHalf.get))))
+  deferredCaptured.foreach(_ := BoringUtils.bore(module.cdp.get.io.capturedHalf.get))
 }
 
 object TestL2ReadCleanOpenLLC extends App with ChiselSim {
@@ -90,9 +97,14 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
   val stressDataMask = if(stressSeed.isEmpty)BigInt(0) else BigInt(256,stressRandom)
   println(s"READCLEAN_STRESS_CONFIG seed=$stressSeed reuseCycles=$stressReuseCycles victimPeerSpacing=$stressVictimSpacing snoopGap=$stressSnoopGap ackDelay=$stressAckDelay readyPhase=$stressReadyPhase dataMask=0x${stressDataMask.toString(16)}")
   val remaining = args.find(_.startsWith("--remaining=")).map(_.drop(12))
+  val deferredCDP = remaining.contains("cdp-deferred")
+  val cdpTiming = args.find(_.startsWith("--cdp-timing=")).map(_.drop(13)).getOrElse("between")
+  require(Set("between", "fill", "resident-edge", "complete", "resident", "control")(cdpTiming))
+  if (deferredCDP) sys.props("oceanus.phase1a.ports") = "true"
   val splitOrder = args.find(_.startsWith("--split-order=")).map(_.drop(14)).getOrElse("rsp-first")
   require(Set("rsp-first","rsp-middle","rsp-last")(splitOrder))
-  val cfg = new L2Configuration(0, true, Seq(0), pfRecvEnable = true)
+  val cfg = new L2Configuration(0, true, Seq(0), pfRecvEnable = true,
+    pfTlbEnable = deferredCDP, pfTrainEnable = deferredCDP, cdpStubEnable = deferredCDP)
   val params = new Config((_,_,_) => {
     case L2ParamsKey => L2Params(mshrSize=8, ways=4, sets=32, replacement="plru", prefetchBufferEntries=2)
     case xscache.openLLC.OpenLLCParamKey => ReadCleanTestConfig(rns)(xscache.openLLC.OpenLLCParamKey).copy(
@@ -203,6 +215,15 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     val singleRNPending=mutable.Map.empty[(BigInt,BigInt),CapacityVictim]
     var singleRNCapacityCheck=false
     var singleRNProtected:Option[(BigInt,BigInt,BigInt)]=None
+    // These observations characterize the existing RTL, including a stale scan.
+    // They do not assert that an invalidated scan is correct or fixed.
+    val cdpFullCycles=mutable.ArrayBuffer.empty[Int]
+    val cdpSnoopCycles=mutable.ArrayBuffer.empty[Int]
+    val cdpResidentAtSnoop=mutable.ArrayBuffer.empty[Boolean]
+    val cdpScans=mutable.ArrayBuffer.empty[(Int,BigInt,BigInt,BigInt,BigInt)]
+    val cdpCaptured=mutable.ArrayBuffer.empty[(Int,BigInt,BigInt,BigInt)]
+    val cdpLastState=mutable.Map.empty[Int,String]
+    var cdpDeferredCycles=0
     def tick():Unit={
       assert(cycle<250000,s"watchdog case=$currentCase")
       up.clearResponses();dn.clearResponses()
@@ -280,7 +301,11 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           println(s"SPLIT_LINK_RSP cycle=$cycle txn=${d.txn} resp=${d.resp} db=${d.db} home=${d.src}")
         }
       }
-      if(l2SnpQ.nonEmpty && cycle>=snoopReleaseCycle && dn.canDriveRxSnp) {
+      val releaseCDPSnoop = !deferredCDP || cdpTiming == "between" ||
+        (cdpTiming == "fill" && seenFirst >= 0 && cycle >= seenFirst + extraBeatGap + 1) ||
+        (cdpTiming == "resident-edge" && seenFirst >= 0 && cycle >= seenFirst + extraBeatGap + 2) ||
+        (cdpTiming == "complete" && lastCount > 0) || (cdpTiming == "resident" && stores.nonEmpty)
+      if(l2SnpQ.nonEmpty && cycle>=snoopReleaseCycle && dn.canDriveRxSnp && releaseCDPSnoop) {
         val s=l2SnpQ.dequeue();val f=dut.io.chi.rxsnp.flit
         if(sameCyclePA.nonEmpty)println(s"PF_SAMECYCLE_LINK_SNP cycle=$cycle op=${s.op} pa=0x${(s.addr<<3).toString(16)}")
         f.poke(0.U.asTypeOf(f));dut.io.chi.rxsnp.flitv.poke(true.B);dut.io.chi.rxsnp.flitpend.poke(true.B)
@@ -528,6 +553,43 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       if(b(dut.stores.valid)) {
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
+        if(deferredCDP)println(s"CDP_DEFERRED_FILL cycle=$cycle snoopedInvalidation=${b(x.snoopedInvalidation)} dropped=${b(dut.drop)}")
+      }
+      if(deferredCDP) {
+        val resident=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(currentPA>>6)}
+        val snp=dut.pfAcceptedSnoop
+        if(b(snp.valid) && (n(snp.bits.Addr.get)>>3)==(currentPA>>6)) {
+          assert(n(snp.bits.Opcode.get)==7,"deferred fixture expects genuine SnpUnique")
+          cdpSnoopCycles+=cycle;cdpResidentAtSnoop+=resident
+          println(s"CDP_DEFERRED_INVALIDATE cycle=$cycle pa=0x${currentPA.toString(16)} op=7 residentBeforeEdge=$resident")
+        }
+        dut.deferredCDP.get.zipWithIndex.foreach {case(p,i)=>
+          val scan=dut.scans(i)
+          val state=s"activePrefetch=${b(p.activePrefetch)} cdpBufferValid=${b(p.cdpBufferValid)} cdpPending=${b(p.cdpPending)} cdpRetiringScan=${b(p.cdpRetiringScan)} cdpFull=${b(p.cdpFull)} cdpHasContext=${b(p.cdpHasContext)} cdpPrefetchScan=${b(p.cdpPrefetchScan)} cdpDataValid=${b(scan.valid)} dealloc=${b(p.dealloc)} resident=$resident"
+          if(b(dut.tshrValid(i)) && cdpLastState.get(i)!=Some(state)) {
+            println(s"CDP_DEFERRED_STATE cycle=$cycle tshr=$i $state contextPA=0x${n(p.context.paddr).toString(16)} source=${n(p.context.pfSource)} depth=${n(p.context.pfDepth)}")
+            cdpLastState(i)=state
+          }
+          if(b(dut.last(i)))cdpFullCycles+=cycle
+          if(b(p.cdpBufferValid)&&b(p.cdpPending)&&b(p.activePrefetch)) {
+            assert(!b(scan.valid),"activePrefetch must defer its CDP prefetch scan")
+            cdpDeferredCycles+=1
+          }
+          if(b(scan.valid)) {
+            val s=scan.bits
+            cdpScans+=((cycle,n(s.paddr),n(s.data),n(s.pfSource),n(s.pfDepth)))
+            assert(n(s.paddr)==currentPA && n(s.data)==(currentExpected(0)|(currentExpected(1)<<256)))
+            assert(n(s.pfSource)==L2PfSource.CDP && n(s.pfDepth)==0 && !b(s.isHit) && n(s.eventType)==L2CDPEvent.Refill)
+            println(s"CDP_DEFERRED_SCAN cycle=$cycle tshr=$i $state pa=0x${n(s.paddr).toString(16)} source=${n(s.pfSource)} depth=${n(s.pfDepth)} isHit=${b(s.isHit)} eventType=${n(s.eventType)} data=0x${n(s.data).toString(16)}")
+          }
+        }
+        val cap=dut.deferredCaptured.get
+        if(b(cap.valid)) {
+          val s=cap.bits
+          cdpCaptured+=((cycle,n(s.data),n(s.pfSource),n(s.pfDepth)))
+          assert(n(s.pfSource)==L2PfSource.CDP && n(s.pfDepth)==0 && !b(s.isHit))
+          println(s"CDP_DEFERRED_CAPTURED_HALF cycle=$cycle source=${n(s.pfSource)} depth=${n(s.pfDepth)} isHit=${b(s.isHit)} slice=${n(s.slice)} data=0x${n(s.data).toString(16)}")
+        }
       }
       sameCyclePA.foreach { pa =>
         val snp=dut.pfAcceptedSnoop
@@ -680,6 +742,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       println(s"L2_LLC_CASE_PASS name=$name rns=$rns resp=$resp PD=0 bytes=64 memReads=${memReads-m0} memWrites=${memWrites-w0} snoops=${snps-s0} last=${lastCount-last0} compAck=${compAcks-a0} PF_AND_DS_READBACK=$doReadBack drained=true")
     }
     ReadCleanTestConfig.zero(dut.hn);up.initInputs();dn.initInputs()
+    dut.holdIssue.foreach(_.poke(false.B))
     dut.io.pfRecv.get.poke(0.U.asTypeOf(dut.io.pfRecv.get));dut.log.dump.poke(false.B);dut.log.clean.poke(false.B)
     dut.hn.rn.rx.rsp.ready.poke(true.B);dut.hn.rn.rx.snp.ready.poke(true.B)
     dut.hn.sn.tx.req.ready.poke(true.B);dut.hn.sn.tx.dat.ready.poke(true.B)
@@ -690,6 +753,41 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     if(remaining.nonEmpty) {
       require(rns==3 || (remaining.contains("split-dynamic")&&rns==1) || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
       remaining.get match {
+        case "cdp-deferred" =>
+          val a=BigInt(0xc180);val data=clean(a);memory(a)=data
+          currentCase=s"cdp-deferred-$cdpTiming"
+          currentPA=a;currentExpected=data;currentExpectedResp=2;expectedByPA(a)=(data,2)
+          ackDelay=0;extraBeatGap=160;stallUntil=cycle+40
+          val out0=setupDat.size;var peerID=BigInt(-1)
+          if(cdpTiming!="control")concurrentAtFirst=Some(()=>{
+            setupTxn+=1;peerID=setupTxn;autoAckTxn=Some(peerID)
+            reqQ.enqueue(Req(7,a,peerID,1,true))
+          })
+          val recv=dut.io.pfRecv.get
+          recv.addr_valid.poke(true.B);recv.pf_en.poke(true.B);recv.addr.poke(a.U)
+          recv.pf_source.poke(MemReqSource.Prefetch2L2CDP.id.U);tick();recv.addr_valid.poke(false.B)
+          waitFor(seenSecond>=0 && (cdpTiming=="control" || setupDat.size==out0+2));drain()
+          assert(l2Reqs==1 && lastCount==1 && compAcks==1 && memWrites==0)
+          assert(cdpFullCycles.size==1 && cdpDeferredCycles>0,"fixture did not observe complete data deferred by activePrefetch")
+          assert(cdpScans.size==1,"expected exactly one observed CDP scan from the existing RTL")
+          assert(cdpCaptured.map(_._2).toSeq==data,"actual capturedHalf must consume both original halves in order")
+          val resident=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(a>>6)}
+          if(cdpTiming!="control") {
+            val out=setupDat.drop(out0).toSeq
+            assert(out.map(_.txn)==Seq(peerID,peerID) && out.map(_.id)==Seq(0,2) && out.map(_.data)==data && out.forall(_.resp==2))
+            assert(cdpSnoopCycles.size==1 && !resident,"SnpUnique must remove/prevent the PF copy")
+            assert(snoopEvents.size==1 && forwardedAck<snoopEvents.head._1,
+              "real HN must receive CompAck before issuing its snoop")
+            if(cdpTiming=="between")assert(cdpSnoopCycles.head<cdpFullCycles.head)
+            if(cdpTiming=="fill")assert(cdpFullCycles.head<cdpSnoopCycles.head && cdpSnoopCycles.head<cdpScans.head._1,
+              "fill timing must accept invalidation after complete data but before deferred scan")
+            if(cdpTiming=="resident-edge")assert(cdpResidentAtSnoop==Seq(true) && cdpSnoopCycles.head==cdpScans.head._1,
+              "resident-edge timing must overlap accepted invalidation and deferred scan")
+            if(cdpTiming=="resident")assert(cdpResidentAtSnoop==Seq(true),"resident timing did not invalidate an installed PF line")
+          } else assert(resident && cdpSnoopCycles.isEmpty)
+          val afterInvalidation=cdpSnoopCycles.headOption.exists(_<cdpScans.head._1)
+          val capturedAfter=cdpCaptured.count(x=>cdpSnoopCycles.headOption.exists(_<x._1))
+          println(s"CDP_DEFERRED_CHARACTERIZED timing=$cdpTiming first=$seenFirst second=$seenSecond full=${cdpFullCycles.toSeq} compAck=$forwardedAck hnSnoop=${snoopEvents.map(_._1).toSeq} acceptedSnoop=${cdpSnoopCycles.toSeq} residentBeforeSnoop=${cdpResidentAtSnoop.toSeq} deferredCycles=$cdpDeferredCycles scanCycles=${cdpScans.map(_._1).toSeq} capturedCycles=${cdpCaptured.map(_._1).toSeq} finalScanAfterInvalidation=$afterInvalidation capturedAfterInvalidation=$capturedAfter oldDataAndContext=true finalPFResident=$resident actualCapturedHalf=true productionFix=false overallValidationPassed=false")
         case "split-dynamic" =>
           for(isDirty<-Seq(false,true)){
             val a=BigInt(if(isDirty)0xb180 else 0xb100);memory(a)=clean(a)
