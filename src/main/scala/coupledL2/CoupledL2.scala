@@ -95,7 +95,7 @@ trait HasCoupledL2Parameters {
   def enableTagSRAMSplit = encTagBankBits % (tagSRAMSplit / tagBankSplit) == 0
   def eccTagBankBits = encTagBankBits - tagBankBits
   def enableDataECC = cacheParams.enableDataECC
-  def dataSetSplit = cacheParams.dataSetSplit
+  def dataSetSplit = if (setBankId.isDefined) 1 else cacheParams.dataSetSplit
   def dataSetBankBits = log2Ceil(dataSetSplit)
   def dataBankSplit = 4
   def dataSRAMSplit = 4
@@ -130,6 +130,27 @@ trait HasCoupledL2Parameters {
   def edgeIn = p(EdgeInKey)
   def edgeOut = p(EdgeOutKey)
   def bankBits = p(BankBitsKey)
+  private[coupledL2] def setBankId = p(SetBankIdKey)
+  private[coupledL2] def setBankPipeCount = if (cacheParams.enableDualSetBankPipe) 2 else 1
+  private[coupledL2] def pipelineCount = (1 << bankBits) * setBankPipeCount
+  private[coupledL2] def localSetBankFlush = setBankId.isDefined && cacheParams.enableL2Flush
+  def mshrsAll = cacheParams.mshrs
+  private[coupledL2] def pipeQueueEntries = if (setBankId.isDefined) mshrsAll / setBankPipeCount else mshrsAll
+  private[coupledL2] def localArraySets = if (setBankId.isDefined) cacheParams.sets / 2 else cacheParams.sets
+  private[coupledL2] def setPipeBank(set: UInt): Bool =
+    if (cacheParams.enableDualSetBankPipe) set(0) else false.B
+  private[coupledL2] def requireLocalSetBank(): Unit = setBankId.foreach { bank =>
+    require(cacheParams.enableDualSetBankPipe && (bank == 0 || bank == 1),
+      "A local set bank requires dual set-bank pipes and bank index 0 or 1")
+  }
+  private[coupledL2] def ownsSet(set: UInt): Bool =
+    setBankId.map(bank => setPipeBank(set) === (bank == 1).B).getOrElse(true.B)
+  private[coupledL2] def arrayRow(set: UInt): UInt =
+    if (setBankId.isEmpty) set else if (setBits == 1) 0.U(1.W) else set(setBits - 1, 1)
+  private[coupledL2] def fullSet(row: UInt): UInt = setBankId match {
+    case None => row
+    case Some(bank) => if (setBits == 1) bank.U(1.W) else Cat(row(setBits - 2, 0), bank.U(1.W))
+  }
 
   def allProbeClients = edgeIn.client.clients
     .filter(c => c.supports.probe && c.visibility.nonEmpty)
@@ -169,15 +190,14 @@ trait HasCoupledL2Parameters {
 
   def hartIdLen: Int = p(MaxHartIdBits)
 
-  def mshrsAll = cacheParams.mshrs
   def idsAll = 256// ids of L2 //TODO: Paramterize like this: max(mshrsAll * 2, sourceIdAll * 2)
   def mshrBits = log2Up(idsAll)
   // id of 0XXXX refers to mshrId
   // id of 1XXXX refers to reqs that do not enter mshr
   // require(isPow2(idsAll))
 
-  def grantBufSize = mshrsAll
-  def grantBufInflightSize = mshrsAll //TODO: lack or excessive? !! WARNING
+  def grantBufSize = pipeQueueEntries
+  def grantBufInflightSize = grantBufSize //TODO: lack or excessive? !! WARNING
 
   // width params with bank idx (used in prefetcher / ctrl unit)
   def fullAddressBits = edgeIn.bundle.addressBits
