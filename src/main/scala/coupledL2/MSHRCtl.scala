@@ -29,62 +29,43 @@ import xscache.coupledL2._
 import xscache.coupledL2.utils._
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes}
 
-class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
+private[coupledL2] class MSHRPipeIO(laneCount: Int)(implicit p: Parameters) extends L2Bundle {
+  val toReqArb = Output(new BlockInfo)
+  val pipeStatusVec = Option.when(laneCount == 1)(Flipped(Vec(2, ValidIO(new PipeStatus))))
+  val reserveS1 = Option.when(laneCount == 2)(Input(Bool()))
+  val heldMSHR = Option.when(laneCount == 2)(Input(UInt(mshrsAll.W)))
+  val pfThrottle = Output(Bool())
+  val alloc = Flipped(ValidIO(new MSHRRequest))
+  val allocPtr = Output(UInt(mshrBits.W))
+  val mshrTask = DecoupledIO(new TaskBundle)
+  val toTXREQ = DecoupledIO(new CHIREQ)
+  val toTXRSP = DecoupledIO(new CHIRSP)
+  val toSourceB = DecoupledIO(new TLBundleB(edgeIn.bundle))
+  val grantStatus = Input(Vec(mshrsAll / laneCount, new GrantStatus))
+  val sinkC = Input(new RespBundle)
+  val releaseBufWriteId = Output(UInt(mshrBits.W))
+  val nestedwb = Input(new NestedWriteback)
+  val nestedwbDataId = ValidIO(UInt(mshrBits.W))
+  val msInfo = Vec(mshrsAll, ValidIO(new MSHRInfo))
+  val aMergeTask = Flipped(ValidIO(new AMergeTask))
+  val replResp = Flipped(ValidIO(new ReplacerResult))
+  val dataRefill = prefetchOpt.map(_ => ValidIO(new DemandRefillBundle))
+  val busContention = prefetchOpt.map(_ => ValidIO(new BusContentionBundle))
+}
+
+private[coupledL2] class MSHRCtl(laneCount: Int = 1)(implicit p: Parameters)
+  extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
+  require(laneCount == 1 || laneCount == 2 && setBankPipeCount == 2)
   val io = IO(new Bundle() {
-    /* interact with req arb */
-    val fromReqArb = Input(new Bundle() {
-      val status_s1 = new PipeEntranceStatus()
-    })
-    val toReqArb = Output(new BlockInfo())
-
-    /* interact with mainpipe */
-    val fromMainPipe = new Bundle() {
-      val mshr_alloc_s3 = Flipped(ValidIO(new MSHRRequest()))
-    }
-    val toMainPipe = new Bundle() {
-      val mshr_alloc_ptr = Output(UInt(mshrBits.W))
-    }
-
-    /* to request arbiter */
-    // val mshrFull = Output(Bool())
-    val mshrTask = DecoupledIO(new TaskBundle())
-
-    /* status of s2 and s3 */
-    val pipeStatusVec = Flipped(Vec(2, ValidIO(new PipeStatus)))
-
-    /* send reqs */
-    val toTXREQ = DecoupledIO(new CHIREQ())
-    val toTXRSP = DecoupledIO(new CHIRSP()) // TODO: unify with main pipe, which should be TaskBundle
-    val toSourceB = DecoupledIO(new TLBundleB(edgeIn.bundle))
-
-    /* to block sourceB from sending same-addr probe until GrantAck received */
-    val grantStatus = Input(Vec(grantBufInflightSize, new GrantStatus()))
-
-    /* receive resps */
+    val lanes = Vec(laneCount, new MSHRPipeIO(laneCount))
     val resps = Input(new Bundle() {
-      val sinkC = new RespBundle()  //probeAck from core
       val rxrsp = new RespBundle()  //releaseAck(CompDBID) from CHI
       val rxdat = new RespBundle()  //AcquireBlock(CompData) from CHI
     })
 
-    val releaseBufWriteId = Output(UInt(mshrBits.W))
-
-    /* nested writeback */
-    val nestedwb = Input(new NestedWriteback)
-    val nestedwbDataId = Output(ValidIO(UInt(mshrBits.W)))
-
-    /* MSHR info to Sinks */
-    val msInfo = Vec(mshrsAll, ValidIO(new MSHRInfo()))
-    val aMergeTask = Flipped(ValidIO(new AMergeTask))
-
-    /* refill read replacer result */
-    val replResp = Flipped(ValidIO(new ReplacerResult))
-
     /* for TopDown Monitor */
     val msStatus = topDownOpt.map(_ => Vec(mshrsAll, ValidIO(new MSHRStatus)))
     val msAlloc = topDownOpt.map(_ => Vec(mshrsAll, ValidIO(new MSHRAllocStatus)))
-    val dataRefill = prefetchOpt.map(_ => ValidIO(new DemandRefillBundle))
-    val busContention = prefetchOpt.map(_ => ValidIO(new BusContentionBundle))
 
     /* to Slice Top for pCrd info.*/
     val pCrd = Vec(mshrsAll, new PCrdQueryBundle)
@@ -106,13 +87,40 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   }
 
   val mshrs = Seq.fill(mshrsAll) { Module(new MSHR()) }
-  val mshrValids = VecInit(mshrs.map(m => m.io.status.valid))
-  val pipeReqCount = PopCount(Cat(io.pipeStatusVec.map(_.valid))) // TODO: consider add !mshrTask to optimize
-  val mshrCount = PopCount(Cat(mshrs.map(_.io.status.valid)))
-  val mshrFull = pipeReqCount + mshrCount >= mshrsAll.U
-  val a_mshrFull = pipeReqCount + mshrCount >= (mshrsAll-1).U // the last idle mshr should not be allocated for channel A req
-  val mshrSelector = Module(new MSHRSelector())
-  val selectedMSHROH = mshrSelector.io.out.bits
+  val active = VecInit(mshrs.map(_.io.status.valid))
+  val owner = mshrs.map(mshr => setPipeBank(mshr.io.status.bits.set))
+  def belongsTo(slot: Int, lane: Int): Bool = if (laneCount == 1) true.B else owner(slot) === (lane == 1).B
+  val selected = if (laneCount == 2) {
+    val allocator = Module(new SharedMSHRAllocator(mshrsAll))
+    allocator.io.occupied := active.asUInt | io.lanes(0).heldMSHR.get | io.lanes(1).heldMSHR.get
+    for ((pipe, lane) <- io.lanes.zipWithIndex) {
+      allocator.io.reserveS1(lane) := pipe.reserveS1.get
+      pipe.toReqArb.blockA_s1 := allocator.io.blockA(lane)
+      pipe.toReqArb.blockB_s1 := allocator.io.blockB(lane)
+      pipe.pfThrottle := allocator.io.blockPrefetch
+    }
+    allocator.io.slotS3.toSeq
+  } else {
+    val pipe = io.lanes.head
+    val pipeValids = pipe.pipeStatusVec.get.map(_.valid)
+    val used = PopCount(pipeValids) + PopCount(active)
+    pipe.toReqArb.blockA_s1 := used >= (mshrsAll - 1).U
+    pipe.toReqArb.blockB_s1 := used >= mshrsAll.U
+    pipe.pfThrottle := RegNext(PopCount(pipeValids ++ active) >= (mshrsAll - 3).U)
+    val selector = Module(new MSHRSelector())
+    selector.io.idle := active.map(!_.asBool)
+    Seq(selector.io.out.bits)
+  }
+  for ((pipe, lane) <- io.lanes.zipWithIndex) {
+    pipe.toReqArb.blockC_s1 := false.B
+    pipe.toReqArb.blockG_s1 := false.B
+    pipe.allocPtr := OHToUInt(selected(lane))
+    if (laneCount == 2) {
+      assert(!pipe.alloc.valid || selected(lane).orR, "MSHR allocation without a reservation")
+      assert(!pipe.alloc.valid || setPipeBank(pipe.alloc.bits.task.set) === (lane == 1).B,
+        "MSHR allocated by the wrong set bank")
+    }
+  }
 
   io.l2Miss := Cat(mshrs.map { m =>
     m.io.status.valid && m.io.status.bits.channel(0) && (
@@ -120,26 +128,34 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
       m.io.status.bits.reqSource === MemReqSource.CPUStoreData.id.U
     )
   }).orR
-  mshrSelector.io.idle := mshrs.map(m => !m.io.status.valid)
-  io.toMainPipe.mshr_alloc_ptr := OHToUInt(selectedMSHROH)
-
   /* SinkC(release) search MSHR with PA */
-  val resp_sinkC_match_vec = mshrs.map { mshr =>
+  val sinkCTags = mshrs.map { mshr =>
     val status = mshr.io.status.bits
-    val tag = Mux(status.needsRepl, status.metaTag, status.reqTag)
-    mshr.io.status.valid && status.w_c_resp && io.resps.sinkC.set === status.set && io.resps.sinkC.tag === tag
+    Mux(status.needsRepl, status.metaTag, status.reqTag)
+  }
+  val sinkCMatches = io.lanes.map { pipe =>
+    mshrs.zip(sinkCTags).map { case (mshr, tag) =>
+      val status = mshr.io.status.bits
+      mshr.io.status.valid && status.w_c_resp && pipe.sinkC.set === status.set && pipe.sinkC.tag === tag
+    }
   }
 
   /* Port connection of MSHR entry */
   mshrs.zipWithIndex.foreach {
     case (m, i) =>
-      m.io.id := i.U
-      m.io.alloc.valid := selectedMSHROH(i) && io.fromMainPipe.mshr_alloc_s3.valid
-      m.io.alloc.bits := io.fromMainPipe.mshr_alloc_s3.bits
-      m.io.alloc.bits.task.isKeyword.foreach(_:= io.fromMainPipe.mshr_alloc_s3.bits.task.isKeyword.getOrElse(false.B))
+      def forOwner[T <: Data](port: MSHRPipeIO => T): T =
+        if (laneCount == 1) port(io.lanes.head) else Mux(owner(i), port(io.lanes(1)), port(io.lanes(0)))
 
-      m.io.resps.sinkC.valid := io.resps.sinkC.valid && resp_sinkC_match_vec(i)
-      m.io.resps.sinkC.bits := io.resps.sinkC.respInfo
+      m.io.id := i.U
+      val allocations = io.lanes.zip(selected).map { case (pipe, slots) => slots(i) && pipe.alloc.valid }
+      m.io.alloc.valid := Cat(allocations).orR
+      m.io.alloc.bits := (if (laneCount == 1) io.lanes.head.alloc.bits
+        else Mux(selected(0)(i), io.lanes(0).alloc.bits, io.lanes(1).alloc.bits))
+
+      m.io.resps.sinkC.valid := Cat(io.lanes.zip(sinkCMatches).map { case (pipe, matches) =>
+        pipe.sinkC.valid && matches(i)
+      }).orR
+      m.io.resps.sinkC.bits := forOwner(_.sinkC.respInfo)
 
       m.io.resps.rxdat.valid := m.io.status.valid && io.resps.rxdat.valid && io.resps.rxdat.mshrId === i.U
       m.io.resps.rxdat.bits := io.resps.rxdat.respInfo
@@ -147,80 +163,95 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
       m.io.resps.rxrsp.valid := m.io.status.valid && io.resps.rxrsp.valid/* && !isPCrdGrant*/ && (io.resps.rxrsp.mshrId === i.U)
       m.io.resps.rxrsp.bits := io.resps.rxrsp.respInfo
 
-      m.io.replResp.valid := io.replResp.valid && io.replResp.bits.mshrId === i.U
-      m.io.replResp.bits := io.replResp.bits
+      m.io.replResp.valid := Cat(io.lanes.zipWithIndex.map { case (pipe, lane) =>
+        belongsTo(i, lane) && pipe.replResp.valid && pipe.replResp.bits.mshrId === i.U
+      }).orR
+      m.io.replResp.bits := forOwner(_.replResp.bits)
 
-      io.msInfo(i) := m.io.msInfo
-      m.io.nestedwb := io.nestedwb
-      m.io.aMergeTask.valid := io.aMergeTask.valid && io.aMergeTask.bits.idOH(i)
-      m.io.aMergeTask.bits := io.aMergeTask.bits.task
+      for ((pipe, lane) <- io.lanes.zipWithIndex) {
+        pipe.msInfo(i).valid := m.io.msInfo.valid && belongsTo(i, lane)
+        pipe.msInfo(i).bits := m.io.msInfo.bits
+      }
+      m.io.nestedwb := forOwner(_.nestedwb)
+      m.io.aMergeTask.valid := Cat(io.lanes.map(pipe => pipe.aMergeTask.valid && pipe.aMergeTask.bits.idOH(i))).orR
+      m.io.aMergeTask.bits := forOwner(_.aMergeTask.bits.task)
 
       io.pCrd(i) <> m.io.pCrd
   }
 
-  /* Reserve 1 entry for SinkB */
-  io.toReqArb.blockC_s1 := false.B
-  io.toReqArb.blockB_s1 := mshrFull   // conflict logic in SinkB
-  io.toReqArb.blockA_s1 := a_mshrFull // conflict logic in ReqBuf
-  io.toReqArb.blockG_s1 := false.B
+  private def arbitrate[T <: Bundle](inputs: Seq[DecoupledIO[T]], outputs: Seq[DecoupledIO[T]], name: String): Unit = {
+    val arbiters = outputs.zipWithIndex.map { case (output, lane) =>
+      val requests = inputs.zipWithIndex.map { case (input, slot) =>
+        val request = Wire(chiselTypeOf(input))
+        request.valid := input.valid && belongsTo(slot, lane)
+        request.bits := input.bits
+        request
+      }
+      val arbName = if (laneCount == 1) name else s"${name}_$lane"
+      val arb = twoLevelArb(requests, output, Some(arbName))
+      ArbPerf(arb, s"${arbName}_arb")
+      arb
+    }
+    for ((input, slot) <- inputs.zipWithIndex) {
+      input.ready := Cat(arbiters.map(_.io.in(slot).ready)).orR
+    }
+  }
 
-   /* Acquire downwards to TXREQ*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq")), "txreq_arb")
+  val sourceBs = io.lanes.zipWithIndex.map { case (pipe, lane) =>
+    val params = if (laneCount == 1) p else p.alterPartial { case SetBankIdKey => Some(lane) }
+    val sourceB = Module(new SourceB()(params))
+    sourceB.io.grantStatus := pipe.grantStatus
+    pipe.toSourceB <> sourceB.io.sourceB
+    sourceB
+  }
+  arbitrate(mshrs.map(_.io.tasks.txreq), io.lanes.map(_.toTXREQ), "txreq")
+  arbitrate(mshrs.map(_.io.tasks.txrsp), io.lanes.map(_.toTXRSP), "txrsp")
+  arbitrate(mshrs.map(_.io.tasks.source_b), sourceBs.map(_.io.task), "source_b")
+  arbitrate(mshrs.map(_.io.tasks.mainpipe), io.lanes.map(_.mshrTask), "mshr_task")
 
-  /* Response downwards to TXRSP*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txrsp), io.toTXRSP, Some("txrsp")), "txrsp_arb")
-
-  /* Probe upwards */
-  val sourceB = Module(new SourceB())
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.source_b), sourceB.io.task, Some("source_b")), "source_b_arb")
-  sourceB.io.grantStatus := io.grantStatus
-  io.toSourceB <> sourceB.io.sourceB
-
-  /* Arbitrate MSHR task to RequestArbiter */
-  val mshrTask = Wire(Decoupled(new TaskBundle()))
-  val mshrTaskArb = twoLevelArb(mshrs.map(_.io.tasks.mainpipe), mshrTask, Some("mshr_task"))
-  ArbPerf(mshrTaskArb, "mshr_task_arb")
-  io.mshrTask <> mshrTask
-  io.mshrTask.bits.mshrId := mshrTaskArb.io.chosen
-  assert(Mux(io.mshrTask.fire, io.mshrTask.bits.mshrId === mshrTask.bits.mshrId, true.B), "mshrId should be consistent")
-
-  /* releaseBuf link to MSHR id */ 
-  io.releaseBufWriteId := ParallelPriorityMux(resp_sinkC_match_vec, (0 until mshrsAll).map(i => i.U))
-
-  /* Nest writeback check */
-  io.nestedwbDataId.valid := Cat(mshrs.map(_.io.nestedwbData)).orR
-  io.nestedwbDataId.bits := ParallelPriorityMux(mshrs.zipWithIndex.map {
-    case (mshr, i) => (mshr.io.nestedwbData, i.U)
-  })
-  assert(RegNext(PopCount(mshrs.map(_.io.nestedwbData)) <= 1.U), "should only be one nestedwbData")
+  for ((pipe, lane) <- io.lanes.zipWithIndex) {
+    val sinkCMatch = sinkCMatches(lane)
+    pipe.releaseBufWriteId := (if (laneCount == 1)
+      ParallelPriorityMux(sinkCMatch, mshrs.indices.map(_.U)) else OHToUInt(VecInit(sinkCMatch)))
+    if (laneCount == 2) {
+      assert(!pipe.sinkC.valid || PopCount(sinkCMatch) <= 1.U, "Multiple MSHRs matched one SinkC response")
+    }
+    val nestedMatches = mshrs.zipWithIndex.map { case (mshr, slot) =>
+      mshr.io.nestedwbData && belongsTo(slot, lane)
+    }
+    pipe.nestedwbDataId.valid := Cat(nestedMatches).orR
+    pipe.nestedwbDataId.bits := ParallelPriorityMux(nestedMatches, mshrs.indices.map(_.U))
+    assert(RegNext(PopCount(nestedMatches) <= 1.U), "should only be one nestedwbData per pipe")
+  }
 
 
   /* Status for prefetch controller and topDown monitor */
   prefetchOpt.foreach { _ =>
-    io.dataRefill.get.valid := mshrs.map(_.io.dataRefill.valid).reduce(_ || _)
-    io.dataRefill.get.bits := ParallelPriorityMux(mshrs.map(_.io.dataRefill.valid).zip(mshrs.map(_.io.dataRefill.bits)))
+    val dataRefill = Wire(ValidIO(new DemandRefillBundle))
+    dataRefill.valid := mshrs.map(_.io.dataRefill.valid).reduce(_ || _)
+    dataRefill.bits := ParallelPriorityMux(mshrs.map(_.io.dataRefill.valid).zip(mshrs.map(_.io.dataRefill.bits)))
 
     val mshrReqAddr = mshrs.map(m => Cat(m.io.status.bits.reqTag, m.io.status.bits.set, 0.U(offsetBits.W)))
     val mshrInFlightDemand = mshrs.map { m =>
       m.io.status.valid && !m.io.status.bits.will_free && m.io.status.bits.is_miss && !m.io.status.bits.is_prefetch
     }
-    val delayHitVec = Wire(Vec(mshrsAll, Bool()))
-    val busHitVec = Wire(Vec(mshrsAll, Bool()))
-    val bankHitVec = Wire(Vec(mshrsAll, Bool()))
-    val pfRefillReturn = io.dataRefill.get.valid && io.dataRefill.get.bits.isPrefetch
-    for (i <- 0 until mshrsAll) {
-      val pfAddr = io.dataRefill.get.bits.addr
-      delayHitVec(i) := pfRefillReturn && mshrInFlightDemand(i)
-      busHitVec(i) := pfRefillReturn && mshrInFlightDemand(i) &&
-        getDramChannel(mshrReqAddr(i)) === getDramChannel(pfAddr)
-      bankHitVec(i) := pfRefillReturn && mshrInFlightDemand(i) &&
-        getDramBank(mshrReqAddr(i)) === getDramBank(pfAddr)
+    for ((pipe, lane) <- io.lanes.zipWithIndex) {
+      val pfAddr = dataRefill.bits.addr
+      pipe.dataRefill.get.bits := dataRefill.bits
+      pipe.dataRefill.get.valid := dataRefill.valid && (if (laneCount == 1) true.B else pfAddr(offsetBits) === (lane == 1).B)
+      val pfRefillReturn = pipe.dataRefill.get.valid && dataRefill.bits.isPrefetch
+      val demands = mshrs.indices.map(slot => mshrInFlightDemand(slot) && belongsTo(slot, lane))
+      val contention = pipe.busContention.get
+      contention.valid := pfRefillReturn
+      contention.bits.pfReqSrc := dataRefill.bits.pfReqSrc
+      contention.bits.delayHit := pfRefillReturn && Cat(demands).orR
+      contention.bits.busHit := pfRefillReturn && Cat(demands.zip(mshrReqAddr).map { case (demand, addr) =>
+        demand && getDramChannel(addr) === getDramChannel(pfAddr)
+      }).orR
+      contention.bits.bankHit := pfRefillReturn && Cat(demands.zip(mshrReqAddr).map { case (demand, addr) =>
+        demand && getDramBank(addr) === getDramBank(pfAddr)
+      }).orR
     }
-    io.busContention.get.valid := pfRefillReturn
-    io.busContention.get.bits.pfReqSrc := io.dataRefill.get.bits.pfReqSrc
-    io.busContention.get.bits.delayHit := delayHitVec.asUInt.orR
-    io.busContention.get.bits.busHit := busHitVec.asUInt.orR
-    io.busContention.get.bits.bankHit := bankHitVec.asUInt.orR
   }
 
   topDownOpt.foreach { _ =>
@@ -234,11 +265,13 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   }
 
   /* Performance counters */
-  XSPerfAccumulate("capacity_conflict_to_sinkA", a_mshrFull)
-  XSPerfAccumulate("capacity_conflict_to_sinkB", mshrFull)
-  XSPerfHistogram("mshr_alloc", io.toMainPipe.mshr_alloc_ptr,
-    enable = io.fromMainPipe.mshr_alloc_s3.valid,
-    start = 0, stop = mshrsAll, step = 1)
+  for ((pipe, lane) <- io.lanes.zipWithIndex) {
+    val suffix = if (laneCount == 1) "" else s"_$lane"
+    XSPerfAccumulate(s"capacity_conflict_to_sinkA$suffix", pipe.toReqArb.blockA_s1)
+    XSPerfAccumulate(s"capacity_conflict_to_sinkB$suffix", pipe.toReqArb.blockB_s1)
+    XSPerfHistogram(s"mshr_alloc$suffix", pipe.allocPtr, enable = pipe.alloc.valid,
+      start = 0, stop = mshrsAll, step = 1)
+  }
   if (cacheParams.enablePerf) {
     // val start = 0
     // val stop = 100
