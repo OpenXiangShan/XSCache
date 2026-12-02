@@ -101,7 +101,7 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   enqBits_s3.hasData := chn_GrantData_s3 || chn_AccessAckData_s3
 
   // ==================== Hint Queue ====================
-  val hintEntries = mshrsAll
+  val hintEntries = pipeQueueEntries
   val hintEntriesWidth = log2Ceil(hintEntries)
   val hintQueue = Module(new Queue(new HintQueueEntry, hintEntries))
   val canFlow_s1 = !hintQueue.io.deq.valid || hintQueue.io.count === 1.U && hintQueue.io.deq.fire
