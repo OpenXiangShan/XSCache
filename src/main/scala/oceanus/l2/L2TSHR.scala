@@ -66,6 +66,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
     val fromAlloc = Input(new L2TSHRAlloc.PathToTSHR)
+    val reqRbeWaitset = if (L2PrefetchObservation.enabled) Some(Output(UInt(5.W))) else None
 
     val UpRXEVT = Input(new FlitEVT)                    // L1 EVT
     val DnRXSNP = Input(new CHIBundleSNP)               // HN SNP
@@ -549,6 +550,15 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   vPipeREQ.io.UpRXREQ.valid := rbeREQ.io.out.valid
   vPipeREQ.io.UpRXREQ.bits := rbeREQ.io.out.bits.req
   vPipeREQ.io.UpRXREQTrain.foreach(_ := rbeREQ.io.out.bits.train.get)
+  io.reqRbeWaitset.foreach { waitset =>
+    val occupied = rbeREQ.io.valid
+    waitset := Cat(
+      occupied && rbeREQ.io.blockFromTSHR,
+      occupied && vPipeREQ.io.blockRBE.REQ,
+      occupied && vPipeSNP.io.blockRBE.REQ,
+      occupied && vPipeEVT.io.blockRBE.REQ,
+      occupied && !rbeREQ.io.directoryReadDone)
+  }
   vPipeREQ.io.UpRXEVB := rbeEVB.io.out
   io.bopTrain := vPipeREQ.io.bopTrain
   io.cdpTrain := vPipeREQ.io.cdpTrain

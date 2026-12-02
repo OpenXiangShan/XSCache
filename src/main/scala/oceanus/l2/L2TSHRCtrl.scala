@@ -207,6 +207,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
     t.io.fromAlloc := tshrAlloc.io.toTSHR(t.tshrId)
   }
+  tshrAlloc.io.reqRbeWaitsets.foreach(_ := VecInit(tshrs.map(_.io.reqRbeWaitset.get)))
   // ----------------------------------------------------------------
 
   // -- TX channel connections

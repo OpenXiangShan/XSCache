@@ -124,6 +124,7 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
     val fromTSHRCtrl = new L2TSHRAlloc.PathFromTSHRCtrl
     val pfSrcID = paramL2.prefetchMaxSharedTSHRs.map(_ => Input(UInt(p(xscache.oceanus.compactchi.CCHIParametersKey).UpstreamNodeID_Width.W)))
+    val reqRbeWaitsets = if (L2PrefetchObservation.enabled) Some(Input(Vec(paramL2.mshrSize, UInt(5.W)))) else None
   })
 
   // -- The unified cluster bundle type to connect different channels into the same target Arbiter
@@ -386,6 +387,10 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   assert(PopCount(io.toTSHR.map(_.reuse.SNP).asUInt) <= 1.U, "Multiple TSHR reused for SNP within 1 cycle")
   assert(PopCount(io.toTSHR.map(_.reuse.EVB).asUInt) <= 1.U, "Multiple TSHR reused for EVB within 1 cycle")
   assert(PopCount(io.toTSHR.map(_.reuse.REQ).asUInt) <= 1.U, "Multiple TSHR reused for REQ within 1 cycle")
+
+  if (L2PrefetchObservation.enabled) {
+    L2ReqRejectObservation(this, io.reqRbeWaitsets.get)
+  }
 
   io.toTSHR.zipWithIndex.foreach { case (t, tIdx) =>
     t.paddr := ParallelMux(alloc_vec.map(_(tIdx)).zip(reuse_vec.map(_(tIdx))).zipWithIndex.map { 
