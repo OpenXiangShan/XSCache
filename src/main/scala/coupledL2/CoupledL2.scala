@@ -1034,12 +1034,22 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     }
     // ==================== Prefetch replenish (after slice initilize)===================
     prefetcher.foreach{ p =>
-      for ((f, s) <- p.pfFeedbackVec zip slices) {
+      for ((s, index) <- slices.zipWithIndex) {
+        val firstPipe = index * setBankPipeCount
+        val f = p.pfFeedbackVec(firstPipe)
         f.replaceRecord := s.io.replaceRecord.get
         f.dataRefill := s.io.dataRefill.get
         f.dirResult := s.io.dirResult.get
         f.pfStatInMSHR := s.io.pfStatInMSHR.get
         f.busContention := s.io.busContention.get
+        s.extraObservation.foreach { extra =>
+          val next = p.pfFeedbackVec(firstPipe + 1)
+          next.replaceRecord := extra.replaceRecord.get
+          next.dataRefill := extra.dataRefill.get
+          next.dirResult := extra.dirResult
+          next.pfStatInMSHR := extra.pfStatInMSHR
+          next.busContention := extra.busContention.get
+        }
       }
     }
 
@@ -1056,7 +1066,9 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     })))
     pfMonitor.foreach { m =>
       for ((s, i) <- slices.zipWithIndex) {
-        m.io.sliceStat(i) := s.io.pfMonitorStat.get
+        val firstPipe = i * setBankPipeCount
+        m.io.sliceStat(firstPipe) := s.io.pfMonitorStat.get
+        s.extraObservation.foreach(extra => m.io.sliceStat(firstPipe + 1) := extra.pfMonitorStat.get)
       }
       if (hasCDP) {
         prefetcher.foreach(_.cdpio.pfStat.get := m.io.stat)
@@ -1067,9 +1079,15 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
         for ((s, i) <- slices.zipWithIndex) {
           t.io.msStatus(i) := s.io.msStatus.get
           t.io.msAlloc(i) := s.io.msAlloc.get
-          t.io.dirResult(i) := s.io.dirResult.get
-          t.io.pfStatInMSHR(i) := s.io.pfStatInMSHR.get
-          t.io.pfSent(i) := s.io.pfSent.get
+          val firstPipe = i * setBankPipeCount
+          t.io.dirResult(firstPipe) := s.io.dirResult.get
+          t.io.pfStatInMSHR(firstPipe) := s.io.pfStatInMSHR.get
+          t.io.pfSent(firstPipe) := s.io.pfSent.get
+          s.extraObservation.foreach { extra =>
+            t.io.dirResult(firstPipe + 1) := extra.dirResult
+            t.io.pfStatInMSHR(firstPipe + 1) := extra.pfStatInMSHR
+            t.io.pfSent(firstPipe + 1) := extra.pfSent
+          }
         }
         t.io.debugTopDown <> io.debugTopDown
       case None => io.debugTopDown.l2MissMatch := false.B
