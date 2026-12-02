@@ -215,8 +215,8 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     val singleRNPending=mutable.Map.empty[(BigInt,BigInt),CapacityVictim]
     var singleRNCapacityCheck=false
     var singleRNProtected:Option[(BigInt,BigInt,BigInt)]=None
-    // These observations characterize the existing RTL, including a stale scan.
-    // They do not assert that an invalidated scan is correct or fixed.
+    // Observe cancellation before/on the deferred scan opportunity separately
+    // from late invalidation of halves that have already entered the queue.
     val cdpFullCycles=mutable.ArrayBuffer.empty[Int]
     val cdpSnoopCycles=mutable.ArrayBuffer.empty[Int]
     val cdpResidentAtSnoop=mutable.ArrayBuffer.empty[Boolean]
@@ -570,7 +570,24 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             println(s"CDP_DEFERRED_STATE cycle=$cycle tshr=$i $state contextPA=0x${n(p.context.paddr).toString(16)} source=${n(p.context.pfSource)} depth=${n(p.context.pfDepth)}")
             cdpLastState(i)=state
           }
-          if(b(dut.last(i)))cdpFullCycles+=cycle
+          if(b(dut.last(i))) {
+            cdpFullCycles+=cycle
+            assert(b(p.activePrefetch) && !b(scan.valid),
+              "complete prefetch data must arrive while its CDP scan is deferred")
+          }
+          if(Set("between","fill","resident-edge")(cdpTiming) &&
+              cdpSnoopCycles.lastOption.contains(cycle-1) && n(p.context.paddr)==currentPA) {
+            assert(!b(p.cdpPending) && !b(p.cdpBufferValid) && !b(p.cdpRetiringScan) && !b(scan.valid),
+              "PF invalidation must clear the deferred buffer/context before the next cycle")
+          }
+          if(b(snp.valid) && (n(snp.bits.Addr.get)>>3)==(currentPA>>6) &&
+              n(p.context.paddr)==currentPA && b(p.cdpPending)) {
+            assert(!b(scan.valid), "accepted PF invalidation must cancel the same-cycle deferred scan")
+            if(cdpTiming=="fill")assert(b(p.cdpBufferValid) && b(p.activePrefetch),
+              "fill invalidation must overlap the complete deferred buffer")
+            if(cdpTiming=="resident-edge")assert(b(p.cdpBufferValid) && !b(p.activePrefetch),
+              "resident-edge invalidation must overlap the first idle deferred-scan opportunity")
+          }
           if(b(p.cdpBufferValid)&&b(p.cdpPending)&&b(p.activePrefetch)) {
             assert(!b(scan.valid),"activePrefetch must defer its CDP prefetch scan")
             cdpDeferredCycles+=1
@@ -768,9 +785,19 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
           recv.pf_source.poke(MemReqSource.Prefetch2L2CDP.id.U);tick();recv.addr_valid.poke(false.B)
           waitFor(seenSecond>=0 && (cdpTiming=="control" || setupDat.size==out0+2));drain()
           assert(l2Reqs==1 && lastCount==1 && compAcks==1 && memWrites==0)
-          assert(cdpFullCycles.size==1 && cdpDeferredCycles>0,"fixture did not observe complete data deferred by activePrefetch")
-          assert(cdpScans.size==1,"expected exactly one observed CDP scan from the existing RTL")
-          assert(cdpCaptured.map(_._2).toSeq==data,"actual capturedHalf must consume both original halves in order")
+          assert(cdpFullCycles.size==1,"fixture must complete exactly one prefetch line while activePrefetch defers scanning")
+          // Between-beat invalidation clears pending before the full buffer
+          // arrives. The other timings must still expose the pending buffer.
+          if(cdpTiming=="between")assert(cdpDeferredCycles==0,"cancelled context must not remain pending at completion")
+          else assert(cdpDeferredCycles>0,"fixture did not observe complete data deferred by activePrefetch")
+          val cancelled=Set("between","fill","resident-edge")(cdpTiming)
+          if(cancelled) {
+            assert(cdpScans.isEmpty,"invalidated PF prefetch must not emit its old data or context")
+            assert(cdpCaptured.isEmpty,"cancelled deferred scan must not reach actual capturedHalf")
+          } else {
+            assert(cdpScans.size==1,"expected exactly one CDP scan before late invalidation or without invalidation")
+            assert(cdpCaptured.map(_._2).toSeq==data,"actual capturedHalf must consume both original halves in order")
+          }
           val resident=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(a>>6)}
           if(cdpTiming!="control") {
             val out=setupDat.drop(out0).toSeq
@@ -779,15 +806,17 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
             assert(snoopEvents.size==1 && forwardedAck<snoopEvents.head._1,
               "real HN must receive CompAck before issuing its snoop")
             if(cdpTiming=="between")assert(cdpSnoopCycles.head<cdpFullCycles.head)
-            if(cdpTiming=="fill")assert(cdpFullCycles.head<cdpSnoopCycles.head && cdpSnoopCycles.head<cdpScans.head._1,
-              "fill timing must accept invalidation after complete data but before deferred scan")
-            if(cdpTiming=="resident-edge")assert(cdpResidentAtSnoop==Seq(true) && cdpSnoopCycles.head==cdpScans.head._1,
-              "resident-edge timing must overlap accepted invalidation and deferred scan")
+            if(cdpTiming=="fill")assert(cdpResidentAtSnoop==Seq(false) && cdpSnoopCycles.head==cdpFullCycles.head+1,
+              "fill timing must accept invalidation on the fill edge immediately after complete data")
+            if(cdpTiming=="resident-edge")assert(cdpResidentAtSnoop==Seq(true) && cdpSnoopCycles.head==cdpFullCycles.head+2,
+              "resident-edge timing must invalidate the installed PF on the first idle deferred-scan opportunity")
+            if(cdpTiming=="complete" || cdpTiming=="resident")assert(cdpScans.head._1<cdpSnoopCycles.head,
+              "late invalidation must remain strictly after the TSHR scan")
             if(cdpTiming=="resident")assert(cdpResidentAtSnoop==Seq(true),"resident timing did not invalidate an installed PF line")
           } else assert(resident && cdpSnoopCycles.isEmpty)
-          val afterInvalidation=cdpSnoopCycles.headOption.exists(_<cdpScans.head._1)
+          val afterInvalidation=cdpScans.exists(x=>cdpSnoopCycles.headOption.exists(_<=x._1))
           val capturedAfter=cdpCaptured.count(x=>cdpSnoopCycles.headOption.exists(_<x._1))
-          println(s"CDP_DEFERRED_CHARACTERIZED timing=$cdpTiming first=$seenFirst second=$seenSecond full=${cdpFullCycles.toSeq} compAck=$forwardedAck hnSnoop=${snoopEvents.map(_._1).toSeq} acceptedSnoop=${cdpSnoopCycles.toSeq} residentBeforeSnoop=${cdpResidentAtSnoop.toSeq} deferredCycles=$cdpDeferredCycles scanCycles=${cdpScans.map(_._1).toSeq} capturedCycles=${cdpCaptured.map(_._1).toSeq} finalScanAfterInvalidation=$afterInvalidation capturedAfterInvalidation=$capturedAfter oldDataAndContext=true finalPFResident=$resident actualCapturedHalf=true productionFix=false overallValidationPassed=false")
+          println(s"CDP_DEFERRED_CANCEL_CHECK timing=$cdpTiming first=$seenFirst second=$seenSecond full=${cdpFullCycles.toSeq} compAck=$forwardedAck hnSnoop=${snoopEvents.map(_._1).toSeq} acceptedSnoop=${cdpSnoopCycles.toSeq} residentBeforeSnoop=${cdpResidentAtSnoop.toSeq} deferredCycles=$cdpDeferredCycles scanCycles=${cdpScans.map(_._1).toSeq} capturedCycles=${cdpCaptured.map(_._1).toSeq} scanAtOrAfterInvalidation=$afterInvalidation capturedAfterInvalidation=$capturedAfter cancellationExpected=$cancelled finalPFResident=$resident actualCapturedHalf=true overallValidationPassed=false")
         case "split-dynamic" =>
           for(isDirty<-Seq(false,true)){
             val a=BigInt(if(isDirty)0xb180 else 0xb100);memory(a)=clean(a)

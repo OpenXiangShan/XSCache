@@ -527,6 +527,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   pfRefill := vPipeREQ.io.pfRefill
   io.pfConsume.foreach(_ := vPipeREQ.io.pfConsume)
   vPipeREQ.io.pfStoreDone := pfStoreDone
+  val pfCDPInvalidated = WireDefault(false.B)
   io.pfFill.foreach { fill =>
     val unique = RegInit(false.B)
     when(io.DnRXDAT.valid && vPipeREQ.io.pfBypass) {
@@ -549,6 +550,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
       (Mux(tshr_alloc, io.fromAlloc.paddr, tshr_paddr) >> 6)
     val invalidatedWhileRefilling = RegInit(false.B)
     val downgradedWhileRefilling = RegInit(false.B)
+    // Cancel the deferred CDP snapshot as well as the PF copy. The accepted
+    // snoop also covers an already stored line on its scan edge. A new bypass
+    // owns fresh data, so only its same-edge snoop can cancel it at start.
+    pfCDPInvalidated := (vPipeREQ.io.pfBypass || vPipeREQ.io.pfBypassStart) &&
+      ((invalidatedWhileRefilling && !vPipeREQ.io.pfBypassStart) ||
+        (invalidatingPFsnoop && snoopMatchesPrefetch))
     // A queued REQ can start another bypass without reallocating this TSHR.
     // Clear the previous refill's history on execution of each new bypass.
     when(tshr_alloc || vPipeREQ.io.pfBypassStart) {
@@ -670,6 +677,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     when(cdpRxData || tshr_dealloc) { cdpBufferValid := false.B }
     when(tshr_buffer_wen_last || tshr_buffer_wen_DS) { cdpBufferValid := true.B }
     val cdpPrefetchScan = !cdpCurrent.isHit && cdpCurrent.pfSource === L2PfSource.CDP.U
+    val cdpCancel = cdpPrefetchScan && pfCDPInvalidated
+    when(cdpCancel) { cdpBufferValid := false.B }
     val cdpFull = tshr_buffer_wen_last || tshr_buffer_wen_DS ||
       ((cdpCurrent.isHit || cdpPrefetchScan) && cdpBufferValid && !cdpRxData)
     // Include a same-edge RBE acceptance in suppression. Buffered data can
@@ -677,10 +686,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     // A deferred prefetch may become idle on the deallocation edge itself.
     // Its complete buffer/context are still valid before that edge; capture
     // the final event then, without extending the TSHR lifetime.
-    val cdpRetiringScan = cdpPrefetchScan && cdpBufferValid && cdpPending
+    val cdpRetiringScan = cdpPrefetchScan && cdpBufferValid && cdpPending && !cdpCancel
     io.cdpData.valid := cdpHasContext && cdpFull && (!tshr_dealloc || cdpRetiringScan) &&
       (!cdpMergeWaiting || cdpMergedStart) &&
-      !(cdpPrefetchScan && vPipeREQ.io.bopPerf.activePrefetch)
+      !(cdpPrefetchScan && vPipeREQ.io.bopPerf.activePrefetch) && !cdpCancel
     io.cdpData.bits.paddr := cdpCurrent.paddr
     io.cdpData.bits.pfSource := Mux(cdpMergedStart, L2PfSource.NoWhere.U, cdpCurrent.pfSource)
     io.cdpData.bits.pfDepth := Mux(cdpMergedStart, 0.U, cdpCurrent.pfDepth)
@@ -709,6 +718,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
       cdpPending := true.B
     }
     when(io.cdpData.valid) { cdpPending := false.B }
+    when(cdpCancel) { cdpPending := false.B }
   } else {
     io.cdpData.valid := false.B
     io.cdpData.bits := 0.U.asTypeOf(io.cdpData.bits)
