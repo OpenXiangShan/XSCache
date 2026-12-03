@@ -830,12 +830,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // 'wb_cancel' drops non-arbiterated Directory Write & Data Storage write
   proxyDir.io.wb_locked := vPipeREQ.io.dir_wb_locked
   proxyDir.io.snoop_active := snoopAgent.io.snoop_active
+
   // FUNCFIX-DS-PENDING-WB-P2-STABILITY: terminate live data-owner cones
   // at DS-local registers before they can affect WB arbitration.
   val evt_data_pending_ds_q = RegNext(vPipeEVT.io.EVT_data_pending_flow, false.B)
   val snoop_active_ds_q = RegNext(snoopAgent.io.snoop_active, false.B)
-  proxyDS.io.wb_locked := vPipeREQ.io.ds_wb_locked ||
-    evt_data_pending_ds_q || snoop_active_ds_q
+
+  proxyDS.io.wb_locked := vPipeREQ.io.ds_wb_locked || evt_data_pending_ds_q || snoop_active_ds_q
+
   assert(!(vPipeEVT.io.EVT_data_pending && proxyDS.io.toDS.DSBufWb),
     "DS write arbitration enabled while EVT write data is pending")
   assert(!(evt_data_pending_ds_q && proxyDS.io.toDS.DSBufWb),
