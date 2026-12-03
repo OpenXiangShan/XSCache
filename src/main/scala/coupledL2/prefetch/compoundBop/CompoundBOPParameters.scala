@@ -60,7 +60,7 @@ case class CompoundBOPParameters(
     dQEntries: Int = 16,
     dQLatency: Int = 300,
     crossPage: Boolean = true,
-    studentFilterTableBits: Int = 2048,
+    studentFilterTableBits: Int = 1024,
     studentFilterEntryBits: Int = 64,
     studentHashMode: String = "pairs_low9",
     studentHashAddrBits: Int = 50,
