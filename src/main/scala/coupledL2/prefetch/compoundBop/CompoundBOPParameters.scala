@@ -63,7 +63,7 @@ case class CompoundBOPParameters(
     studentFilterEntryBits: Int = 64,
     studentHashMode: String = "pairs_low9",
     studentHashAddrBits: Int = 50,
-    studentPrimaryCoverageThresholdPct: Int = 33,
+    studentPrimaryCoverageThresholdPct: Int = 43,
     studentExtraMarginalThresholdPct: Int = 3,
     // Promote a strong VBOP best when its own marginal is hidden by the current PBOP primary.
     secondChance: Boolean = true,
