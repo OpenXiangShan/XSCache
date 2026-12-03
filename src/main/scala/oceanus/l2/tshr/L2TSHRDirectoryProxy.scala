@@ -148,8 +148,11 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   val fromDir_ReplRdResp = fromDir_en && io.fromDir.ReplRdResp
   val fromDir_ReplRdRetryAck = fromDir_en && io.fromDir.ReplRdRetryAck
 
-  //
-  val tshr_inactive = io.tshr_inactivate || io.tshr_inactive
+  // DIRWRITE-ALLOC-Q: delay only the DirWrite scheduling view of inactivity.
+  // This register is not used by allocation, RBE entry, or vPipe processing;
+  // it can postpone, but never accelerate, Done and its consumers.
+  val dir_write_alloc_q = RegNext(io.tshr_inactivate || io.tshr_inactive, false.B)
+  val tshr_inactive = dir_write_alloc_q
 
   // Directory read states
   val state_dirRead = RegInit(new DirReadFSM, DirReadFSM.init)

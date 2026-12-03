@@ -70,8 +70,13 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val fromClientTableEVT = Input(Vec(paramL2.mshrSize, Vec(1, Bool()))) // TODO: parameterize with coherent l2 client count
   })
 
-  //
+  // EVB_Q is the only request-entry pipeline. pipe=true permits simultaneous
+  // enqueue/dequeue; flow=false prevents combinational bypass when empty.
+  val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
+  val evb_queue = Module(new Queue(new L2VPipeREQ.FlitEVB, entries = 2, pipe = true, flow = false))
+  evb_queue.io.enq <> arbEVB
+  EVB <> evb_queue.io.deq
 
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize)(i => Module(new L2TSHR(sliceNum, i)))
@@ -136,7 +141,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // the refill TSHRs whose commits would unblock it may hold EVBs queued behind
   // that head (s5011 deadlock: T1/T2/T10 circular wait). Rotate past the blocked
   // head so deliverable EVBs drain; the blocked one re-participates next rotation.
-  fastArb(tshrs.map(_.io.UpTXEVB), EVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
+  fastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
 
   // rotateOnBlock observability: every blocked (valid && !ready) cycle rotates the
   // RR base once; the histogram records the consecutive-rotation length of each
