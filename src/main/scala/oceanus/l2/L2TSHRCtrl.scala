@@ -141,7 +141,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // the refill TSHRs whose commits would unblock it may hold EVBs queued behind
   // that head (s5011 deadlock: T1/T2/T10 circular wait). Rotate past the blocked
   // head so deliverable EVBs drain; the blocked one re-participates next rotation.
-  fastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
+  hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
 
   // rotateOnBlock observability: every blocked (valid && !ready) cycle rotates the
   // RR base once; the histogram records the consecutive-rotation length of each
