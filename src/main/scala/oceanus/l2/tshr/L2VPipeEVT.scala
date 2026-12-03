@@ -45,6 +45,7 @@ class L2VPipeEVT(
     // have not fully arrived yet (gates the peer REQ pipe's EvictBack
     // downstream CopyBackWrData issue). Clean Evict never asserts this.
     val EVT_data_pending = Output(Bool())
+    val EVT_data_pending_flow = Output(Bool())
     val evtDataReadyOut = Output(Bool())
 
     // Single DirRel issue point for every eligible EVT: acceptance into this
@@ -95,6 +96,7 @@ class L2VPipeEVT(
   val isEvict = opcode === CCHIOpcode.Evict.U
   val isWbFull = opcode === CCHIOpcode.WriteBackFull.U
   val evtAccept = state === sIdle && io.UpRXEVT.valid
+  io.EVT_data_pending_flow := io.EVT_data_pending || (evtAccept && isWbFull)
   val evtReleaseWay = Mux(io.UpRXEVT.bits.WayValid,
     io.UpRXEVT.bits.Way(wayBits - 1, 0), dirResult.way)
   val evtRelease = evtAccept && (isEvict || isWbFull) &&

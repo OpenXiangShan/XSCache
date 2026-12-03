@@ -1976,7 +1976,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val hit_lock_write_hold = w_hit_lock_release
 
   io.dir_wb_locked := w_unlock_dir || hit_lock_write_hold
-  io.ds_wb_locked := w_unlock_ds || p_prefill_miss
+  // Auxiliary WB arms the FSM but cannot arbitrate while either downstream half is pending.
+  val req_ds_data_pending = w_rd_dn_data0 || w_rd_dn_data2
+  io.ds_wb_locked := w_unlock_ds || p_prefill_miss || req_ds_data_pending
 
   // 1. Clean local Meta (to Directory) and TSHR Buffer (to Data Storage) modified state and 
   //    cancel all non-arbitered Directory & Data Storage write back for L2 Eviction
