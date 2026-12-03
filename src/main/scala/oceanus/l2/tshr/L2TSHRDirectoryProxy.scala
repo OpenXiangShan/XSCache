@@ -330,6 +330,9 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
 
   val wb_trigger = (io.meta_modify || io.meta_modified.any || io.tag_modify || io.tag_modified || io.wb_aux) && !io.wb_cancel
   val wb_trigger_now = (io.meta_modify || io.tag_modify || io.wb_aux) && !io.wb_cancel
+  // DIRWB-ACCEPT-REARM-SETTLE: only the lock release waits for a quiet write.
+  val releaseWriteSettling = io.repl_lock_release &&
+    (io.meta_modify || io.tag_modify || io.snoop_active)
 
   if (configAggressiveWrite) {
 
@@ -356,8 +359,8 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
       1. 
       */
       when (fromDir_DirWbArbComp) {
-        when (wb_trigger_now) {
-          // 1. DirWrite_PreArb -> DirWrite_PreArb
+        when (wb_trigger_now || releaseWriteSettling) {
+          // Keep PreArb for a new write or a deferred lock release.
         }.otherwise {
           // 2. DirWrite_PreArb -> DirWrite_Done
           state_dirWrite_next.PreArb := false.B
@@ -408,8 +411,8 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
       1.
       */
       when (fromDir_DirWbArbComp) {
-        when (wb_trigger_now) {
-          // 1. DirWrite_PreArb -> DirWrite_PreArb
+        when (wb_trigger_now || releaseWriteSettling) {
+          // Keep PreArb for a new write or a deferred lock release.
         }.otherwise {
           // 2. DirWrite_PreArb -> DirWrite_Done
           state_dirWrite_next.PreArb := false.B
@@ -520,17 +523,15 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   io.toDir.ReplLock := io.repl_lock_req
   io.toDir.ReplLockCandidate := io.repl_lock_candidate
   io.toDir.REPL_LOCK_WAY := io.repl_lock_way
-  io.toDir.REPL_LOCK_RELEASE := io.repl_lock_release
+  io.toDir.REPL_LOCK_RELEASE := io.repl_lock_release && !releaseWriteSettling
   io.repl_lock_conflict := fromDir_en && io.fromDir.ReplLockConflict
   io.toDir.DirRd := state_dirRead.PreArb
-  val releaseWriteSettling = io.repl_lock_release &&
-    (io.meta_modify || io.tag_modify || io.snoop_active)
-  io.toDir.DirWb := state_dirWrite.PreArb && !io.wb_locked && !releaseWriteSettling
+  io.toDir.DirWb := state_dirWrite.PreArb && !io.wb_locked
   io.toDir.ReplRd := state_dirRead.ReplPreArb
 
-  when (io.repl_lock_release && io.toDir.DirWb) {
-    assert(!(io.meta_modify || io.tag_modify),
-      "ReplLock release before local tag/meta settled")
+  when (io.toDir.REPL_LOCK_RELEASE && io.toDir.DirWb) {
+    assert(!(io.meta_modify || io.tag_modify || io.snoop_active),
+      "ReplLock release before local tag/meta/snoop settled")
     assert(io.toDir.WAY === io.toDir.REPL_LOCK_WAY, "ReplLock release way mismatch")
   }
 

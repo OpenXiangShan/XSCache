@@ -1971,12 +1971,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   assert(!(p_prefill_hit && (w_hit_lock_release || s_hit_lock_release)),
     "REQ vPipe conflict-hit prefill unexpectedly owns a hit-lock")
 
-  // Delay release until the final local tag/meta writes have registered. The
-  // pending-until-accept flags must not hold the write or it could never proceed.
-  val hit_lock_write_hold = w_hit_lock_release ||
-                            (s_hit_lock_release &&
-                             (io.tshr_meta_write_en.asUInt.orR ||
-                              io.tshr_tag_write_en))
+  // DIRWB-ACCEPT-REARM-SETTLE: accepted writes re-arm PreArb for new meta/tag,
+  // so only the wait for an allocating response must block the write itself.
+  val hit_lock_write_hold = w_hit_lock_release
 
   io.dir_wb_locked := w_unlock_dir || hit_lock_write_hold
   io.ds_wb_locked := w_unlock_ds || p_prefill_miss
