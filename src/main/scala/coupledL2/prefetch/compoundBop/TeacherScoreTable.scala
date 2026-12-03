@@ -8,20 +8,6 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import utility.{XSPerfAccumulate, XSPerfHistogram}
 
-class CompoundRRLookup(params: CompoundBOPParameters, addrBits: Int) extends Bundle {
-  val addr = UInt(addrBits.W)
-  val ptr = UInt(math.max(1, log2Ceil(params.offsetCount)).W)
-  val domain = Bool()
-  val lane = UInt(math.max(1, log2Ceil(params.maxTestNum)).W)
-  val round = UInt(params.roundBits.W)
-  val phase = Bool()
-}
-
-class CompoundRRResult(params: CompoundBOPParameters, addrBits: Int) extends Bundle {
-  val lookup = new CompoundRRLookup(params, addrBits)
-  val hit = Bool()
-}
-
 class CompoundTeacherWinner(params: CompoundBOPParameters) extends Bundle {
   val valid = Bool()
   val offset = SInt(params.offsetWidth.W)
@@ -29,11 +15,11 @@ class CompoundTeacherWinner(params: CompoundBOPParameters) extends Bundle {
   val domain = Bool()
 }
 
-/** One ordered learner shared by both domains. RR responses have a fixed latency and cannot stall.
-  */
+/** One ordered learner shared by both domains. RR responses have a fixed latency and cannot stall. */
 class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits: Int)(implicit p: Parameters)
     extends Module {
   private val ptrBits = math.max(1, log2Ceil(params.offsetCount))
+  private val testCountBits = math.max(1, log2Ceil(params.maxTestNum + 1))
   private val outstandingBits = math.max(1, log2Ceil(3 * params.maxTestNum + 1))
   require(
     addrBits >= offsetBits + math.max(2 * params.rrIdxBits, params.rrIdxBits + params.rrTagBits),
@@ -51,7 +37,6 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
     val roundDrain = Output(Bool())
     val idle = Output(Bool())
     val roundEnd = Output(Bool())
-    val acceptedMask = Output(UInt(params.maxTestNum.W))
   })
 
   private def rrBank(addr: UInt): UInt = {
@@ -67,49 +52,58 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
 
   val s_running :: s_roundDrain :: s_phaseDone :: Nil = Enum(3)
   val state = RegInit(s_running)
-  val phase = RegInit(false.B)
   val scores = RegInit(VecInit(Seq.fill(params.offsetCount)(0.U(params.scoreBits.W))))
   val offsets = VecInit(params.offsets.map(_._1.S(params.offsetWidth.W)))
   val domains = VecInit(params.offsets.map(_._2.U(1.W)))
-  val basePtr = RegInit(0.U(ptrBits.W))
+  // This pointer tracks tests assigned to RR or the FIFO. Score state advances independently when responses return.
+  val nextTestPtr = RegInit(0.U(ptrBits.W))
   val completedRounds = RegInit(0.U(params.roundBits.W))
   val outstanding = RegInit(0.U(outstandingBits.W))
   val bestScore = RegInit(0.U(params.scoreBits.W))
   val bestPtr = RegInit(0.U(ptrBits.W))
   val domainBestScore = RegInit(VecInit(Seq.fill(2)(0.U(params.scoreBits.W))))
   val domainBestPtr = RegInit(VecInit((0 until 2).map { d => params.offsets.indexWhere(_._2 == d).U(ptrBits.W) }))
+  val testQueue = Module(new TeacherTestQueue(params, addrBits))
 
-  val lanePtrs = Wire(Vec(params.maxTestNum, UInt((ptrBits + 1).W)))
-  val banks = Wire(Vec(params.maxTestNum, UInt(math.max(1, log2Ceil(params.bankNum)).W)))
-  val accepted = Wire(Vec(params.maxTestNum, Bool()))
+  val remainingTests = params.offsetCount.U((ptrBits + 1).W) - nextTestPtr
+  val generatedCount = Wire(UInt(testCountBits.W))
+  generatedCount := Mux(remainingTests > params.maxTestNum.U, params.maxTestNum.U, remainingTests)
+  testQueue.io.enq.valid := state === s_running && io.req.valid
+  testQueue.io.enq.bits.count := generatedCount
   for (lane <- 0 until params.maxTestNum) {
-    lanePtrs(lane) := basePtr +& lane.U
-    val inRound = lanePtrs(lane) < params.offsetCount.U
-    val ptr = lanePtrs(lane)(ptrBits - 1, 0)
+    val ptrWide = nextTestPtr +& lane.U
+    val inRound = ptrWide < params.offsetCount.U
+    val ptr = Mux(inRound, ptrWide(ptrBits - 1, 0), 0.U)
     val byteOffset = (offsets(ptr) << offsetBits).pad(addrBits + 1)
     val lookupAddr = (Cat(0.U(1.W), io.req.bits).asSInt - byteOffset).asUInt
-    val laneBank = rrBank(lookupAddr(addrBits - 1, 0))
-    banks(lane) := laneBank
-    // Offer the conflict-free window independently of SRAM ready. RR grants a consecutive prefix.
-    val previousOffered = if (lane == 0) true.B else io.testReq(lane - 1).valid
-    val conflict = if (lane == 0) false.B else (0 until lane).map(j => banks(j) === laneBank).reduce(_ || _)
-    io.testReq(lane).valid := state === s_running && io.req.valid && inRound && previousOffered && !conflict
-    io.testReq(lane).bits.addr := lookupAddr(addrBits - 1, 0)
-    io.testReq(lane).bits.ptr := ptr
-    io.testReq(lane).bits.domain := domains(ptr).asBool
-    io.testReq(lane).bits.lane := lane.U
-    io.testReq(lane).bits.round := completedRounds
-    io.testReq(lane).bits.phase := phase
-    accepted(lane) := io.testReq(lane).fire
+    testQueue.io.enq.bits.tests(lane).addr := lookupAddr(addrBits - 1, 0)
+    testQueue.io.enq.bits.tests(lane).ptr := ptr
   }
-  io.req.ready := state === s_running && io.testReq(0).ready
-  io.acceptedMask := accepted.asUInt
-  val acceptedCount = PopCount(accepted)
+  io.req.ready := state === s_running && testQueue.io.enq.ready
+
+  // RR receives the oldest conflict-free prefix. When the FIFO is empty this may be the current train's batch.
+  val banks = Wire(Vec(params.maxTestNum, UInt(math.max(1, log2Ceil(params.bankNum)).W)))
+  val offered = Wire(Vec(params.maxTestNum, Bool()))
+  val issued = Wire(Vec(params.maxTestNum, Bool()))
+  for (lane <- 0 until params.maxTestNum) {
+    val test = testQueue.io.deq(lane)
+    val laneBank = rrBank(test.bits.addr)
+    banks(lane) := laneBank
+    val previousOffered = if (lane == 0) true.B else offered(lane - 1)
+    val conflict = if (lane == 0) false.B else (0 until lane).map(j => banks(j) === laneBank).reduce(_ || _)
+    offered(lane) := test.valid && previousOffered && !conflict
+    io.testReq(lane).valid := offered(lane)
+    io.testReq(lane).bits := test.bits
+    issued(lane) := io.testReq(lane).fire
+  }
+  val issuedCount = PopCount(issued)
+  testQueue.io.popCount := issuedCount
+
   val responseCount = PopCount(io.testResp.map(_.valid))
-  val roundEnd = io.req.fire && (basePtr +& acceptedCount) === params.offsetCount.U
+  val roundEnd = io.req.fire && (nextTestPtr +& generatedCount) === params.offsetCount.U
   io.roundEnd := roundEnd
 
-  // Every lane is folded in test order, including the winner comparison.
+  // Fold every returning lane in physical lane order so simultaneous hits update scores and winners deterministically.
   val nextScores = (0 to params.maxTestNum).map(_ => Wire(Vec(params.offsetCount, UInt(params.scoreBits.W))))
   val nextBestScore = Wire(Vec(params.maxTestNum + 1, UInt(params.scoreBits.W)))
   val nextBestPtr = Wire(Vec(params.maxTestNum + 1, UInt(ptrBits.W)))
@@ -122,11 +116,12 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
   nextDomainPtr.head := domainBestPtr
   for (lane <- 0 until params.maxTestNum) {
     val resp = io.testResp(lane)
-    val ptr = resp.bits.lookup.ptr
-    val domain = resp.bits.lookup.domain
+    val ptrInRange = resp.bits.lookup.ptr < params.offsetCount.U
+    val ptr = Mux(ptrInRange, resp.bits.lookup.ptr, 0.U)
+    val domain = domains(ptr)
     val oldScore = nextScores(lane)(ptr)
     val newScore = Mux(oldScore === params.scoreMax.U, oldScore, oldScore + 1.U)
-    val hit = resp.valid && resp.bits.hit
+    val hit = resp.valid && resp.bits.hit && ptrInRange
     nextScores(lane + 1) := nextScores(lane)
     when(hit) { nextScores(lane + 1)(ptr) := newScore }
     val replaceGlobal = hit && newScore > nextBestScore(lane)
@@ -142,13 +137,7 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
       nextDomainPtr(lane + 1)(domain) := ptr
     }
     when(resp.valid) {
-      assert(resp.bits.lookup.phase === phase, "RR result must belong to the active Teacher phase")
-      assert(
-        resp.bits.lookup.round < completedRounds || (state === s_running && resp.bits.lookup.round === completedRounds),
-        "RR result has an invalid round"
-      )
-      assert(resp.bits.lookup.lane === lane.U, "RR result lane identity changed")
-      assert(domains(ptr).asBool === domain, "RR result domain identity changed")
+      assert(ptrInRange, "RR result offset pointer must be in range")
       assert(state =/= s_phaseDone, "No RR result may cross the phase fence")
     }
   }
@@ -157,30 +146,36 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
   bestPtr := nextBestPtr(params.maxTestNum)
   domainBestScore := nextDomainScore.last
   domainBestPtr := nextDomainPtr.last
-  outstanding := outstanding + acceptedCount - responseCount
+
+  val outstandingAfterResponses = outstanding + issuedCount - responseCount
+  outstanding := outstandingAfterResponses
+  val queueDrainsThisCycle = testQueue.io.count === issuedCount
+  val roundRetires = state === s_roundDrain && queueDrainsThisCycle && outstandingAfterResponses === 0.U
 
   when(io.req.fire) {
-    assert(accepted(0), "A committed train must accept at least one Teacher test")
     when(roundEnd) {
-      basePtr := 0.U
-      completedRounds := completedRounds + 1.U
+      nextTestPtr := 0.U
       state := s_roundDrain
-    }.otherwise { basePtr := basePtr + acceptedCount }
+    }.otherwise {
+      nextTestPtr := nextTestPtr + generatedCount
+    }
   }
-  // The last returning batch can hit scoreMax. nextBestScore includes those hits on the drain's final edge.
-  when(state === s_roundDrain && outstanding === responseCount) {
+  // The final returning batch participates in the stop decision through nextBestScore on this same edge.
+  when(roundRetires) {
+    val retiredRounds = completedRounds + 1.U
+    completedRounds := retiredRounds
     state := Mux(
-      nextBestScore(params.maxTestNum) >= params.scoreMax.U || completedRounds === params.roundMax.U,
+      nextBestScore(params.maxTestNum) >= params.scoreMax.U || retiredRounds >= params.roundMax.U,
       s_phaseDone,
       s_running
     )
   }
   when(io.clear) {
-    assert(state === s_phaseDone && outstanding === 0.U, "Teacher clear requires a drained phase")
+    assert(state === s_phaseDone && testQueue.io.count === 0.U && outstanding === 0.U,
+      "Teacher clear requires a drained phase")
     state := s_running
-    phase := !phase
     scores.foreach(_ := 0.U)
-    basePtr := 0.U
+    nextTestPtr := 0.U
     completedRounds := 0.U
     bestScore := 0.U
     bestPtr := 0.U
@@ -200,17 +195,39 @@ class TeacherScoreTable(params: CompoundBOPParameters, addrBits: Int, offsetBits
   io.fallback.domain := domains(bestPtr).asBool
   io.phaseDone := state === s_phaseDone
   io.roundDrain := state === s_roundDrain
-  io.idle := outstanding === 0.U
+  io.idle := testQueue.io.count === 0.U && outstanding === 0.U
 
   assert(responseCount <= outstanding, "RR returned a result without an outstanding lookup")
-  assert((accepted.asUInt & (accepted.asUInt + 1.U)) === 0.U, "Teacher accepted mask must be a low-bit prefix")
+  assert((issued.asUInt & (issued.asUInt + 1.U)) === 0.U, "RR must accept a low-lane prefix")
+  assert(!(state === s_phaseDone && testQueue.io.count =/= 0.U), "No queued test may cross the phase fence")
   for (i <- 0 until params.maxTestNum; j <- i + 1 until params.maxTestNum) {
-    assert(!(accepted(i) && accepted(j) && banks(i) === banks(j)), "Teacher reads must use distinct RR banks")
+    assert(!(issued(i) && issued(j) && banks(i) === banks(j)), "Teacher reads must use distinct RR banks")
   }
-  XSPerfAccumulate("teacher_tests", acceptedCount)
-  XSPerfHistogram("teacher_accepted_lanes", acceptedCount, io.req.fire, 0, params.maxTestNum + 1)
-  XSPerfAccumulate("teacher_rounds", roundEnd)
+
+  val queuedFromTrain = Mux(
+    testQueue.io.count === 0.U,
+    Mux(io.req.fire, generatedCount - issuedCount, 0.U),
+    Mux(io.req.fire, generatedCount, 0.U)
+  )
+  val dequeuedFromStorage = Mux(testQueue.io.count =/= 0.U, issuedCount, 0.U)
+  val hasOfferedTest = testQueue.io.deq.map(_.valid).reduce(_ || _)
+  XSPerfAccumulate("teacher_tests", issuedCount)
+  // Keep this legacy name tied to RR issue width. The new per-train histogram tracks allocation separately.
+  XSPerfHistogram("teacher_accepted_lanes", issuedCount, hasOfferedTest, 0, params.maxTestNum + 1)
+  XSPerfHistogram("teacher_tests_per_train", generatedCount, io.req.fire, 0, params.maxTestNum + 1)
+  XSPerfHistogram("teacher_rr_issued_lanes", issuedCount, hasOfferedTest, 0, params.maxTestNum + 1)
+  XSPerfAccumulate("teacher_test_queue_enq", queuedFromTrain)
+  XSPerfAccumulate("teacher_test_queue_deq", dequeuedFromStorage)
+  XSPerfAccumulate("teacher_test_queue_full_stall", state === s_running && io.req.valid && !io.req.ready)
+  XSPerfHistogram(
+    "teacher_test_queue_occupancy",
+    testQueue.io.count,
+    true.B,
+    0,
+    params.teacherTestQueueEntries + 1
+  )
+  XSPerfAccumulate("teacher_rounds", roundRetires)
   XSPerfAccumulate("teacher_phases", io.clear)
   XSPerfAccumulate("teacher_round_drain_cycles", state === s_roundDrain)
-  XSPerfAccumulate("teacher_boundary_lanes", Mux(roundEnd, params.maxTestNum.U - acceptedCount, 0.U))
+  XSPerfAccumulate("teacher_boundary_lanes", Mux(roundEnd, params.maxTestNum.U - generatedCount, 0.U))
 }

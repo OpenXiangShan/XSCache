@@ -99,10 +99,15 @@ object XSCache extends HasChisel with $file.common.XSCacheModule {
   def openNCBModule: ScalaModule = openNCB
 
   object test extends SbtTests with TestModule.ScalaTest {
+    override def ivyDeps = super.ivyDeps() ++ Agg(
+      mvn"org.scalatest::scalatest:3.2.19"
+    )
+
     override def sources = T.sources {
       Seq(
         PathRef(pwd / "src" / "test" / "scala" / "ReplacementPolicyTest.scala"),
-        PathRef(pwd / "src" / "test" / "scala" / "TestSplittedSRAM.scala")
+        PathRef(pwd / "src" / "test" / "scala" / "TestSplittedSRAM.scala"),
+        PathRef(pwd / "src" / "test" / "scala" / "TeacherTestQueueTest.scala")
       )
     }
   }

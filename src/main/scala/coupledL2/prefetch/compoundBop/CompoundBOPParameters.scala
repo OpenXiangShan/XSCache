@@ -51,6 +51,7 @@ case class CompoundBOPParameters(
       ),
     bankNum: Int = 4,
     maxTestNum: Int = 2,
+    teacherTestQueueEntries: Int = 4,
     rrTableEntries: Int = 256,
     rrTagBits: Int = 12,
     roundMax: Int = 33,
@@ -107,6 +108,7 @@ case class CompoundBOPParameters(
     maxTestNum >= 1 && maxTestNum <= bankNum && maxTestNum <= offsetCount,
     "maxTestNum must be in [1, min(bankNum, offsetCount)]"
   )
+  require(teacherTestQueueEntries >= maxTestNum, "teacherTestQueueEntries must hold one complete test batch")
   require(rrTagBits > 0, "rrTagBits must be positive")
   require(roundMax > 0, "roundMax must be positive")
   require(scoreMax > 0, "scoreMax must be positive")
@@ -164,7 +166,7 @@ case class CompoundBOPParameters(
 
   def describe: String = s"CompoundBOP trial_0149: offsets=${domains.map(_.offsetList.size).mkString("/")} " +
     s"total=$offsetCount slots=${domains.map(_.studentPoolSize).mkString("/")} " +
-    s"bankNum=$bankNum maxTestNum=$maxTestNum RR=$rrTableEntries/$rrTagBits " +
+    s"bankNum=$bankNum maxTestNum=$maxTestNum testQueue=$teacherTestQueueEntries RR=$rrTableEntries/$rrTagBits " +
     s"roundMax=$roundMax scoreMax=$scoreMax scoreBits=$scoreBits countBits=$countBits " +
     s"DQ=$dQEntries/$dQLatency filter=$studentFilterTableBits x $totalStudentSlots row=$studentFilterEntryBits " +
     s"thresholdPct=$studentPrimaryCoverageThresholdPct/$studentExtraMarginalThresholdPct " +
