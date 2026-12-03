@@ -832,7 +832,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.snoop_active := snoopAgent.io.snoop_active
   proxyDS.io.wb_locked := vPipeREQ.io.ds_wb_locked
 
-  vPipeREQ.io.dir_wb_accept := proxyDir.io.wb_accept
+  // A non-release acceptance must not retire a deferred hit-lock release.
+  vPipeREQ.io.dir_wb_accept := proxyDir.io.wb_accept &&
+    (!vPipeREQ.io.repl_lock_release || proxyDir.io.toDir.REPL_LOCK_RELEASE)
   vPipeREQ.io.dir_wb_done := proxyDir.io.wb_done
 
   proxyDir.io.wb_cancel := vPipeREQ.io.dir_wb_cancel
