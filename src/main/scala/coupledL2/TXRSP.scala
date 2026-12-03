@@ -45,8 +45,7 @@ class TXRSP(implicit p: Parameters) extends CoupledL2Module {
   assert(io.pipeRsp.ready, "TXRSP should never be full")
   require(chiOpt.isDefined)
 
-  // TODO: an mshrsAll-entry queue is too much, evaluate for a proper size later
-  val queue = Module(new Queue(new CHIRSP, entries = mshrsAll, flow = false))
+  val queue = Module(new Queue(new CHIRSP, entries = pipeQueueEntries, flow = false))
 
   // Back pressure logic from TXRSP
   val queueCnt = queue.io.count
@@ -61,10 +60,10 @@ class TXRSP(implicit p: Parameters) extends CoupledL2Module {
     PopCount(Cat(pipeStatus_s2_s3.map(s => s.valid && Mux(s.bits.mshrTask, s.bits.toTXRSP, s.bits.fromB)))) +
     queueCnt
 
-  assert(inflightCnt <= mshrsAll.U, "in-flight overflow at TXRSP")
+  assert(inflightCnt <= pipeQueueEntries.U, "in-flight overflow at TXRSP")
 
-  val noSpaceForSinkBReq = inflightCnt >= mshrsAll.U
-  val noSpaceForMSHRReq = inflightCnt >= (mshrsAll-2).U
+  val noSpaceForSinkBReq = inflightCnt >= pipeQueueEntries.U
+  val noSpaceForMSHRReq = inflightCnt >= (pipeQueueEntries - 2).U
 
   io.toReqArb.blockSinkBReqEntrance := noSpaceForSinkBReq
   io.toReqArb.blockMSHRReqEntrance := noSpaceForMSHRReq
