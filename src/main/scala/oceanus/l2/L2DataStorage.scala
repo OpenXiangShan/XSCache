@@ -48,6 +48,47 @@ object L2DataStorage {
     val DATA     = UInt(512.W)
     val WAY      = UInt(4.W)    // TODO: parameterize with L2 way count
   }
+
+  def parallelPrefixOr(valids: UInt): UInt = {
+    val width = valids.getWidth
+    var prefix = VecInit((0 until width).map(i => valids(i)))
+    var distance = 1
+    while (distance < width) {
+      val previous = prefix
+      prefix = VecInit((0 until width).map { i =>
+        if (i >= distance) previous(i) | previous(i - distance) else previous(i)
+      })
+      distance <<= 1
+    }
+    prefix.asUInt
+  }
+
+  def parallelFirstOne(valids: UInt): (UInt, Bool) = {
+    val width = valids.getWidth
+    val prefix = parallelPrefixOr(valids)
+    val first = VecInit((0 until width).map { i =>
+      if (i == 0) valids(0) else valids(i) && !prefix(i - 1)
+    }).asUInt
+    (first, prefix(width - 1))
+  }
+
+  def exactRoundRobinOneHot(upperMask: UInt, requests: UInt): UInt = {
+    require(upperMask.getWidth == requests.getWidth)
+    val upper = requests & upperMask
+    val upperFirst = parallelFirstOne(upper)
+    val wrapFirst = parallelFirstOne(requests)
+    Mux(upperFirst._2, upperFirst._1, wrapFirst._1)
+  }
+
+  def upperNext(winner: UInt): UInt = {
+    val width = winner.getWidth
+    if (width == 1) {
+      0.U(1.W)
+    } else {
+      val prefix = parallelPrefixOr(winner)
+      Cat(prefix(width - 2, 0), 0.U(1.W))
+    }
+  }
 }
 
 // ══════════════════════════════════════════════════════════════════════
@@ -68,14 +109,17 @@ class DSBlock(implicit val p: Parameters) extends Bundle with HasL2Params {
   val data = UInt(blockBits.W)
 }
 
-class IssuedDSReq(implicit val p: Parameters) extends Bundle with HasL2Params {
+class IssuedDSControl(implicit val p: Parameters) extends Bundle with HasL2Params {
   val set = UInt(setBits.W)
   val way = UInt(wayBits.W)
   val wen = Bool()
-  val wdata = UInt(blockBits.W)
   val owner = UInt(log2Ceil(nMSHR).W)
   val isRead = Bool()
   val isRd = Bool()
+}
+
+class IssuedDSReq(implicit override val p: Parameters) extends IssuedDSControl {
+  val wdata = UInt(blockBits.W)
 }
 
 class DSECCBankBlock(implicit val p: Parameters) extends Bundle with HasL2Params {
@@ -199,16 +243,22 @@ class DataStorageSRAM(implicit val p: Parameters) extends Module with HasL2Param
 //   Level-2: DSBufRd   (higher within Level-2, age-based vs AheadRd)
 //            DSBufAheadRd
 //
-// MCP2 flow:
+// MCP2 read flow:
 //   cycle N:   grant → capture issuedReq_r and assert ArbComp
-//   cycle N+1: registered SRAM enable; WbComp for writes; first hold cycle
+//   cycle N+1: registered SRAM enable
 //   cycle N+2: enable low; second hold cycle
 //   cycle N+3: RdResp / AheadRdResp with aligned owner/way/data
 //   cycle N+4: registered DSReadFSM.Done
 //
-// Arbitration is blocked during launch. The next grant may overlap the hold
-// cycle, preserving one enabled request every two cycles. Every SRAM input
-// comes directly from a register.
+// Pipelined WB flow:
+//   cycle N:   grant/ArbComp; capture the one-hot arbitration winner
+//   cycle N+1: registered winner selects the accepted TSHR's held write data
+//   cycle N+2: capture the SRAM input holding registers; launch and assert WbComp
+//   cycle N+3: enable low; second hold cycle
+//
+// A pending WB blocks new grants. A new WB grant may overlap an SRAM launch;
+// read grants remain excluded from launch cycles. Every SRAM input comes
+// directly from a register, and enabled requests retain the two-cycle cadence.
 
 class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
 
@@ -240,15 +290,21 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   // ══════════════════════════════════════════════════════════════════
 
   val anyGrant       = Wire(Bool())
-  val sramEn_r       = RegNext(anyGrant, false.B)
+  val launchNow      = Wire(Bool())
+  val sramEn_r       = RegInit(false.B)
+  val wbPending      = RegInit(false.B)
   val sramReqHold_r  = RegNext(sramEn_r, false.B)
-  val sramReqValid_r = RegNext(anyGrant || sramEn_r, false.B)
-  val canIssue       = !sramEn_r
+  val sramReqValid_r = RegNext(launchNow || sramEn_r, false.B)
+  val canIssueWb     = !wbPending
+  val canIssue       = !wbPending && !sramEn_r
 
   // ── Decode requests (gated by canIssue) ──────────────────────────
-  val wbVec      = VecInit(io.fromTSHR.map(_.DSBufWb      && canIssue))
+  val wbVec      = VecInit(io.fromTSHR.map(_.DSBufWb      && canIssueWb))
   val rdVec      = VecInit(io.fromTSHR.map(_.DSBufRd      && canIssue))
   val aheadRdVec = VecInit(io.fromTSHR.map(_.DSBufAheadRd && canIssue))
+  val rawWbMask      = VecInit(io.fromTSHR.map(_.DSBufWb)).asUInt
+  val rawRdMask      = VecInit(io.fromTSHR.map(_.DSBufRd)).asUInt
+  val rawAheadRdMask = VecInit(io.fromTSHR.map(_.DSBufAheadRd)).asUInt
 
   val anyWb      = wbVec.asUInt.orR
   val anyRd      = rdVec.asUInt.orR
@@ -272,54 +328,80 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     bothStarvedToggle,
     Mux(anyStarved, rdStarved, rdWinsAge))
 
+  val rawAnyRd      = rawRdMask.orR
+  val rawAnyAheadRd = rawAheadRdMask.orR
+  val rawRdStarved  = rawAnyRd && (ageRd === MAX_AGE)
+  val rawAheadRdStarved = rawAnyAheadRd && (ageAheadRd === MAX_AGE)
+  val rawAnyStarved = rawRdStarved || rawAheadRdStarved
+  val rawRdWinsAge  = rawAnyRd && (!rawAnyAheadRd || (ageRd >= ageAheadRd))
+  // This choice is relevant only on a real read launch, where raw and gated
+  // request presence are identical. It keeps launch eligibility out of the mux.
+  val rawLevel2WinIsRd = Mux(rawRdStarved && rawAheadRdStarved,
+    bothStarvedToggle,
+    Mux(rawAnyStarved, rawRdStarved, rawRdWinsAge))
+
   // ── Level-1 vs Level-2 ───────────────────────────────────────────
   val wbWins = anyWb && !anyStarved
 
-  // ── Round-Robin state ─────────────────────────────────────────────
-  val rrWb      = RegInit(0.U(log2Ceil(nMSHR).W))
-  val rrRd      = RegInit(0.U(log2Ceil(nMSHR).W))
-  val rrAheadRd = RegInit(0.U(log2Ceil(nMSHR).W))
+  // Fair hierarchical arbitration; rotation occurs only on an actual grant.
+  val wbRR = Module(new HierarchicalFastArbiter(UInt(1.W), nMSHR, groupSize = 8, rotateOnBlock = false))
+  val rdRR = Module(new HierarchicalFastArbiter(UInt(1.W), nMSHR, groupSize = 8, rotateOnBlock = false))
+  val aheadRdRR = Module(new HierarchicalFastArbiter(UInt(1.W), nMSHR, groupSize = 8, rotateOnBlock = false))
+  wbRR.suggestName("dsWbRR")
+  rdRR.suggestName("dsRdRR")
+  aheadRdRR.suggestName("dsAheadRdRR")
+  val rrAheadRdDebug = RegInit(0.U(log2Ceil(nMSHR).W))
 
-  // Fixed roundRobinNext: correct index folding + startPos overflow guard
-  def roundRobinNext(last: UInt, mask: UInt, n: Int): UInt = {
-    val w        = log2Ceil(n)
-    val doubled  = Cat(mask, mask)
-    val startPos = Mux(last === (n - 1).U, 0.U, last + 1.U)
-    val rotated  = (doubled >> startPos)(n - 1, 0)
-    val relIdx   = PriorityEncoder(rotated)
-    val absRaw   = startPos +& relIdx
-    val abs      = Mux(absRaw >= n.U, absRaw - n.U, absRaw)
-    abs(w - 1, 0)
+  for (i <- 0 until nMSHR) {
+    wbRR.io.in(i).valid := rawWbMask(i)
+    rdRR.io.in(i).valid := rawRdMask(i)
+    aheadRdRR.io.in(i).valid := rawAheadRdMask(i)
+    wbRR.io.in(i).bits := 0.U
+    rdRR.io.in(i).bits := 0.U
+    aheadRdRR.io.in(i).bits := 0.U
   }
 
-  val winWb      = roundRobinNext(rrWb,      wbVec.asUInt,      nMSHR)
-  val winRd      = roundRobinNext(rrRd,      rdVec.asUInt,      nMSHR)
-  val winAheadRd = roundRobinNext(rrAheadRd, aheadRdVec.asUInt, nMSHR)
+  val winWbOH      = wbRR.io.chosenOH
+  val winRdOH      = rdRR.io.chosenOH
+  val winAheadRdOH = aheadRdRR.io.chosenOH
+  val winWb        = wbRR.io.chosen
+  val winRd        = rdRR.io.chosen
+  val winAheadRd   = aheadRdRR.io.chosen
 
   // ── Final grant ───────────────────────────────────────────────────
-  val grantWb      = canIssue &&  wbWins && anyWb
+  val grantWb      = canIssueWb &&  wbWins && anyWb
   val grantRd      = canIssue && !wbWins && anyLevel2 &&  level2WinIsRd && anyRd
   val grantAheadRd = canIssue && !wbWins && anyLevel2 && !level2WinIsRd && anyAheadRd
+  wbRR.io.out.ready := grantWb
+  rdRR.io.out.ready := grantRd
+  aheadRdRR.io.out.ready := grantAheadRd
 
   anyGrant := grantWb || grantRd || grantAheadRd
+  wbPending := grantWb
+  launchNow := grantRd || grantAheadRd || wbPending
+  sramEn_r := launchNow
 
-  val winIdx   = Mux(grantWb, winWb, Mux(grantRd, winRd, winAheadRd))
-  val issueSel = io.fromTSHR(winIdx)
+  val winWbOH_r = RegEnable(winWbOH, 0.U(nMSHR.W), grantWb)
+
+  val readLaunchWinnerOH = Mux(rawLevel2WinIsRd, winRdOH, winAheadRdOH)
+  val launchWinnerOH = Mux(wbPending, winWbOH_r, readLaunchWinnerOH)
+  val readLaunchWinIdx = Mux(rawLevel2WinIsRd, winRd, winAheadRd)
+  val grantedWinIdx = Mux(grantWb, winWb, Mux(grantRd, winRd, winAheadRd))
+  val idleAheadRdIdx = Mux(rrAheadRdDebug === (nMSHR - 1).U, 0.U, rrAheadRdDebug + 1.U)
+  val winIdx = Mux(anyGrant, grantedWinIdx, idleAheadRdIdx)
   val issueReadFire = grantRd || grantAheadRd
-  val issueReq = Wire(new IssuedDSReq)
-  issueReq.set := issueSel.SET(setBits - 1, 0)
-  issueReq.way := issueSel.WAY(wayBits - 1, 0)
-  issueReq.wen := grantWb
-  issueReq.wdata := issueSel.DATA
-  issueReq.owner := winIdx
+  val issueReq = Wire(new IssuedDSControl)
+  issueReq.set := Mux1H(launchWinnerOH, io.fromTSHR.map(_.SET))
+  issueReq.way := Mux1H(launchWinnerOH, io.fromTSHR.map(_.WAY))
+  issueReq.wen := wbPending
+  issueReq.owner := Mux(wbPending, OHToUInt(winWbOH_r), readLaunchWinIdx)
   issueReq.isRead := issueReadFire
   issueReq.isRd := grantRd
-  val issuedReq_r = RegEnable(issueReq, 0.U.asTypeOf(issueReq), anyGrant)
+  val issuedReq_r = RegEnable(issueReq, 0.U.asTypeOf(issueReq), launchNow)
+  val issueWdata = Mux1H(winWbOH_r, io.fromTSHR.map(_.DATA))
+  val issuedWdata_r = RegEnable(issueWdata, 0.U(blockBits.W), wbPending)
 
-  // ── Update RR state ───────────────────────────────────────────────
-  when(grantWb)      { rrWb      := winWb      }
-  when(grantRd)      { rrRd      := winRd      }
-  when(grantAheadRd) { rrAheadRd := winAheadRd }
+  when(grantAheadRd) { rrAheadRdDebug := winAheadRd }
 
   // ── Update starvation counters ────────────────────────────────────
   def incrCapped(x: UInt, cond: Bool): UInt =
@@ -348,7 +430,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   sram.io.req.bits.way := issuedReq_r.way
   sram.io.req.bits.set := issuedReq_r.set
   sram.io.req.bits.wen := issuedReq_r.wen
-  sram.io.wdata.data   := issuedReq_r.wdata
+  sram.io.wdata.data   := issuedWdata_r
 
   val sramReqPrev = RegNext(sram.io.req.bits)
   io.debugWinIdx := winIdx
@@ -391,7 +473,9 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   // ══════════════════════════════════════════════════════════════════
 
   val grantWb_r        = RegNext(grantWb, false.B)
+  val grantWb_rr       = RegNext(grantWb_r, false.B)
   val winWb_r          = RegNext(winWb)
+  val winWb_rr         = RegNext(winWb_r)
   val readReqFire      = sramEn_r && issuedReq_r.isRead
   val readReqFire_r    = RegNext(readReqFire, false.B)
   val readReqIsRd_r    = RegEnable(issuedReq_r.isRd, false.B, readReqFire)
@@ -407,22 +491,18 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     val rdRespHit = readReqFire_rr && readReqIsRd_rr  && (readReqOwner_rr === i.U)
     val aheadRdRespHit = readReqFire_rr && !readReqIsRd_rr && (readReqOwner_rr === i.U)
     t.TSHRID            := i.U
-    t.DSBufWbArbComp    := false.B
-    t.DSBufRdArbComp    := false.B
-    t.DSBufAheadRdArbComp := false.B
+    // ArbComp: cycle N
+    t.DSBufWbArbComp      := grantWb      && winWbOH(i)
+    t.DSBufRdArbComp      := grantRd      && winRdOH(i)
+    t.DSBufAheadRdArbComp := grantAheadRd && winAheadRdOH(i)
     t.DSBufWbComp       := false.B
     t.DSBufRdResp       := false.B
     t.DSBufAheadRdResp  := false.B
     t.DATA              := sram.io.rdata.data
     t.WAY               := readReqWay_rr
 
-    // ArbComp: cycle N
-    when(grantWb      && (winWb      === i.U)) { t.DSBufWbArbComp      := true.B }
-    when(grantRd      && (winRd      === i.U)) { t.DSBufRdArbComp      := true.B }
-    when(grantAheadRd && (winAheadRd === i.U)) { t.DSBufAheadRdArbComp := true.B }
-
-    // WbComp: cycle N+1
-    when(grantWb_r && (winWb_r === i.U)) { t.DSBufWbComp := true.B }
+    // WbComp: cycle N+2, aligned with the registered WB SRAM launch
+    when(grantWb_rr && (winWb_rr === i.U)) { t.DSBufWbComp := true.B }
 
     // RdResp / AheadRdResp: cycle N+3, two cycles after the registered launch
     when(rdRespHit) { t.DSBufRdResp := true.B }
@@ -440,8 +520,34 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   }
   assert(PopCount(Seq(grantWb, grantRd, grantAheadRd)) <= 1.U,
     "DataStorage: multiple grants in same cycle")
-  assert(!(anyGrant && sramEn_r),
-    "DataStorage: new grant during registered SRAM launch cycle")
+  assert(!(anyGrant && wbPending),
+    "DataStorage: new grant while the registered WB winner is pending")
+  assert(!((grantRd || grantAheadRd) && sramEn_r),
+    "DataStorage: read grant during registered SRAM launch cycle")
+  assert(!(wbPending && sramEn_r),
+    "DataStorage: WB pending and SRAM launch overlap")
+  when(grantRd || grantAheadRd) {
+    assert(readLaunchWinnerOH === Mux(grantRd, winRdOH, winAheadRdOH),
+      "DataStorage: raw-class payload winner differs from the granted read class")
+    assert(readLaunchWinIdx === Mux(grantRd, winRd, winAheadRd),
+      "DataStorage: raw-class owner differs from the granted read class")
+  }
+  when(wbPending) {
+    assert(launchWinnerOH === winWbOH_r,
+      "DataStorage: WB launch winner is not the registered arbitration winner")
+    assert(PopCount(winWbOH_r) === 1.U,
+      "DataStorage: pending WB winner is not one-hot")
+    io.fromTSHR.zipWithIndex.foreach { case (req, i) =>
+      assert(!winWbOH_r(i) || req.DATA === RegNext(req.DATA),
+        s"DataStorage: accepted WB data changed before registered payload capture at TSHR $i")
+    }
+  }
+  when(grantWb_rr) {
+    assert(sramEn_r && sram.io.req.valid && sram.io.req.bits.wen,
+      "DataStorage: WbComp is not aligned with a valid registered SRAM write launch")
+    assert(issuedWdata_r === RegNext(issueWdata),
+      "DataStorage: launched WB payload differs from the registered-winner selection")
+  }
   assert(!(grantWb && ageRd      === MAX_AGE && anyRd),
     "DataStorage: DSBufRd starved beyond MAX_AGE")
   assert(!(grantWb && ageAheadRd === MAX_AGE && anyAheadRd),
