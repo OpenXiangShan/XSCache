@@ -1369,12 +1369,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   }
   val normalOriginRead = isRead && (useOriginSram.B || !s1ReplCAMHit)
   val registeredRelOrigin = useOriginSram && !paramL2.dirRelSingleCycle
+  val relOriginBackingCommit = WireDefault(false.B)
   val rel2SameSetConflict = twoEntryDirRel.B && rel2Active && relActive && rel2Set.getOrElse(0.U(setBits.W)) === relSet
   val relHeadNeedsOrigin = relActive && !relReplCAMHit && !relOriginReadIssued.getOrElse(false.B)
   val relSecondNeedsOrigin = twoEntryDirRel.B && rel2Active && !rel2ReplCAMHit.getOrElse(false.B) &&
     !rel2OriginReadIssued.getOrElse(false.B) && !rel2SameSetConflict
   val relOriginDemand = if (registeredRelOrigin) {
-    relHeadNeedsOrigin || relSecondNeedsOrigin
+    relHeadNeedsOrigin || (relSecondNeedsOrigin && !relOriginBackingCommit)
   } else {
     dirRelGrant && !dirRelReplCAMHit && useOriginSram.B
   }
@@ -2251,6 +2252,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   }
   val relCommitReplCAMHitNow = relCommitRow.valid && relCommitRow.set === relCommitSet
   val relCommitReplCAMIndexNow = relCommitCAMIndex
+  relOriginBackingCommit := dirRelCommitFire && useOriginSram.B && !relCommitReplCAMHitNow
   when (dirRelCommitFire && !relCommitReplCAMHitNow) {
     assert(!replCAMMatch(relCommitSet).orR,
       "Directory: DirRel commit lost a matching CAM row")
@@ -2354,6 +2356,10 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       for (i <- 0 until dirRelQueueDepth) {
         when (relQ.get(i).state === relQHeadState || relQ.get(i).state === relQSecondState) {
           relQ.get(i).state := relQWaitingState
+          when ((relQ.get(i).state === relQHeadState && relReplCAMCommitConflict) ||
+            (relQ.get(i).state === relQSecondState && rel2CAMConflict)) {
+            relQ.get(i).camHit := false.B
+          }
         }
       }
     }
@@ -2362,6 +2368,9 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
         for (i <- 0 until dirRelQueueDepth) {
           when (relQ.get(i).state === relQSecondState) {
             relQ.get(i).state := relQWaitingState
+            when (rel2CAMConflict) {
+              relQ.get(i).camHit := false.B
+            }
           }
         }
       }
