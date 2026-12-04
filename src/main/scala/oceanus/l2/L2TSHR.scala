@@ -129,7 +129,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     rrip_update := rrip_update_next
     rrip_prefetch := rrip_hint
   }
-  when (tshr_alloc) {
+  when (tshr_alloc || tshr_enter_REQ) {
     rrip_refill_prefetch := rrip_hint
   }
 
