@@ -1211,9 +1211,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val meta_wr_dirty_readunique_set = active && p_rxreq_readunique &&
                                      (dn_rxdat_compdata_first_UD_PD || dn_rxdat_datasepresp_first_UD_PD || dn_rxrsp_comp_UD_PD)
 
+  // Record the granted copy and its alias on CompData transfer, even if
+  // the old copy was present at first issue. SA may clear that old alias
+  // on the first-issue edge or on a later snoop-data beat.
   val meta_wr_client_readunique_set = active && p_rxreq_readunique &&
-                                      !p_rxreq_client_present &&
-                                      (issue_up_rd_comp || issue_up_rd_compdata_first)
+                                      ((!p_rxreq_client_present && issue_up_rd_comp) ||
+                                       io.UpTXDAT.fire)
 
   val meta_wr_alias_readunique = meta_wr_client_readunique_set
   // --------------------------------
