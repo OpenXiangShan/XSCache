@@ -2172,7 +2172,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // EVT has a one-bit opcode: every queued EVT is either WBFull or clean Evict.
   // Both can complete against forwarded metadata once the original grant completes.
-  io.blockRBE.EVT := p_prefill_miss && !prefill_l1_grant_complete
+  // A partially received refill owns the shared buffer until its final beat.
+  io.blockRBE.EVT := (p_prefill_miss && !prefill_l1_grant_complete) ||
+                     (req_ds_data_pending && dn_rd_decided)
 
   // Before the first data beat, an ordinary hit answers normally. Once data
   // transfer starts, hold SNP through the last beat and upstream CompAck.
