@@ -403,6 +403,9 @@ class L2SnoopAgent(val sliceNum: Int)(implicit val p: Parameters) extends Module
 
   assert(!(rspMatch && datMatch),
     s"L2SnoopAgent @ %m: matched dataless and data response in the same cycle")
+
+  assert(!(serviceOpcode === CCHIOpcode.SnpMakeInvalid.U && (datBeat0 || datBeat2)),
+    s"L2SnoopAgent @ %m: received SnpRespData for an L2-emitted SnpMakeInvalid; a MakeInvalid snoop must never return data")
   assert(PopCount(Seq(serviceFromSNP, serviceFromREQ)) <= 1.U,
     s"L2SnoopAgent @ %m: service latched multiple sources")
   assert(!busy || PopCount(Seq(serviceFromSNP, serviceFromREQ)) === 1.U,
