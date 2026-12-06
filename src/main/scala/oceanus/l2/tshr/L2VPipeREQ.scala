@@ -2159,7 +2159,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- L2 Eviction (EvictBack) active
-  val evict_active = w_evict_s_dn_txreq ||
+  val evict_active = w_evict_s_dn_txreq || (s_dn_txreq && p_rxreq_evictback) ||
                      w_evict_dn_comp || w_evict_dn_compdbid ||
                      w_s_evict_dn_cbwrdata0 || w_s_evict_dn_cbwrdata2 ||
                      s_evict_dn_cbwrdata0 || s_evict_dn_cbwrdata2 ||
