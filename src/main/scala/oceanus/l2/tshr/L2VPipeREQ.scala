@@ -388,12 +388,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val w_s_rd_up_compdata2 = RegInit(false.B) // Waiting to schedule upstream TXDAT CompData (DataID = 2) of Read subsequence
   val s_rd_up_compdata0 = RegInit(false.B) // Scheduling upstream TXDAT CompData (DataID = 0) of Read subsequence
   val s_rd_up_compdata2 = RegInit(false.B) // Scheduling upstream TXDAT CompData (DataID = 2) of Read subsequence
-  val s_rd_up_compdata0_way_valid = RegInit(false.B)
-  val s_rd_up_compdata2_way_valid = RegInit(false.B)
 
   val w_s_rd_up_comp = RegInit(false.B) // Waiting to schedule upstream TXRSP Comp of Read subsequence
   val s_rd_up_comp = RegInit(false.B) // Scheduling upstream TXRSP Comp for Read subsequence
-  val s_rd_up_comp_way_valid = RegInit(false.B)
 
   val w_unlock_dir = RegInit(false.B) // Waiting for unlocking Directory Write-Back
   val w_unlock_ds = RegInit(false.B) // Waiting for unlocking Data Storage Write-Back
@@ -1688,7 +1685,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (issue_up_rd_comp) {
     w_s_rd_up_comp := false.B
     s_rd_up_comp := true.B
-    s_rd_up_comp_way_valid := !way_unresolved
   }
 
   when (up_txrsp_comp) {
@@ -1721,8 +1717,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXRSP.bits.RespErr := 0.U // TODO: RespErr
   io.UpTXRSP.bits.Resp := up_txrsp_resp
   io.UpTXRSP.bits.CBusy := 0.U // TODO: CBusy, may be assigned in TSHR top
-  io.UpTXRSP.bits.WayValid := s_rd_up_comp && s_rd_up_comp_way_valid
-  io.UpTXRSP.bits.Way := Mux(s_rd_up_comp && s_rd_up_comp_way_valid, dirResult.way, 0.U)
+  io.UpTXRSP.bits.WayValid := s_rd_up_comp && !way_unresolved
+  io.UpTXRSP.bits.Way := dirResult.way
   io.UpTXRSP.bits.TraceTag := false.B // TODO: TraceTag propagation
   // ----------------------------------------------------------------
 
@@ -1789,13 +1785,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (issue_up_rd_compdata0) {
     w_s_rd_up_compdata0 := false.B
     s_rd_up_compdata0 := true.B
-    s_rd_up_compdata0_way_valid := !way_unresolved
   }
 
   when (issue_up_rd_compdata2) {
     w_s_rd_up_compdata2 := false.B
     s_rd_up_compdata2 := true.B
-    s_rd_up_compdata2_way_valid := !way_unresolved
   }
 
   when (up_txdat_compdata0) {
@@ -1818,8 +1812,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   ))
 
   val up_txdat_dataid = Mux(s_rd_up_compdata0, 0.U, 1.U) // TODO: cirtical word first maybe
-  val up_txdat_way_valid = Mux(s_rd_up_compdata0, s_rd_up_compdata0_way_valid,
-                               s_rd_up_compdata2_way_valid) && !p_rxreq_readonce
 
   io.UpTXDAT.valid := s_rd_up_compdata0 || s_rd_up_compdata2
   io.UpTXDAT.bits.TxnID := p_rxreq.TxnID
@@ -1831,8 +1823,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXDAT.bits.Resp := up_txdat_resp
   io.UpTXDAT.bits.DataSource := 0.U // TODO: DataSource
   io.UpTXDAT.bits.CBusy := 0.U //  TODO: CBusy, may be assigned in TSHR top
-  io.UpTXDAT.bits.WayValid := up_txdat_way_valid
-  io.UpTXDAT.bits.Way := Mux(up_txdat_way_valid, dirResult.way, 0.U)
+  io.UpTXDAT.bits.WayValid := !p_rxreq_readonce && !way_unresolved
+  io.UpTXDAT.bits.Way := dirResult.way
   io.UpTXDAT.bits.DataID := up_txdat_dataid
   io.UpTXDAT.bits.TraceTag := false.B // TODO: TraceTag propagation
   io.UpTXDAT.bits.Data := DontCare
