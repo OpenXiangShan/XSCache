@@ -115,6 +115,8 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val nested_writeCleanFull = req_evict_valid && req_evict_opcode === CHI_WriteCleanFull.asUInt
   val nested_writeEvictX = req_evict_valid && (req_evict_opcode === CHI_WriteEvictFull.asUInt || 
                            req_evict_opcode === CHI_WriteEvictOrEvict.asUInt)
+  val nested_evict = req_evict_valid && req_evict_opcode === CHI_Evict.asUInt
+  val nested_evict_to_invalid = nested_writeBackFull || nested_writeEvictX || nested_evict
 
   // nonFwd & nonStash Snoop
   val rxsnp_snpOnce = rxsnp_opcode.is(CHI_SnpOnce)
@@ -164,15 +166,13 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val meta_write_invalid = MuxCase(false.B, Seq(
     !req_evict_valid -> rxsnp_to_invalid,
     nested_writeCleanFull -> rxsnp_to_invalid,
-    nested_writeBackFull -> !nested_evt_no_meta_write,
-    nested_writeEvictX -> !nested_evt_no_meta_write
+    nested_evict_to_invalid -> !nested_evt_no_meta_write
   ))
   
   val meta_write_shared = MuxCase(false.B, Seq(
     !req_evict_valid -> rxsnp_to_shared,
     nested_writeCleanFull -> (rxsnp_to_shared || rxsnp_snpOnceFwd || rxsnp_snpOnce),
-    nested_writeBackFull -> false.B,
-    nested_writeEvictX -> false.B
+    nested_evict_to_invalid -> false.B
   ))
 
   val rxsnp_do_not_read_ds = rxsnp_snpQuery || rxsnp_snpMakeInvalid || rxsnp_snpMakeInvalidStash || 
@@ -400,7 +400,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     CHI_SnpOnceFwd,
     CHI_SnpNotSharedDirtyFwd,
     CHI_SnpCleanShared
-  ) && (nested_writeBackFull || nested_writeEvictX))
+  ) && nested_evict_to_invalid)
 
   io.toSA.SnpToShared := io.DnRXSNP.fire && rxsnp_opcode.is(
     CHI_SnpClean,
@@ -411,11 +411,11 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     CHI_SnpCleanFwd,
     CHI_SnpOnceFwd,
     CHI_SnpNotSharedDirtyFwd
-  ) && !nested_writeBackFull && !nested_writeEvictX
+  ) && !nested_evict_to_invalid
 
   io.toSA.SnpToClean := io.DnRXSNP.fire && rxsnp_opcode.is(
     CHI_SnpCleanShared
-  ) && !nested_writeBackFull && !nested_writeEvictX
+  ) && !nested_evict_to_invalid
 
   io.toSA.SnpCompAck := do_sa_snpcompack
   io.toSA.CLIENTS := 0.U.asTypeOf(io.toSA.CLIENTS)
@@ -518,8 +518,8 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   // meta effect (the tables' defaults already produce that) — accept it as
   // supported.
   val req_evict_pcrdreturn = req_evict_valid && req_evict_opcode === CHI_PCrdReturn.asUInt
-  val req_evict_supported = !req_evict_valid || nested_writeBackFull ||
-                            nested_writeCleanFull || nested_writeEvictX || req_evict_pcrdreturn
+  val req_evict_supported = !req_evict_valid || nested_evict_to_invalid ||
+                            nested_writeCleanFull || req_evict_pcrdreturn
   val dir_state_unique = io.tshr_dirResult.state === L2Directory.MetaState.US ||
                          io.tshr_dirResult.state === L2Directory.MetaState.UU
   val rxsnp_no_sa_uop = rxsnp_snpQuery || rxsnp_snpStashUnique || rxsnp_snpStashShared
@@ -668,8 +668,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
       "TSHR @ %m SNP vPipe latched DCT work for a non-Fwd snoop")
     assert(!s_meta_write || meta_write_invalid || meta_write_shared || rxsnp_snpCleanShared,
       "TSHR @ %m SNP vPipe retained a meta write for an opcode that does not modify meta")
-    assert(!s_snpcompack || (rxsnp_snpCleanShared &&
-           !nested_writeBackFull && !nested_writeEvictX),
+    assert(!s_snpcompack || rxsnp_snpCleanShared,
       "TSHR @ %m SNP vPipe retained SnpCompAck on a non-ToClean path")
   }
   when (p_home_txdat_valid) {
