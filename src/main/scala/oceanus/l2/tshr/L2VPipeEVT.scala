@@ -197,24 +197,10 @@ class L2VPipeEVT(
   io.UpTXRSP.bits.Way := 0.U
   io.UpTXRSP.bits.TraceTag := pTraceTag
 
-  // Commit against the LIVE TSHR meta: another vPipe (e.g. a stash refill, an
-  // SA-free opcode that never snoops the client) may have written meta between
-  // this EVB's entrance and commit. The client-drop mapping must apply to the
-  // state current at commit, and the live dirty/alias/way must be preserved.
-  val nextStateAfterClientDrop = WireDefault(L2Directory.MetaState.I)
-  nextStateAfterClientDrop := MuxLookup(
-    io.tshr_meta.state,
-    L2Directory.MetaState.I
-  )(Seq(
-    L2Directory.MetaState.UU -> L2Directory.MetaState.US,
-    L2Directory.MetaState.US -> L2Directory.MetaState.US,
-    L2Directory.MetaState.S -> L2Directory.MetaState.S,
-    L2Directory.MetaState.I -> L2Directory.MetaState.I
-  ))
-
+  // Client-drop commit preserves the coherence state, including UU with no
+  // remaining clients. Other live fields retain their values from tshr_meta.
   val newMeta = Wire(new L2Directory.Meta)
   newMeta := io.tshr_meta
-  newMeta.state := nextStateAfterClientDrop
   newMeta.clients(0) := false.B
   when (pIsWbFull) {
     newMeta.dirty := true.B
@@ -231,7 +217,6 @@ class L2VPipeEVT(
   // drives the mask (the assertion below forbids that case).
   when ((wbCommitNow || (state === sWaitCommit && !pIsWbFull && !commitStall)) &&
     (pIsWbFull || dirHit)) {
-    metaMask.state := true.B
     metaMask.clients(0) := true.B
     when (pIsWbFull) {
       metaMask.dirty := true.B
@@ -246,8 +231,6 @@ class L2VPipeEVT(
   assert(!(state === sWaitData && !dataArmed), "EVT: data arrived before CompDBIDResp armed reception")
   assert(!(wbCommitNow && pEntState === L2Directory.MetaState.S),
     "EVT: WriteBackFull must not originate from shared-clean directory state")
-  assert(!(wbCommitNow && newMeta.state === L2Directory.MetaState.UU && !newMeta.clients.asUInt.orR),
-    "EVT: directory writeback must not leave unique-owner state without any client")
   // A WriteBackFull must always hit a tracked line in this inclusive L2: on a miss the
   // copyback data would be absorbed into a dead Data Storage entry while the meta write
   // would clobber whatever line occupies 'dirResult.way' (hardcoded to 0 on a miss).
