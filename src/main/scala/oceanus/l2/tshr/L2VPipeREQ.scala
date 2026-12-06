@@ -1699,7 +1699,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val up_txrsp_resp = ParallelPriorityMux(Seq(
     (s_rd_up_comp, ParallelPriorityMux(Seq(
       (p_rxreq_readunique, CCHIResp.UC.U),
-      (p_rxreq_readshared, Mux(up_txrsp_meta_state === MetaState.UU || meta_wr_state_UU, CCHIResp.UC.U, CCHIResp.SC.U)),
+      (p_rxreq_readshared, Mux(up_txrsp_meta_state === MetaState.UU ||
+                               (up_txrsp_meta_state === MetaState.US && !req_clients.asUInt.orR &&
+                                configReadSharedPromotionFromUS) ||
+                               meta_wr_state_UU, CCHIResp.UC.U, CCHIResp.SC.U)),
       (p_rxreq_makeunique, CCHIResp.UC.U)
     )))
   ))
@@ -1800,7 +1803,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val up_txdat_resp = ParallelPriorityMux(Seq(
     (p_rxreq_readunique, CCHIResp.UC.U),
-    (p_rxreq_readshared, Mux(up_txdat_meta_state === MetaState.UU || meta_wr_state_UU, CCHIResp.UC.U, CCHIResp.SC.U)),
+    (p_rxreq_readshared, Mux(up_txdat_meta_state === MetaState.UU ||
+                             (up_txdat_meta_state === MetaState.US && !req_clients.asUInt.orR &&
+                              configReadSharedPromotionFromUS) ||
+                             meta_wr_state_UU, CCHIResp.UC.U, CCHIResp.SC.U)),
     (p_rxreq_readonce, CCHIResp.UC.U)
   ))
 
