@@ -89,6 +89,27 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.consts.clientNID := io.consts.clientNID
   }
 
+  val dnRxRspValid = if (paramL2.enableDnRxInputPipeline) {
+    RegNext(io.DnRXRSP.valid, false.B)
+  } else {
+    io.DnRXRSP.valid
+  }
+  val dnRxRspBits = if (paramL2.enableDnRxInputPipeline) {
+    RegEnable(io.DnRXRSP.bits, io.DnRXRSP.valid)
+  } else {
+    io.DnRXRSP.bits
+  }
+  val dnRxDatValid = if (paramL2.enableDnRxInputPipeline) {
+    RegNext(io.DnRXDAT.valid, false.B)
+  } else {
+    io.DnRXDAT.valid
+  }
+  val dnRxDatBits = if (paramL2.enableDnRxInputPipeline) {
+    RegEnable(io.DnRXDAT.bits, io.DnRXDAT.valid)
+  } else {
+    io.DnRXDAT.bits
+  }
+
   tshrs.foreach { case t => 
     t.io.UpRXEVT := io.UpRXEVT.bits
     t.io.DnRXSNP := io.DnRXSNP.bits
@@ -101,17 +122,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.UpRXDAT.valid := io.UpRXDAT.valid && getTSHRIdFromUpTxnID(io.UpRXDAT.bits.TxnID) === t.tshrId.U
     t.io.UpRXDAT.bits := io.UpRXDAT.bits
 
-    t.io.DnRXRSP.valid := io.DnRXRSP.valid && getTSHRIdFromDnTxnID(io.DnRXRSP.bits.TxnID.get) === t.tshrId.U
-    t.io.DnRXRSP.bits := io.DnRXRSP.bits
+    t.io.DnRXRSP.valid := dnRxRspValid && getTSHRIdFromDnTxnID(dnRxRspBits.TxnID.get) === t.tshrId.U
+    t.io.DnRXRSP.bits := dnRxRspBits
 
-    t.io.DnRXDAT.valid := io.DnRXDAT.valid && getTSHRIdFromDnTxnID(io.DnRXDAT.bits.TxnID.get) === t.tshrId.U
-    t.io.DnRXDAT.bits := io.DnRXDAT.bits
+    t.io.DnRXDAT.valid := dnRxDatValid && getTSHRIdFromDnTxnID(dnRxDatBits.TxnID.get) === t.tshrId.U
+    t.io.DnRXDAT.bits := dnRxDatBits
   }
 
   assert(!io.UpRXRSP.valid || (PopCount(tshrs.map(_.io.UpRXRSP.valid)) =/= 0.U), "UpRXRSP valid but no TSHR selected, flit lost")
   assert(!io.UpRXDAT.valid || (PopCount(tshrs.map(_.io.UpRXDAT.valid)) =/= 0.U), "UpRXDAT valid but no TSHR selected, flit lost")
-  assert(!io.DnRXRSP.valid || (PopCount(tshrs.map(_.io.DnRXRSP.valid)) =/= 0.U), "DnRXRSP valid but no TSHR selected, flit lost")
-  assert(!io.DnRXDAT.valid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
+  assert(!dnRxRspValid || (PopCount(tshrs.map(_.io.DnRXRSP.valid)) =/= 0.U), "DnRXRSP valid but no TSHR selected, flit lost")
+  assert(!dnRxDatValid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
   // ----------------------------------------------------------------
 
   // -- TSHR Allocation connections

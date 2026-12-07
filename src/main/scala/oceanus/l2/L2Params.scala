@@ -44,6 +44,10 @@ import utility.Code
   *   - hitFastPathEarlyInactive: resolve the proxies' write FSMs one cycle
   *     early via an exact free-at-edge prediction of the REQ vPipe.
   *
+  * enableDnRxInputPipeline registers downstream RXRSP/RXDAT at each TSHR
+  * controller input. This elaboration-time option defaults on; disabling it
+  * restores the direct input routing.
+  *
   * These are case-class defaults, not the release-top overrides. Top_L2Top uses
   * 8 ways, 1024 sets, 32 TSHRs by default, ECC enabled, and MBIST enabled.
   */
@@ -67,6 +71,7 @@ case class L2Params(
     dirRelArbitration: String = "dirrel-high",
     dirRelSingleCycle: Boolean = true,
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
+    enableDnRxInputPipeline: Boolean = true,
     hitFastPathDsRespFlow: Boolean = true,
     hitFastPathDirRespFlow: Boolean = true,
     hitFastPathEarlyInactive: Boolean = true,
