@@ -383,6 +383,22 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   private val enableDirPlruProbe = p(L2SliceDirPlruProbeEnableKey)
   private val blockRefillFaultMode = p(L2DirectoryBlockRefillFaultModeKey).U(2.W)
 
+  // Timing-only payload pruning: corresponding valid/state controls retain reset
+  // and qualify every use of these data registers after reset.
+  private def payloadReg[T <: Data](gen: T): T = {
+    if (paramL2.enableResetPayloadPruning) Reg(gen) else RegInit(0.U.asTypeOf(gen))
+  }
+  private def payloadNext[T <: Data](next: T): T = {
+    if (paramL2.enableResetPayloadPruning) RegNext(next) else RegNext(next, 0.U.asTypeOf(next))
+  }
+  private def payloadEnable[T <: Data](next: T, enable: Bool): T = {
+    if (paramL2.enableResetPayloadPruning) {
+      RegEnable(next, enable)
+    } else {
+      RegEnable(next, 0.U.asTypeOf(next), enable)
+    }
+  }
+
   val io = IO(new Bundle {
     val toDir   = Input(Vec(nMSHR, new L2Directory.PathToDirectory))
     val fromDir = Output(Vec(nMSHR, new L2Directory.PathFromDirectory))
@@ -667,7 +683,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val readLaunchValid_s1 = RegInit(false.B)
   val readLaunchIsRepl_s1 = RegInit(false.B)
   val readLaunchIsDirRd_s1 = RegInit(false.B)
-  val readLaunchSet_s1 = RegInit(0.U(setBits.W))
+  val readLaunchSet_s1 = payloadReg(UInt(setBits.W))
   val readLaunchReplCAMHit_s1 = Wire(Bool())
   val readLaunchReplCAMUse_s1 = Wire(Bool())
   val readLaunchReplCAMAlloc_s1 = Wire(Bool())
@@ -677,12 +693,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val readLaunchReplCAMUseLane_s1 = RegInit(false.B)
   val readLaunchDirCAMUseLane_s1 = RegInit(false.B)
   val readLaunchReplCAMAllocLane_s1 = RegInit(false.B)
-  val readLaunchReplCAMIndexLane_s1 = RegInit(0.U(idxW.W))
-  val readLaunchDirCAMIndexLane_s1 = RegInit(0.U(idxW.W))
-  val readLaunchReplCAMReplLane_s1 = RegInit(0.U(replBits.W))
-  val readLaunchDirCAMReplLane_s1 = RegInit(0.U(replBits.W))
-  val readLaunchReplCAMOriginLane_s1 = RegInit(0.U(ways.W))
-  val readLaunchDirCAMOriginLane_s1 = RegInit(0.U(ways.W))
+  val readLaunchReplCAMIndexLane_s1 = payloadReg(UInt(idxW.W))
+  val readLaunchDirCAMIndexLane_s1 = payloadReg(UInt(idxW.W))
+  val readLaunchReplCAMReplLane_s1 = payloadReg(UInt(replBits.W))
+  val readLaunchDirCAMReplLane_s1 = payloadReg(UInt(replBits.W))
+  val readLaunchReplCAMOriginLane_s1 = payloadReg(UInt(ways.W))
+  val readLaunchDirCAMOriginLane_s1 = payloadReg(UInt(ways.W))
   val readLaunchReplNeedReplSRAM_s1 = RegInit(false.B)
   val readLaunchDirNeedReplSRAM_s1 = RegInit(false.B)
   val originReadValidLaunch_s1 = RegInit(false.B)
@@ -1444,7 +1460,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     dirRelSet
   }
   val originReadSet = Mux(relNeedsOrigin, relOriginSet, readReqSet)
-  val originReadSetLaunch_s1 = RegInit(0.U(setBits.W))
+  val originReadSetLaunch_s1 = payloadReg(UInt(setBits.W))
   originReadSetLaunch_s1 := originReadSet
   originReadValidLaunch_s1 := normalOriginRead || relOriginDemand
   originReadResponseValid_s1 := originReadValidLaunch_s1
@@ -1467,18 +1483,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s2_valid := RegNext(isRead, false.B)
   val s2_isRepl = RegNext(isReplRd, false.B)
   val s2_isDirRd = RegNext(isDirRd, false.B)
-  val s2_tshr = RegNext(readReqTshr, 0.U)
-  s2_set := RegNext(reqSet, 0.U)
-  val s2_tag = RegNext(readReqTag, 0.U)
+  val s2_tshr = payloadNext(readReqTshr)
+  s2_set := payloadNext(reqSet)
+  val s2_tag = payloadNext(readReqTag)
   val s2_repl_reg = if (useRRIPSram) {
     Mux(readLaunchIsRepl_s1, readLaunchReplCAMReplLane_s1, readLaunchDirCAMReplLane_s1)
   } else {
-    RegNext(replState_s1, 0.U)
+    payloadNext(replState_s1)
   }
   val s2_origin_reg = if (useOriginSram) {
     Mux(readLaunchIsRepl_s1, readLaunchReplCAMOriginLane_s1, readLaunchDirCAMOriginLane_s1)
   } else {
-    RegNext(originState_s1, 0.U)
+    payloadNext(originState_s1)
   }
   val s2_replCAMHit = readLaunchReplCAMHit_s1
   val s2_replCAMUse = readLaunchReplCAMUse_s1
@@ -1497,12 +1513,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s3_valid := RegNext(s2_valid, false.B)
   val s3_isRepl = RegNext(s2_isRepl, false.B)
   val s3_isDirRd = RegNext(s2_isDirRd, false.B)
-  val s3_tshr = RegNext(s2_tshr, 0.U)
-  s3_set := RegNext(s2_set, 0.U)
-  val s3_tag = RegNext(s2_tag, 0.U)
+  val s3_tshr = payloadNext(s2_tshr)
+  s3_set := payloadNext(s2_set)
+  val s3_tag = payloadNext(s2_tag)
   val s3_replCAMHit = RegNext(s2_replCAMHit, false.B)
-  val s3_repl_reg = RegNext(s2_repl, 0.U)
-  val s3_origin_reg = RegNext(s2_origin, 0.U)
+  val s3_repl_reg = payloadNext(s2_repl)
+  val s3_origin_reg = payloadNext(s2_origin)
   val s3_forwardRepl = Wire(UInt(replBits.W))
   val s3_forwardOrigin = Wire(UInt(ways.W))
   val s3_repl = Mux(s3_replCAMHit, s3_forwardRepl,
@@ -1512,7 +1528,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val s3_replCAMStale = RegNext(s2_replCAMStale, false.B)
   val s3_replCAMUse = RegNext(s2_replCAMUse, false.B) && !s3_replCAMStale
   s3_replCAMAlloc := RegNext(s2_replCAMAlloc, false.B)
-  val s3_replCAMIndex = RegNext(s2_replCAMIndex, 0.U)
+  val s3_replCAMIndex = payloadNext(s2_replCAMIndex)
   val s3_rrip_update = RegNext(s2_rrip_update, false.B)
   val s3_rrip_prefetch = RegNext(s2_rrip_prefetch, false.B)
   val s3_rrip_refill_prefetch = RegNext(s2_rrip_refill_prefetch, false.B)
@@ -1522,16 +1538,16 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s4_valid := RegNext(s3_valid, false.B)
   val s4_isRepl = RegNext(s3_isRepl, false.B)
   val s4_isDirRd = RegNext(s3_isDirRd, false.B)
-  val s4_tshr = RegNext(s3_tshr, 0.U)
-  s4_set := RegNext(s3_set, 0.U)
-  val s4_tag = RegNext(s3_tag, 0.U)
+  val s4_tshr = payloadNext(s3_tshr)
+  s4_set := payloadNext(s3_set)
+  val s4_tag = payloadNext(s3_tag)
   val s4_replCAMHit = RegNext(s3_replCAMHit, false.B)
-  val s4_repl = RegNext(s3_repl, 0.U)
-  val s4_origin = RegNext(s3_origin, 0.U)
+  val s4_repl = payloadNext(s3_repl)
+  val s4_origin = payloadNext(s3_origin)
   val s4_replCAMStale = RegNext(s3_replCAMStale || s3_replCAMStaleNow, false.B)
   val s4_replCAMUse = RegNext(s3_replCAMUse, false.B) && !s4_replCAMStale
   s4_replCAMAlloc := RegNext(s3_replCAMAlloc, false.B)
-  val s4_replCAMIndex = RegNext(s3_replCAMIndex, 0.U)
+  val s4_replCAMIndex = payloadNext(s3_replCAMIndex)
   val s4_rrip_update = RegNext(s3_rrip_update, false.B)
   val s4_rrip_prefetch = RegNext(s3_rrip_prefetch, false.B)
   val s4_rrip_refill_prefetch = RegNext(s3_rrip_refill_prefetch, false.B)
@@ -1769,7 +1785,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // ══════════════════════════════════════════════════════════════════
   // The registered SRAM request is issued in S2 and its raw response arrives in
   // S3. Capture the complete tag/meta row before any hit or result consumer.
-  val dirData_s4 = RegEnable(dirReadData_s2, 0.U.asTypeOf(dirReadData_s2), s3_valid)
+  val dirData_s4 = payloadEnable(dirReadData_s2, s3_valid)
 
   val tagMatch = VecInit(dirData_s4.map(_.tag === s4_tag))
   val validVec = VecInit(dirData_s4.map(_.meta.state =/= L2Directory.MetaState.I))

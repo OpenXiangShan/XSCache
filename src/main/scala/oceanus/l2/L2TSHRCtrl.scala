@@ -70,16 +70,42 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val fromClientTableEVT = Input(Vec(paramL2.mshrSize, Vec(1, Bool()))) // TODO: parameterize with coherent l2 client count
   })
 
+  // Timing-only reset distribution: reset-to-one stages preserve reset assertion
+  // while equal-depth parallel branches keep local reset release aligned.
+  private def resetBranch(name: String): Reset = {
+    if (paramL2.resetInputPipelineStages == 0) {
+      reset
+    } else {
+      (0 until paramL2.resetInputPipelineStages).foldLeft(reset.asBool) {
+        case (upstream, stage) =>
+          RegNext(upstream, true.B).suggestName(s"${name}_stage_${stage}")
+      }
+    }
+  }
+  private val controlReset = resetBranch("control_reset")
+  private val resetTshrGroupSize = paramL2.resetTreeTshrGroupSize
+  private val tshrResetBranches = Seq.tabulate(
+    (paramL2.mshrSize + resetTshrGroupSize - 1) / resetTshrGroupSize
+  ) { group =>
+    resetBranch(s"tshr_group_${group}_reset")
+  }
+
   // EVB_Q is the only request-entry pipeline. pipe=true permits simultaneous
   // enqueue/dequeue; flow=false prevents combinational bypass when empty.
   val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
-  val evb_queue = Module(new Queue(new L2VPipeREQ.FlitEVB, entries = 2, pipe = true, flow = false))
+  val evb_queue = withReset(controlReset) {
+    Module(new Queue(new L2VPipeREQ.FlitEVB, entries = 2, pipe = true, flow = false))
+  }
   evb_queue.io.enq <> arbEVB
   EVB <> evb_queue.io.deq
 
   // -- RX channel connections
-  val tshrs = Seq.tabulate(paramL2.mshrSize)(i => Module(new L2TSHR(sliceNum, i)))
+  val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
+    withReset(tshrResetBranches(i / resetTshrGroupSize)) {
+      Module(new L2TSHR(sliceNum, i))
+    }
+  }
 
   tshrs.zipWithIndex.foreach { case (t, i) =>
     t.io.consts.tshrId := i.U
@@ -90,7 +116,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
 
   val dnRxRspValid = if (paramL2.enableDnRxInputPipeline) {
-    RegNext(io.DnRXRSP.valid, false.B)
+    withReset(controlReset) {
+      RegNext(io.DnRXRSP.valid, false.B)
+    }
   } else {
     io.DnRXRSP.valid
   }
@@ -100,7 +128,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     io.DnRXRSP.bits
   }
   val dnRxDatValid = if (paramL2.enableDnRxInputPipeline) {
-    RegNext(io.DnRXDAT.valid, false.B)
+    withReset(controlReset) {
+      RegNext(io.DnRXDAT.valid, false.B)
+    }
   } else {
     io.DnRXDAT.valid
   }
@@ -136,13 +166,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // ----------------------------------------------------------------
 
   // -- TSHR Allocation connections
-  val tshrAlloc = Module(new L2TSHRAlloc(new L2TSHRAllocConfig(
-    cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
-    resv = Seq(
-      (paramL2.mshrSize - 1, L2TSHRResvTarget.L2EVB),
-      (paramL2.mshrSize - 2, L2TSHRResvTarget.L1EVT),
-      (paramL2.mshrSize - 3, L2TSHRResvTarget.L3SNP)) // TODO: parameterize reservation
-  )))
+  val tshrAlloc = withReset(resetBranch("tshr_alloc_reset")) {
+    Module(new L2TSHRAlloc(new L2TSHRAllocConfig(
+      cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
+      resv = Seq(
+        (paramL2.mshrSize - 1, L2TSHRResvTarget.L2EVB),
+        (paramL2.mshrSize - 2, L2TSHRResvTarget.L1EVT),
+        (paramL2.mshrSize - 3, L2TSHRResvTarget.L3SNP)) // TODO: parameterize reservation
+    )))
+  }
 
   tshrAlloc.io.fromTSHRCtrl.RXEVT <> io.UpRXEVT
   tshrAlloc.io.fromTSHRCtrl.RXSNP <> io.DnRXSNP
@@ -162,13 +194,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // the refill TSHRs whose commits would unblock it may hold EVBs queued behind
   // that head (s5011 deadlock: T1/T2/T10 circular wait). Rotate past the blocked
   // head so deliverable EVBs drain; the blocked one re-participates next rotation.
-  hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
+  withReset(resetBranch("up_txevb_reset")) {
+    hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
+  }
 
   // rotateOnBlock observability: every blocked (valid && !ready) cycle rotates the
   // RR base once; the histogram records the consecutive-rotation length of each
   // blocked episode, so a pathological spin shows up as a long tail.
   XSPerfAccumulate("TSHRsToUpTXEVB_rotateOnBlock", EVB.valid && !EVB.ready)
-  val evbRotateLen = RegInit(0.U(32.W))
+  val evbRotateLen = withReset(controlReset) {
+    RegInit(0.U(32.W))
+  }
   when (EVB.fire) {
     evbRotateLen := 0.U
   }.elsewhen (EVB.valid && !EVB.ready) {
@@ -177,20 +213,31 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 0, 40, 2, right_strict = true)
   XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 40, 800, 40, left_strict = true)
 
-  fastArb(tshrs.map(_.io.UpTXSNP), io.UpTXSNP, Some("TSHRsToUpTXSNP"))
-
-  fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
-  fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
-
-  fastArb(tshrs.map(_.io.DnTXREQ), io.DnTXREQ, Some("TSHRsToDnTXREQ"))
-
-  hierarchicalFastArb(tshrs.map(_.io.DnTXRSP), io.DnTXRSP, Some("TSHRsToDnTXRSP"),
-    groupSize = 8, rotateOnBlock = false)
-  fastArb(tshrs.map(_.io.DnTXDAT), io.DnTXDAT, Some("TSHRsToDnTXDAT"))
+  withReset(resetBranch("up_txsnp_reset")) {
+    fastArb(tshrs.map(_.io.UpTXSNP), io.UpTXSNP, Some("TSHRsToUpTXSNP"))
+  }
+  withReset(resetBranch("up_txrsp_reset")) {
+    fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
+  }
+  withReset(resetBranch("up_txdat_reset")) {
+    fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
+  }
+  withReset(resetBranch("dn_txreq_reset")) {
+    fastArb(tshrs.map(_.io.DnTXREQ), io.DnTXREQ, Some("TSHRsToDnTXREQ"))
+  }
+  withReset(resetBranch("dn_txrsp_reset")) {
+    hierarchicalFastArb(tshrs.map(_.io.DnTXRSP), io.DnTXRSP, Some("TSHRsToDnTXRSP"),
+      groupSize = 8, rotateOnBlock = false)
+  }
+  withReset(resetBranch("dn_txdat_reset")) {
+    fastArb(tshrs.map(_.io.DnTXDAT), io.DnTXDAT, Some("TSHRsToDnTXDAT"))
+  }
   // ----------------------------------------------------------------
 
   // -- Directory connections
-  val directory = Module(new Directory)
+  val directory = withReset(resetBranch("directory_reset")) {
+    Module(new Directory)
+  }
 
   directory.io.toDir.zip(tshrs.map(_.io.toDir)).foreach { case (sink, source) => { 
     sink := source 
@@ -205,7 +252,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // ----------------------------------------------------------------
 
   // -- Data Storage connections
-  val dataStorage = Module(new DataStorage)
+  val dataStorage = withReset(resetBranch("data_storage_reset")) {
+    Module(new DataStorage)
+  }
 
   dataStorage.io.fromTSHR.zip(tshrs.map(_.io.toDS)).foreach { case (sink, source) => {
     sink := source
