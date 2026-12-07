@@ -802,8 +802,12 @@ class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
 
   def toPrefetchReq(): PrefetchReq = {
     val req = Wire(new PrefetchReq)
+    req := 0.U.asTypeOf(req)
     req.tag := parseFullAddress(get_pf_paddr())._1
     req.set := parseFullAddress(get_pf_paddr())._2
+    req.pc := 0.U
+    req.hermes := false.B
+    req.hermesBypass := false.B
     req.vaddr.foreach(_ := vaddrNoOffset)
     req.needT := needT
     req.source := source
@@ -1267,7 +1271,7 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
     val req = new PrefetchReq
     val issueOffset = SInt(offsetWidth.W)
   }
-  val s1_req = Reg(new PrefetchReq)
+  val s1_req = RegInit(0.U.asTypeOf(new PrefetchReq))
   val s1_issueOffset = RegInit(0.S(offsetWidth.W))
   // Flow through while empty, but do not propagate downstream ready back to s1.
   val reqSkidBuffer = Module(new Queue(new PBestOffsetReq, entries = 1, pipe = false, flow = true))
@@ -1278,6 +1282,9 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   when(s0_fire) {
     s1_req.tag := parseFullAddress(s0_newAddr)._1
     s1_req.set := parseFullAddress(s0_newAddr)._2
+    s1_req.pc := 0.U
+    s1_req.hermes := false.B
+    s1_req.hermesBypass := false.B
     s1_req.needT := io.train.bits.needT
     s1_req.source := io.train.bits.source
     s1_issueOffset := issueOffset.asSInt

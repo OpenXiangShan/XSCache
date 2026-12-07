@@ -1031,7 +1031,7 @@ class PrefetchFilterEntry(implicit p: Parameters) extends CDPBundle {
     val req = Wire(new PrefetchReq)
 
     val fullAddr = Cat(pTag, 0.U(log2Ceil(blockBytes).W))
-    req := DontCare
+    req := 0.U.asTypeOf(req)
     req.tag := parseFullAddress(fullAddr)._1
     req.set := parseFullAddress(fullAddr)._2
     req.pfSource := MemReqSource.Prefetch2L2CDP.id.U

@@ -32,6 +32,7 @@ class PfStatInMSHRBundle()(implicit p: Parameters) extends L2Bundle {
   val hitPf = Bool()
   val hitPfReqSrc = UInt(MemReqSource.reqSourceBits.W)
   val hitPfLatency = UInt(timestampBits.W)
+  val hermesMerge = Valid(UInt(fullAddressBits.W))
 
   // prefetch request leaves RequestBuffer (issued/released or merged by demand)
   val pfReleaseFromReqBuffer = Bool()

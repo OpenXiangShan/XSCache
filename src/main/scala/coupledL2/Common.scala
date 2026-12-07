@@ -89,6 +89,8 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   // For Intent
   val fromL2pft = prefetchOpt.map(_ => Bool()) // Is the prefetch req from L2(BOP) or from L1 prefetch?
                                           // If true, MSHR should send an ack to L2 prefetcher.
+  val hermes = prefetchOpt.map(_ => Bool())
+  val hermesBypass = prefetchOpt.map(_ => Bool())
   val needHint = prefetchOpt.map(_ => Bool())
   val cdpPfDepth = if (hasCDP) prefetchOpt.map(_ => UInt(cdpPfDepthBits.get.W)) else None
 
@@ -147,9 +149,30 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val memAttr = chiOpt.map(_ => new MemAttr)
   val traceTag = chiOpt.map(_ => Bool())
 
+  def chiReqQos: UInt = {
+    Mux(
+      MemReqSource.isL1Prefetch(reqSource),
+      8.U(QOS_WIDTH.W),
+      Mux(MemReqSource.isL2Prefetch(reqSource), 1.U(QOS_WIDTH.W), Fill(QOS_WIDTH, 1.U(1.W)))
+    )
+  }
+
+  def hermesSourceCode: UInt = MuxLookup(reqSource, 15.U)(Seq(
+    MemReqSource.Prefetch2L2Stream.id.U  -> 0.U,
+    MemReqSource.Prefetch2L2Stride.id.U  -> 1.U,
+    MemReqSource.Prefetch2L2Berti.id.U   -> 2.U,
+    MemReqSource.Prefetch2L2SMS.id.U     -> 3.U,
+    MemReqSource.Prefetch2L2NL.id.U      -> 4.U,
+    MemReqSource.Prefetch2L2BOP.id.U     -> 5.U,
+    MemReqSource.Prefetch2L2PBOP.id.U    -> 6.U,
+    MemReqSource.Prefetch2L2TP.id.U      -> 7.U,
+    MemReqSource.Prefetch2L2CDP.id.U     -> 8.U,
+    MemReqSource.CPULoadData.id.U        -> 9.U
+  ))
+
   def toCHIREQBundle(): CHIREQ = {
     val req = WireInit(0.U.asTypeOf(new CHIREQ()))
-    req.qos := Fill(QOS_WIDTH, 1.U(1.W)) - 1.U // TODO
+    req.qos := chiReqQos
     req.tgtID := tgtID.getOrElse(0.U)
     req.srcID := srcID.getOrElse(0.U)
     req.txnID := txnID.getOrElse(0.U)
@@ -164,6 +187,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
     req.snpAttr := true.B
     req.order := OrderEncodings.None
     req.mpam.foreach(_ := MPAM(req.ns))
+    req.rsvdc := Mux(hermes.getOrElse(false.B), hermesSourceCode, 0.U)
     req
   }
 }
@@ -396,11 +420,28 @@ class PrefetchCtrlFromCore extends Bundle {
   val l2_pf_delay_latency = UInt(10.W)
 }
 
+class HermesRequest extends Bundle {
+  val addr = UInt(64.W)
+  val pc = UInt(64.W)
+  val source = UInt(MemReqSource.reqSourceBits.W)
+}
+
 class PrefetchRecv extends Bundle {
   val addr = UInt(64.W)
+  val pc = UInt(64.W)
   val pf_source = UInt(MemReqSource.reqSourceBits.W)
   val addr_valid = Bool()
   val pf_en = Bool()
+  val hermes = Bool()
+}
+
+// Completion feedback for the L1 Hermes predictor.  The address is a cache
+// line address and the off-chip bit is derived from the L2 MSHR completion
+// path when the LLC response is not directly visible here.
+class HermesFeedback extends Bundle {
+  val addr = UInt(64.W)
+  val offchip = Bool()
+  val merged = Bool()
 }
 
 // custom l2 - l1 prefetch control interface
@@ -409,6 +450,7 @@ class L2ToL1PfCtrl extends Bundle {
   val strideDegree = UInt(2.W)
   val bertiDegree = UInt(2.W)
   val smsDegree = UInt(2.W)
+  val hermesFeedback = Valid(new HermesFeedback)
 }
 
 object L2ToL1PfCtrl {
@@ -418,6 +460,8 @@ object L2ToL1PfCtrl {
     ctrl.strideDegree := 1.U
     ctrl.bertiDegree := 1.U
     ctrl.smsDegree := 1.U
+    ctrl.hermesFeedback.valid := false.B
+    ctrl.hermesFeedback.bits := 0.U.asTypeOf(new HermesFeedback)
     ctrl
   }
 }

@@ -365,7 +365,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val a_task = {
     val oa = io.tasks.txreq.bits
     oa := 0.U.asTypeOf(io.tasks.txreq.bits.cloneType)
-    oa.qos := Fill(QOS_WIDTH, 1.U(1.W)) - 1.U // TODO
+    oa.qos := Mux(
+      release_valid2,
+      Fill(QOS_WIDTH, 1.U(1.W)),
+      req.chiReqQos
+    )
     oa.tgtID := Mux(!state.s_reissue.getOrElse(false.B), srcid_retryack, 0.U)
     oa.srcID := 0.U
     oa.txnID := io.id
@@ -1184,7 +1188,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.dataRefill.valid := rxdat.valid && rxdatLastValid
   io.dataRefill.bits.isDemand := req_acquire || req_get
   io.dataRefill.bits.isPrefetch := req_prefetch
+  io.dataRefill.bits.hermes := req.hermes.getOrElse(false.B)
+  io.dataRefill.bits.hermesBypass := req.hermesBypass.getOrElse(false.B)
   io.dataRefill.bits.pfReqSrc := req.reqSource
+  io.dataRefill.bits.pc := req.pc.getOrElse(0.U)
   io.dataRefill.bits.addr := Cat(req.tag, req.set, 0.U(offsetBits.W))
   io.dataRefill.bits.latency := timer
 
@@ -1461,7 +1468,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   // time stamp
   val acquire_period = Option.when(cacheParams.enablePerf)(IO(ValidIO(UInt(64.W))))
   val release_period = Option.when(cacheParams.enablePerf)(IO(ValidIO(UInt(64.W))))
+  val txreq_wait = Option.when(cacheParams.enablePerf)(IO(ValidIO(UInt(64.W))))
   if (cacheParams.enablePerf) {
+    val alloc_ts = RegEnable(timer, io.alloc.valid)
     val acquire_start = io.tasks.txreq.fire && !state.s_acquire
     val release_start = io.tasks.mainpipe.fire && !state.s_release
     val acquire_ts = RegEnable(timer, acquire_start)
@@ -1473,5 +1482,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     acquire_period.get.bits := timer - acquire_ts
     release_period.get.valid := release_finish && !RegNext(release_finish)
     release_period.get.bits := timer - release_ts
+    // Internal wait from MSHR allocation to the first TXREQ, outside acquire_period.
+    txreq_wait.get.valid := acquire_start
+    txreq_wait.get.bits := timer - alloc_ts
   }
 }

@@ -30,6 +30,18 @@ import xscache.coupledL2.MetaData._
 import xscache.chi.{CHIREQ, HasCHIOpcodes}
 import xscache.chi.CHICohStates._
 
+class L2LineReplacementTrace(implicit p: Parameters) extends L2Bundle {
+  val setIdx = UInt(setBits.W)
+  val way = UInt(wayBits.W)
+  val tag = UInt(tagBits.W)
+  val lineAddr = UInt(fullAddressBits.W)
+  val reqSource = UInt(MemReqSource.reqSourceBits.W)
+  val reqChannel = UInt(3.W)
+  val reqOpcode = UInt(3.W) // refill task opcode, not the original demand opcode
+  val victimPrefetched = Bool()
+  val victimAccessed = Bool()
+}
+
 class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
   val io = IO(new Bundle() {
     /* receive task from arbiter at stage 2 */
@@ -726,6 +738,34 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     u.bits.victimPfSource := io.replResp.bits.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)
   }
 
+  // Exact valid-line replacements, counted only when the refill commits its new tag.
+  val lineReplacementExact = io.tagWReq.valid && need_repl && req_s3.fromA
+  XSPerfAccumulate("l2_line_replacement_exact", lineReplacementExact)
+  val replacementSetStep = math.max(1, (cacheParams.sets + 63) / 64)
+  XSPerfHistogram("l2_line_replacement_set_region", perfCnt = io.replResp.bits.set,
+    enable = lineReplacementExact, start = 0, stop = cacheParams.sets, step = replacementSetStep)
+
+  // Select this table with --dump-select-db for offline line-frequency analysis.
+  // No line frequency is inferred in hardware.
+  if (cacheParams.enableMonitor && !cacheParams.FPGAPlatform) {
+    val traceTable = ChiselDB.createRuntimeGatedTable(
+      s"L2LineReplacementTrace_hart${cacheParams.hartId}_slice${p(SliceIdKey)}",
+      new L2LineReplacementTrace
+    )
+    val trace = Wire(new L2LineReplacementTrace)
+    trace.setIdx := io.replResp.bits.set
+    trace.way := io.replResp.bits.way
+    trace.tag := io.replResp.bits.tag
+    trace.lineAddr := restoreAddress(Cat(io.replResp.bits.tag, io.replResp.bits.set, 0.U(offsetBits.W)), p(SliceIdKey))
+    trace.reqSource := req_s3.reqSource
+    trace.reqChannel := req_s3.channel
+    trace.reqOpcode := req_s3.opcode
+    trace.victimPrefetched := io.replResp.bits.meta.prefetch.getOrElse(false.B)
+    trace.victimAccessed := io.replResp.bits.meta.accessed
+    traceTable.log(trace, lineReplacementExact,
+      s"L2${cacheParams.hartId}_${p(SliceIdKey)}", clock, reset)
+  }
+
   io.prefetchTrain.foreach {
     train =>      
       // --------------------- CDP ---------------------
@@ -743,6 +783,24 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
         io.replResp.bits.meta.prefetch.getOrElse(false.B) && 
         io.replResp.bits.meta.prefetchSrc.getOrElse(false.B) === PfSource.CDP.id.U
 
+      val l2_prefetch_unused_evict = task_s3.valid && mshr_refill_s3 && req_s3.replTask &&
+        !io.replResp.bits.retry && !io.replResp.bits.meta.accessed &&
+        io.replResp.bits.meta.prefetch.getOrElse(false.B)
+      val l2_prefetch_unused_sources = Seq(
+        "SMS" -> PfSource.SMS.id,
+        "BOP" -> PfSource.BOP.id,
+        "PBOP" -> PfSource.PBOP.id,
+        "Stream" -> PfSource.Stream.id,
+        "Stride" -> PfSource.Stride.id,
+        "TP" -> PfSource.TP.id,
+        "Berti" -> PfSource.Berti.id,
+        "NextLine" -> PfSource.NL.id,
+        "CDP" -> PfSource.CDP.id
+      )
+      for ((name, sourceId) <- l2_prefetch_unused_sources) {
+        XSPerfAccumulate(s"l2prefetchUseless$name",
+          l2_prefetch_unused_evict && io.replResp.bits.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U) === sourceId.U)
+      }
       if (hasCDP) {
         train.bits.cdp_vpn_train_valid.get  := cdp_vpn_train_valid
         train.bits.cdp_filter_train_hit.get := cdp_filter_train_hit
@@ -1136,6 +1194,80 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   XSPerfAccumulate("b_req_hit", hit_s3 && req_s3.fromB)
   XSPerfAccumulate("b_req_miss", miss_s3 && req_s3.fromB)
 
+  // Read/write classification is exact at this observation point: A-channel
+  // Acquire/Get requests are reads, while C-channel requests are writes.
+  val l2_read_req_s3 = task_s3.valid && req_acquire_s3 || task_s3.valid && req_get_s3
+  val l2_write_req_s3 = task_s3.valid && sinkC_req_s3
+  val l2_read_hit_s3 = l2_read_req_s3 && hit_s3
+  val l2_read_miss_s3 = l2_read_req_s3 && miss_s3
+  val l2_write_hit_s3 = l2_write_req_s3 && hit_s3
+  val l2_write_miss_s3 = l2_write_req_s3 && miss_s3
+  XSPerfAccumulate("l2_read_req", l2_read_req_s3)
+  XSPerfAccumulate("l2_read_hit", l2_read_hit_s3)
+  XSPerfAccumulate("l2_read_miss", l2_read_miss_s3)
+  XSPerfAccumulate("l2_write_req", l2_write_req_s3)
+  XSPerfAccumulate("l2_write_hit", l2_write_hit_s3)
+  XSPerfAccumulate("l2_write_miss", l2_write_miss_s3)
+
+  // Measure local MainPipe service latency. Hit requests end when their D
+  // response fires; miss requests end when an MSHR is allocated. The stage
+  // timestamp follows the same S3/S4/S5 path as the task.
+  val l2ServiceStartS3 = RegEnable(GTimer(), task_s2.valid && !task_s2.bits.mshrTask)
+  val l2ServiceValidS3 = RegEnable(task_s2.valid && !task_s2.bits.mshrTask, task_s2.valid)
+  val l2ServiceStartS4 = RegEnable(l2ServiceStartS3, task_s3.valid && !req_drop_s3)
+  val l2ServiceValidS4 = RegEnable(l2ServiceValidS3, task_s3.valid && !req_drop_s3)
+  val l2ServiceStartS5 = RegEnable(l2ServiceStartS4, task_s4.valid && !req_drop_s4)
+  val l2ServiceValidS5 = RegEnable(l2ServiceValidS4, task_s4.valid && !req_drop_s4)
+
+  val readHitS4 = RegEnable(l2_read_hit_s3, task_s3.valid && !req_drop_s3)
+  val readHitS5 = RegEnable(readHitS4, task_s4.valid && !req_drop_s4)
+  val readMissS4 = RegEnable(l2_read_miss_s3, task_s3.valid && !req_drop_s3)
+  val readMissS5 = RegEnable(readMissS4, task_s4.valid && !req_drop_s4)
+  val writeHitS4 = RegEnable(l2_write_hit_s3, task_s3.valid && !req_drop_s3)
+  val writeHitS5 = RegEnable(writeHitS4, task_s4.valid && !req_drop_s4)
+  val writeMissS4 = RegEnable(l2_write_miss_s3, task_s3.valid && !req_drop_s3)
+  val writeMissS5 = RegEnable(writeMissS4, task_s4.valid && !req_drop_s4)
+
+  val readHitS3Fire = d_s3.fire && l2_read_hit_s3 && l2ServiceValidS3
+  val readHitS4Fire = d_s4.fire && readHitS4 && l2ServiceValidS4
+  val readHitS5Fire = d_s5.fire && readHitS5 && l2ServiceValidS5
+  val writeHitS3Fire = d_s3.fire && l2_write_hit_s3 && l2ServiceValidS3
+  val writeHitS4Fire = d_s4.fire && writeHitS4 && l2ServiceValidS4
+  val writeHitS5Fire = d_s5.fire && writeHitS5 && l2ServiceValidS5
+  val readMissFire = io.toMSHRCtl.mshr_alloc_s3.valid && l2_read_miss_s3 && l2ServiceValidS3
+  val writeMissFire = io.toMSHRCtl.mshr_alloc_s3.valid && l2_write_miss_s3 && l2ServiceValidS3
+
+  val readHitLatency = MuxCase(0.U(64.W), Seq(
+    readHitS3Fire -> (GTimer() - l2ServiceStartS3),
+    readHitS4Fire -> (GTimer() - l2ServiceStartS4),
+    readHitS5Fire -> (GTimer() - l2ServiceStartS5)
+  ))
+  val writeHitLatency = MuxCase(0.U(64.W), Seq(
+    writeHitS3Fire -> (GTimer() - l2ServiceStartS3),
+    writeHitS4Fire -> (GTimer() - l2ServiceStartS4),
+    writeHitS5Fire -> (GTimer() - l2ServiceStartS5)
+  ))
+  val readMissLatency = GTimer() - l2ServiceStartS3
+  val writeMissLatency = GTimer() - l2ServiceStartS3
+  val readHitSample = readHitS3Fire || readHitS4Fire || readHitS5Fire
+  val writeHitSample = writeHitS3Fire || writeHitS4Fire || writeHitS5Fire
+
+  XSPerfAccumulate("l2_read_hit_processing_time_sum", Mux(readHitSample, readHitLatency, 0.U))
+  XSPerfAccumulate("l2_read_hit_processing_time_cnt", readHitSample)
+  XSPerfAccumulate("l2_read_miss_processing_time_sum", Mux(readMissFire, readMissLatency, 0.U))
+  XSPerfAccumulate("l2_read_miss_processing_time_cnt", readMissFire)
+  XSPerfAccumulate("l2_write_hit_processing_time_sum", Mux(writeHitSample, writeHitLatency, 0.U))
+  XSPerfAccumulate("l2_write_hit_processing_time_cnt", writeHitSample)
+  XSPerfAccumulate("l2_write_miss_processing_time_sum", Mux(writeMissFire, writeMissLatency, 0.U))
+  XSPerfAccumulate("l2_write_miss_processing_time_cnt", writeMissFire)
+
+  // Separate fixed hits from demand hits covered by a prefetched line. These
+  // set histograms make a fixHitRate anomaly attributable to hot set ranges.
+  val l2_fix_hit_s3 = l2_read_hit_s3 && !metaOnHit_s3.prefetch.getOrElse(false.B)
+  val l2_prefetch_cover_hit_s3 = l2_read_hit_s3 && metaOnHit_s3.prefetch.getOrElse(false.B)
+  XSPerfAccumulate("l2_fix_hit", l2_fix_hit_s3)
+  XSPerfAccumulate("l2_prefetch_cover_hit", l2_prefetch_cover_hit_s3)
+
   XSPerfHistogram("a_req_access_way", perfCnt = dirResult_s3.way,
     enable = task_s3.valid && !mshr_req_s3 && req_s3.fromA, start = 0, stop = cacheParams.ways, step = 1)
   XSPerfHistogram("a_req_hit_way", perfCnt = dirResult_s3.way,
@@ -1143,16 +1275,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   XSPerfHistogram("a_req_miss_way_choice", perfCnt = dirResult_s3.way,
     enable = miss_s3 && req_s3.fromA, start = 0, stop = cacheParams.ways, step = 1)
   
-  XSPerfHistogram("a_req_access_set", perfCnt = task_s3.bits.set,
-    enable = task_s3.valid && !mshr_req_s3 && req_s3.fromA,
-    start = 0, stop = cacheParams.sets, step = cacheParams.sets / 64)
-  XSPerfHistogram("a_req_hit_set", perfCnt = task_s3.bits.set,
-    enable = hit_s3 && req_s3.fromA,
-    start = 0, stop = cacheParams.sets, step = cacheParams.sets / 64)
-  XSPerfHistogram("a_req_miss_set", perfCnt = task_s3.bits.set,
-    enable = miss_s3 && req_s3.fromA,
-    start = 0, stop = cacheParams.sets, step = cacheParams.sets / 64)
-
   // pipeline stages for TX and sourceD reqs
   val pipe_len = Seq(5.U, 4.U, 3.U)
   val sourceD_pipe_len = ParallelMux(d.map(_.fire), pipe_len)

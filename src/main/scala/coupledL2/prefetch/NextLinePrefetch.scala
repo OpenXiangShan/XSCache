@@ -646,10 +646,13 @@ class NextLinePrefetch(implicit p: Parameters) extends NLModule {
   //cache address is [cacheTag,cacheSet,cacheBank,cacheOffset]
   io.req.bits.tag := sendingTag //sendingTag=[cacheTag,cacheset[cacheBit-1:cacheBit-2]]
   io.req.bits.set := sendingSet //sendingSet=[cacheSet[cacheBit-3:0],cacheBank] 
+  io.req.bits.pc := 0.U
   io.req.bits.vaddr.foreach(_ := 0.U)  
   io.req.bits.needT := true.B  
   io.req.bits.source := 0.U  
   io.req.bits.pfSource := MemReqSource.Prefetch2L2NL.id.U  
+  io.req.bits.hermes := false.B
+  io.req.bits.hermesBypass := false.B
 
   // ========== performance counter==========
   XSPerfAccumulate("nlTotalTrainTimes", io.enable && io.train.fire)//nl accept req times

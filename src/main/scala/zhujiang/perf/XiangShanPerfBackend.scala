@@ -38,6 +38,8 @@ private class XiangShanPerfCollector(specs: Seq[ZJPerfEventSpec])(implicit p: Pa
   specs.zip(events.events).foreach {
     case (spec: ZJPerfAccumulateSpec, event) =>
       XSPerfAccumulate(spec.name, event.value, level(spec.level))
+    case (spec: ZJPerfSnapshotSpec, event) =>
+      XiangShanUtilityPerfBackend.snapshotEvent(spec.name, event.value)
     case (spec: ZJPerfMaxSpec, event) =>
       XSPerfMax(spec.name, event.value, event.enable, level(spec.level))
     case (spec: ZJPerfDistributionSpec, event) =>
@@ -87,6 +89,19 @@ object XiangShanUtilityPerfBackend extends ZJPerfBackend {
     }
   }
 
+  private[perf] def snapshotEvent(name: String, value: UInt)(implicit p: Parameters): Unit = {
+    if (enabled) {
+      val owner = chisel3.XSCompatibility.currentModule
+      utility.XSLog.registerCaller { ctrl =>
+        val live = tapOrGet(value)
+        val start = RegInit(0.U(64.W))
+        when(ctrl.clean) { start := live }
+        utility.XSPerfPrint(owner)(ctrl.dump, p"${name}_live_start, $start\n")
+        utility.XSPerfPrint(owner)(ctrl.dump, p"${name}_live_end, $live\n")
+      }
+    }
+  }
+
   private def emptyExport: ZJPerfExport = {
     val output = Wire(new ZJPerfExport(Seq.empty))
     output := DontCare
@@ -126,6 +141,7 @@ object XiangShanUtilityPerfBackend extends ZJPerfBackend {
 
   private def withOwnerPath(spec: ZJPerfEventSpec, ownerPath: String): ZJPerfEventSpec = spec match {
     case event: ZJPerfAccumulateSpec   => event.copy(ownerPath = ownerPath)
+    case event: ZJPerfSnapshotSpec     => event.copy(ownerPath = ownerPath)
     case event: ZJPerfMaxSpec          => event.copy(ownerPath = ownerPath)
     case event: ZJPerfDistributionSpec => event.copy(ownerPath = ownerPath)
     case event: ZJPerfHistogramSpec    => event.copy(ownerPath = ownerPath)
@@ -161,6 +177,11 @@ object XiangShanUtilityPerfBackend extends ZJPerfBackend {
       } else if (levelEnabled(perfLevel)) {
         pending += PendingEvent(ZJPerfAccumulateSpec(name, perfLevel, ownerId), value, true.B)
       }
+    }
+
+    override def snapshot(name: String, value: UInt)(implicit p: Parameters): Unit = {
+      if (kind == ZJPerfScopeKind.Normal) snapshotEvent(name, value)
+      else if (enabled) pending += PendingEvent(ZJPerfSnapshotSpec(name, ZJPerfLevel.VERBOSE, ownerId), value, true.B)
     }
 
     override def max(name: String, value: UInt, enable: Bool, perfLevel: ZJPerfLevel.Value)
