@@ -39,6 +39,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val io = IO(new Bundle {
 
     val consts = Input(new L2TSHRConsts(sliceNum))
+    val req_reset = Input(Reset())
+    val snp_reset = Input(Reset())
+    val evt_reset = Input(Reset())
 
     val toDir = Output(new L2Directory.PathToDirectory)
     val fromDir = Input(new L2Directory.PathFromDirectory)
@@ -168,7 +171,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   io.valid := tshr_valid
 
 
-  val vPipeREQ = Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
+  private def vPipeReset(input: Reset): Reset = {
+    if (paramL2.bypassResetGen) input.asBool else input.asAsyncReset
+  }
+
+  val vPipeREQ = withReset(vPipeReset(io.req_reset)) {
+    Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
+  }
 
   // meta
   val dirResult = Reg(new L2Directory.MetaReadResult)
@@ -503,8 +512,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
 
   // -- vPipes and TSHR local modules
-  val vPipeEVT = Module(new L2VPipeEVT(Seq(/*TODO: client devices*/), sliceNum))
-  val vPipeSNP = Module(new L2VPipeSNP(Seq(/*TODO: client devices*/), sliceNum))
+  val vPipeEVT = withReset(vPipeReset(io.evt_reset)) {
+    Module(new L2VPipeEVT(Seq(/*TODO: client devices*/), sliceNum))
+  }
+  val vPipeSNP = withReset(vPipeReset(io.snp_reset)) {
+    Module(new L2VPipeSNP(Seq(/*TODO: client devices*/), sliceNum))
+  }
   val snoopAgent = Module(new L2SnoopAgent(sliceNum))
 
   vPipeEVT.io.consts := io.consts
