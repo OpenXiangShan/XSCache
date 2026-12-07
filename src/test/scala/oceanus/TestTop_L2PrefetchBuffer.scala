@@ -73,15 +73,17 @@ object TestTop_L2PrefetchBufferStorage extends App with ChiselSim {
     assert(query(a + 56) && !query(b, 1), "lookup uses the full PA >> 6")
     assert(dut.io.result(0).line.data.peek().litValue == 123)
     fill(b, 456); dut.clock.step(); idle()
-    fill(c); assert(flag(dut.io.dropped)); dut.clock.step(); idle()
-    assert(query(a) && query(b, 1) && dut.io.occupancy.peek().litValue == 2)
     fill(a, 999); assert(flag(dut.io.dropped)); dut.clock.step(); idle()
     assert(query(a) && dut.io.result(0).line.data.peek().litValue == 123, "duplicate preserves resident data")
+    fill(c); assert(!flag(dut.io.dropped)); dut.clock.step(); idle()
+    assert(!query(a) && query(c) && query(b, 1) && dut.io.occupancy.peek().litValue == 2,
+      "full buffer replaces the lowest resident slot")
+    assert(query(b))
     dut.io.consume(0).poke(true.B)
-    fill(c, 789); dut.clock.step(); idle()
-    assert(!query(a) && query(c, 1), "consume and fill can share a released slot")
+    fill(a, 789); assert(!flag(dut.io.dropped)); dut.clock.step(); idle()
+    assert(!query(b) && query(a, 1) && query(c), "released slot wins over resident victim")
     dut.io.consume(1).poke(true.B)
-    assert(query(b)); dut.io.consume(0).poke(true.B)
+    dut.io.consume(0).poke(true.B)
     dut.clock.step(); idle()
     assert(dut.io.occupancy.peek().litValue == 0)
 
@@ -118,7 +120,7 @@ object TestTop_L2PrefetchBufferStorage extends App with ChiselSim {
       dut.io.result(1 - port).line.data.expect(456.U)
       println(s"PF_DOWNGRADE_PORT_PASS op=$op port=$port consumedShared=true unrelatedDataAndUniquePreserved=true")
     }
-    println("PREFETCH_BUFFER_STORAGE_PASS full/drop duplicate parallel-consume snoop-classification snoop-fill-priority")
+    println("PREFETCH_BUFFER_STORAGE_PASS full/replace duplicate parallel-consume snoop-classification snoop-fill-priority")
   }
 }
 

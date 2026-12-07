@@ -24,6 +24,8 @@ object L2PrefetchBuffer {
 }
 
 /** Clean, fully associative side storage. No eviction or response traffic.
+  * ReadClean admits only UC/SC (checked by L2TSHR), never dirty responsibility.
+  * Even a unique resident can therefore be discarded on replacement.
   * Queries run independently of Directory hits; consumption is qualified by
   * REQ execution. A hit transfers the complete line to its demand TSHR on that
   * edge, so the slot can be released immediately without losing stalled data.
@@ -84,10 +86,15 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   val duplicate = (0 until entries).map(i => valid(i) && lines(i).blockPA === io.fill.bits.blockPA).reduce(_ || _)
   val fillKilled = (invalidatingSnoop && snoopBlockPA === io.fill.bits.blockPA) ||
     (0 until lookupPorts).map(port => io.consume(port) && io.lookup(port).bits === io.fill.bits.blockPA).reduce(_ || _)
-  val install = io.fill.fire && free.asUInt.orR && !duplicate && !fillKilled &&
+  val replaceable = VecInit((0 until entries).map(i => valid(i) && !remove(i)))
+  // Prefer the lowest free slot, including same-cycle consumption/invalidation.
+  // Otherwise replace the lowest resident slot. All residents are clean;
+  // unique permission alone carries no writeback responsibility.
+  val target = Mux(free.asUInt.orR, PriorityEncoderOH(free.asUInt),
+    PriorityEncoderOH(replaceable.asUInt))
+  val install = io.fill.fire && target.orR && !duplicate && !fillKilled &&
     !io.fill.bits.snoopedInvalidation
-  val target = PriorityEncoderOH(free.asUInt)
-  // A full buffer drops the arriving clean line; it never waits for eviction.
+  // Full-buffer replacement completes on this edge without eviction traffic.
   io.fill.ready := true.B
   io.dropped := io.fill.fire && !install
   for (i <- 0 until entries) {

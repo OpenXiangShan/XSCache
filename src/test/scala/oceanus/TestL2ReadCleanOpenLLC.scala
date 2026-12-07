@@ -145,6 +145,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     val setupDat=mutable.ArrayBuffer.empty[Dat];val setupRsp=mutable.ArrayBuffer.empty[(BigInt,Int,BigInt)]
     val queries=mutable.ArrayBuffer.empty[Query];val outputs=mutable.ArrayBuffer.empty[Dat]
     val stores=mutable.ArrayBuffer.empty[(BigInt,BigInt,Boolean)]
+    val replacementSnoopReplies=mutable.ArrayBuffer.empty[Rsp]
     val memory=mutable.Map.empty[BigInt,Seq[BigInt]]
     val peer=mutable.Map.empty[(BigInt,Int),(Int,Seq[BigInt],Boolean)]
     val snoopEvents=mutable.ArrayBuffer.empty[(Int,Int,BigInt,Seq[Boolean])]
@@ -242,6 +243,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
       if(b(dut.io.chi.txrsp.flitv)) {
         val f=dut.io.chi.txrsp.flit
         val r=Rsp(n(f.Opcode.get).toInt,n(f.TxnID.get),n(f.SrcID.get).toInt,n(f.Resp.get).toInt,n(f.TgtID.get).toInt)
+        if(remaining.contains("pfbuf-replace") && r.op==1)replacementSnoopReplies+=r
         if(r.op==2 && splitTxn.nonEmpty){
           val d=splitTemplate.get
           assert(r.txn==d.db && r.tgt==d.home && r.src==d.tgt,"split CompAck identity mismatch")
@@ -551,6 +553,7 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         splitWaitCycles+=1
       }
       if(b(dut.stores.valid)) {
+        if(remaining.contains("pfbuf-replace"))assert(!b(dut.drop),"eligible PF return dropped")
         val x=dut.stores.bits;stores+=((n(x.blockPA)<<6,n(x.data),b(x.unique)))
         println(s"L2_PF_STORE cycle=$cycle case=$currentCase pa=0x${stores.last._1.toString(16)} unique=${stores.last._3} data=0x${stores.last._2.toString(16)}")
         if(deferredCDP)println(s"CDP_DEFERRED_FILL cycle=$cycle snoopedInvalidation=${b(x.snoopedInvalidation)} dropped=${b(dut.drop)}")
@@ -770,6 +773,43 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
     if(remaining.nonEmpty) {
       require(rns==3 || (remaining.contains("split-dynamic")&&rns==1) || (remaining.contains("parallel-interleave")&&rns==2) || (remaining.contains("sf-single-rn")&&rns==1),"incorrect RN configuration for remaining case")
       remaining.get match {
+        case "pfbuf-replace" =>
+          require(rns==3)
+          def resident(pa:BigInt)=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(pa>>6)}
+          val a=BigInt(0x4800);val keep=a+64;val c=a+128;val d=a+192;val e=a+256
+          for(pa<-Seq(a,keep,c,d,e))memory(pa)=clean(pa)
+          for(pa<-Seq(a,keep,c)) {
+            prefetch(s"replace-clean-UC-$pa",pa,clean(pa),2,1,0,doReadBack=false)(q=>assert(!q.self&& !q.clients))
+          }
+          assert(!resident(a)&&resident(keep)&&resident(c)&&n(dut.occupancy)==2)
+          // HN's SF can still list the RN after a silent clean eviction.
+          // A real peer ReadClean must tolerate the real L2's no-data I reply
+          // and recover the clean line from memory without any writeback.
+          currentCase="replace-UC-stale-SF-snoop"
+          val m0=memReads;val w0=memWrites;val s0=snps;val r0=l2Reqs
+          val replies0=replacementSnoopReplies.size
+          setupRead(a,1,clean(a),resp=1,op=2)
+          val replies=replacementSnoopReplies.drop(replies0).toSeq
+          assert(replies.size==1&&replies.head.resp==0,"evicted clean UC must reply SnpResp I")
+          assert(memReads==m0+1&&memWrites==w0&&snps==s0+1&&l2Reqs==r0)
+          assert(!resident(a)&&resident(keep)&&resident(c)&&n(dut.occupancy)==2)
+          println("PFBUF_REPLACE_UC_COHERENCE_PASS silentEviction=true staleSFSnoop=I memoryFallback=1 writebacks=0 unrelatedPreserved=true")
+
+          currentCase="replace-SC-prepare-HN-dirty"
+          setupRead(d,1,clean(d));wb(d,1,dirty(d),6)
+          prefetch("replace-SC-HN-owns-dirty",d,dirty(d),1,0,0,doReadBack=false)(q=>
+            assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
+          assert(resident(d)&&resident(keep)&& !resident(c))
+          val dirtyWrites=memWrites
+          prefetch("replace-SC-discard-clean-copy",e,clean(e),2,1,0,doReadBack=false)(q=>assert(!q.self&& !q.clients))
+          assert(!resident(d)&&resident(keep)&&resident(e)&&memWrites==dirtyWrites)
+          // Re-fetch through the real L2/HN pair, while memory is still stale.
+          // No data/dirty responsibility may have been lost with the PF copy.
+          prefetch("replace-SC-recover-from-HN",d,dirty(d),1,0,0,doReadBack=false)(q=>
+            assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter&&q.retained))
+          assert(resident(d)&&resident(keep)&& !resident(e)&&n(dut.occupancy)==2)
+          assert(memory(d)==clean(d)&&memWrites==dirtyWrites)
+          println("PFBUF_REPLACE_SC_COHERENCE_PASS HNDirtyRetained=true memoryStillStale=true latestDataRecovered=true recoveryMemoryReads=0 writebacks=0")
         case "cdp-deferred" =>
           val a=BigInt(0xc180);val data=clean(a);memory(a)=data
           currentCase=s"cdp-deferred-$cdpTiming"
