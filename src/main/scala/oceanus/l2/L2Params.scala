@@ -78,7 +78,7 @@ case class L2Params(
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
     resetInputPipelineStages: Int = 1,
-    resetTreeTshrGroupSize: Int = 8,
+    resetTreeTshrGroupSize: Int = 1,
     enableResetPayloadPruning: Boolean = true,
     hitFastPathDsRespFlow: Boolean = true,
     hitFastPathDirRespFlow: Boolean = true,
