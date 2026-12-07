@@ -274,6 +274,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   tlbReqArb.io.out <> io.tlb_req.req
   io.tlb_req.req_kill := false.B
 
+  XSPerfAccumulate("tlb_vbop_cdp_contention_cycles", bop_tlb_req.req.valid && cdp_tlb_req.req.valid)
+  XSPerfAccumulate("tlb_downstream_stall_cycles", tlbReqArb.io.out.valid && !tlbReqArb.io.out.ready)
   bop_tlb_req.resp.valid := io.tlb_req.resp.valid
   bop_tlb_req.resp.bits := io.tlb_req.resp.bits
   bop_tlb_req.pmp_resp := io.tlb_req.pmp_resp
@@ -364,6 +366,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   fastArb(io.train, train, Some("prefetch_train"))
   fastArb(io.resp, resp, Some("prefetch_resp"))
 
+  for ((port, bank) <- io.train.zipWithIndex) {
+    XSPerfAccumulate(s"bank${bank}_train_inputs", port.valid)
+  }
   prefetchController.io.isDemandTrain := train.valid && (
     MemReqSource.isCPUReq(train.bits.reqsource) || MemReqSource.isL1Prefetch(train.bits.reqsource)
   )
@@ -391,6 +396,13 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     XSPerfAccumulate("pbop_train_drop", pbop_train_buf.io.enq.valid && !pbop_train_buf.io.enq.ready)
     XSPerfAccumulate("pbop_train_accept", pbop_train_buf.io.enq.fire)
 
+    for ((name, q) <- Seq("vbop" -> vbop_train_buf, "pbop" -> pbop_train_buf)) {
+      val sample = q.io.deq
+      XSPerfAccumulate(s"${name}_trained_cpu_load", sample.fire && sample.bits.reqsource === MemReqSource.CPULoadData.id.U)
+      XSPerfAccumulate(s"${name}_trained_cpu_store", sample.fire && sample.bits.reqsource === MemReqSource.CPUStoreData.id.U)
+      XSPerfAccumulate(s"${name}_trained_l1_prefetch", sample.fire && MemReqSource.isL1Prefetch(sample.bits.reqsource))
+      XSPerfAccumulate(s"${name}_trained_hit", sample.fire && sample.bits.hit)
+    }
     pbop.get.io.enable := pbop_en
     pbop.get.io.fdbkDegree := pbopDegree
     pbop.get.io.pfCtrlOfDelayLatency := delay_latency
@@ -499,6 +511,22 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     pftQueue(i).io.enq.bits := ParallelPriorityMux(select(i).asUInt, reqsBits)
     pipe(i).io.in <> pftQueue(i).io.deq
     io.req(i) <> pipe(i).io.out
+  }
+
+  val countedSources = Seq(
+    "cdp" -> MemReqSource.Prefetch2L2CDP, "vbop" -> MemReqSource.Prefetch2L2BOP,
+    "pbop" -> MemReqSource.Prefetch2L2PBOP, "stream" -> MemReqSource.Prefetch2L2Stream,
+    "stride" -> MemReqSource.Prefetch2L2Stride, "sms" -> MemReqSource.Prefetch2L2SMS)
+  for ((queue, bank) <- pftQueue.zipWithIndex) {
+    for ((name, src) <- countedSources) {
+      val fromHead = queue.io.deq.bits.pfSource === src.id.U
+      XSPerfAccumulate(s"bank${bank}_${name}_enqueued", queue.io.enq.fire && queue.io.enq.bits.pfSource === src.id.U)
+      XSPerfAccumulate(s"bank${bank}_${name}_dequeued", queue.io.deq.fire && fromHead)
+      XSPerfAccumulate(s"bank${bank}_${name}_overwritten", queue.io.overwrite && fromHead)
+    }
+    for ((name, idx) <- Seq("cdp" -> cdp_idx, "vbop" -> vbop_idx, "pbop" -> pbop_idx)) {
+      XSPerfAccumulate(s"bank${bank}_${name}_arbitration_stall_cycles", select(bank)(idx) && !selectOH(bank)(idx))
+    }
   }
 
   for ((reqOpt, j) <- reqs.zipWithIndex) {

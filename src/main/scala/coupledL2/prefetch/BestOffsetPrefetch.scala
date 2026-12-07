@@ -996,6 +996,21 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
     pf_req_arb.io.in(i).bits := e.toPrefetchReq()
   }
 
+  // Both clients see the response wires. Only the previous shared-port handshake owns it.
+  val s1Retry = RegEnable(entries(tlb_req_arb.io.chosen).replayEn, tlb_req_arb.io.out.fire)
+  val s2Retry = RegEnable(s1Retry, io.tlb_req.req.fire)
+  val s2Issued = RegNext(io.tlb_req.req.fire, false.B)
+  val ownedResponse = s2Issued && io.tlb_req.resp.valid
+  for ((kind, retry) <- Seq("first" -> false.B, "retry" -> true.B)) {
+    val response = ownedResponse && s2Retry === retry
+    XSPerfAccumulate(s"tlb_${kind}_queries", io.tlb_req.req.fire && s1Retry === retry)
+    XSPerfAccumulate(s"tlb_${kind}_hit", response && !io.tlb_req.resp.bits.miss)
+    XSPerfAccumulate(s"tlb_${kind}_miss", response && io.tlb_req.resp.bits.miss)
+  }
+  XSPerfAccumulate("tlb_missing_response", s2Issued && !io.tlb_req.resp.valid)
+  XSPerfAccumulate("alloc_known_pa", s1_valid && s1_alloc_entry.paddrValid)
+  XSPerfAccumulate("alloc_needs_tlb", s1_valid && !s1_alloc_entry.paddrValid)
+  XSPerfAccumulate("va_wait_entry_cycles", PopCount(valids.zip(entries).map { case (v, e) => v && !e.paddrValid }))
   XSPerfAccumulate("tlb_req", io.tlb_req.req.valid)
   XSPerfAccumulate("tlb_miss", io.tlb_req.resp.valid && io.tlb_req.resp.bits.miss)
   XSPerfAccumulate("tlb_excp", s3_tlb_resp_valid && !s3_tlb_resp.miss && (
@@ -1193,6 +1208,9 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   io.req.valid := reqFilter.io.out_req.valid
 
   XSPerfAccumulate("bop_req", io.req.fire)
+  XSPerfAccumulate("candidate_blocks", s0_fire && enable && issueEnable)
+  XSPerfAccumulate("candidate_cross_page_blocks", s0_fire && enable && issueEnable && s0_crossPage)
+  XSPerfAccumulate("candidate_disabled_at_output", s1_fire && !enable)
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqFilter.io.out_issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
   XSPerfAccumulate("bop_resp", io.resp.fire)
@@ -1297,6 +1315,13 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   io.resp.ready := true.B
 
   XSPerfAccumulate("bop_req", io.req.fire)
+  val candidate = s0_fire && enable && issueEnable
+  XSPerfAccumulate("candidate_blocks", candidate)
+  XSPerfAccumulate("candidate_cross_page_blocks", candidate && s0_crossPage)
+  XSPerfAccumulate("skid_enqueued_blocks", reqSkidBuffer.io.enq.fire)
+  XSPerfAccumulate("skid_full_stall_cycles", reqSkidBuffer.io.enq.valid && !reqSkidBuffer.io.enq.ready)
+  XSPerfAccumulate("skid_gate_stall_cycles", reqSkidBuffer.io.deq.valid && !io.req.valid)
+  XSPerfAccumulate("skid_gate_consumed_blocks", reqSkidBuffer.io.deq.fire && !io.req.fire)
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqSkidBuffer.io.deq.bits.issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
   XSPerfAccumulate("bop_resp", io.resp.fire)

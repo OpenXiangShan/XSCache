@@ -981,6 +981,12 @@ class DetectPipeline(name: String)(implicit p: Parameters) extends CDPModule {
   pftReq.bits.isHit := s3_req.bits.isHit
 
   // ------------------ Performance Counter ------------------
+  val plausiblePointer = s2_high_bit_is_zero && s2_low_bit_is_zero && s2_vpn0_is_nzero
+  XSPerfAccumulate("detect_words", s2_req.valid)
+  XSPerfAccumulate("detect_shape_reject_words", s2_req.valid && !plausiblePointer)
+  XSPerfAccumulate("detect_cold_hit_words", s2_req.valid && plausiblePointer && s2_vt_hit && !s2_vt_hit_hot)
+  XSPerfAccumulate("detect_pointer_hit_trigger", s2_req.valid && s2_can_pft && s2_is_hit)
+  XSPerfAccumulate("detect_pointer_refill_trigger", s2_req.valid && s2_can_pft && !s2_is_hit)
   // Valid VpnTable hit/miss and distribution
   XSPerfAccumulate("valid_vt_hit", s2_req.valid && s2_vt_hit && s2_high_bit_is_zero && s2_low_bit_is_zero && s2_vpn0_is_nzero)
   XSPerfAccumulate("valid_vt_miss", s2_req.valid && !s2_vt_hit && s2_high_bit_is_zero && s2_low_bit_is_zero && s2_vpn0_is_nzero)
@@ -1181,6 +1187,14 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
     // pmp access fault
     tlb_s3_pmp.ld
   
+  // Classify the owner once at arbitration. S1 may wait for VBOP at the shared port.
+  val s1Retry = RegEnable(entries(tlbArb.io.chosen).retryEn, tlbArb.io.out.fire)
+  val s2Retry = RegEnable(s1Retry, tlbReq.fire)
+  val ownedResponse = tlb_s2_valid && tlb_s2_rsp.valid
+  val markOnMiss = Wire(Vec(reqFilterEntryNum, Bool()))
+  val clearOnMiss = Wire(Vec(reqFilterEntryNum, Bool()))
+  val newlyTranslated = Wire(Vec(reqFilterEntryNum, Bool()))
+  val faultRemoved = Wire(Vec(reqFilterEntryNum, Bool()))
   // gather info from s2 and s3
   for (i <- 0 until reqFilterEntryNum) {
     val entry = entries(i)
@@ -1188,6 +1202,9 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
     
     // s2: if first miss, enable retry; if second miss, drop
     val s2_same_page = samePage(entryAddr, tlb_s2_addr) && tlb_s2_valid
+    val pageMiss = s2_same_page && valids(i) && tlb_s2_rsp.valid && tlb_s2_rsp.bits.miss
+    markOnMiss(i) := pageMiss && !entry.retryEn
+    clearOnMiss(i) := pageMiss && entry.retryEn
     when (s2_same_page && tlb_s2_rsp.valid && tlb_s2_rsp.bits.miss && valids(i)) {
       when (entry.retryEn) {
         // second miss, drop the req
@@ -1205,6 +1222,9 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
 
     // s3: check pf && pmp result, if fail, drop the req; otherwise, update the entry
     val s3_same_page = samePage(entryAddr, tlb_s3_addr) && tlb_s3_valid
+    val pageHit = s3_same_page && valids(i) && tlb_s3_rsp_valid && !tlb_s3_rsp_bits.miss
+    newlyTranslated(i) := pageHit && !s3_drop && !entry.paddrValid
+    faultRemoved(i) := pageHit && s3_drop
     when (s3_same_page && tlb_s3_rsp_valid && !tlb_s3_rsp_bits.miss && valids(i)) {
       when (s3_drop) {
         valids(i) := false.B
@@ -1300,6 +1320,47 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
   }
 
   // ----------------- Perf Counter -----------------
+  val marked = PopCount(markOnMiss)
+  val cleared = PopCount(clearOnMiss)
+  val pageMiss = ownedResponse && tlb_s2_rsp.bits.miss
+  for ((name, retry) <- Seq("first" -> false.B, "retry" -> true.B)) {
+    val response = ownedResponse && s2Retry === retry
+    XSPerfAccumulate(s"tlb_${name}_queries", tlbReq.fire && s1Retry === retry)
+    XSPerfAccumulate(s"tlb_${name}_hit", response && !tlb_s2_rsp.bits.miss)
+    XSPerfAccumulate(s"tlb_${name}_miss", response && tlb_s2_rsp.bits.miss)
+    XSPerfAccumulate(s"tlb_${name}_marked_blocks", Mux(s2Retry === retry, marked, 0.U))
+    XSPerfAccumulate(s"tlb_${name}_cleared_blocks", Mux(s2Retry === retry, cleared, 0.U))
+    XSPerfAccumulate(s"tlb_${name}_miss_with_clear", response && cleared.orR)
+  }
+  XSPerfAccumulate("tlb_missing_response", tlb_s2_valid && !tlb_s2_rsp.valid)
+  XSPerfAccumulate("tlb_mixed_mark_clear_responses", marked.orR && cleared.orR)
+  XSPerfHistogram("tlb_miss_fanout", marked +& cleared, pageMiss, 0, reqFilterEntryNum + 1)
+  XSPerfAccumulate("tlb_new_pa_blocks", PopCount(newlyTranslated))
+  XSPerfAccumulate("tlb_fault_removed_blocks", PopCount(faultRemoved))
+
+  // Elapsed cycles include the retry timer, source arbitration and shared-port wait.
+  val perfCycle = GTimer()(31, 0)
+  val missCycle = markOnMiss.map(mark => RegEnable(perfCycle, mark))
+  val s1MissCycle = RegEnable(Mux1H(tlbArb.io.chosenOH, missCycle), tlbArb.io.out.fire)
+  val retryAge = perfCycle - s1MissCycle
+  val s2RetryAge = RegEnable(retryAge, tlbReq.fire && s1Retry)
+  for ((name, miss) <- Seq("hit" -> false.B, "miss" -> true.B)) {
+    XSPerfHistogram(s"retry_age_cycles_$name", s2RetryAge,
+      ownedResponse && s2Retry && tlb_s2_rsp.bits.miss === miss, 0, 64, 4)
+  }
+
+  val live = valids.zip(entries)
+  val awaiting = live.map { case (v, e) => v && !e.paddrValid && !e.retryEn }
+  val cooling = live.map { case (v, e) => v && !e.paddrValid && e.retryEn && e.retryTimer < retryInterval.U }
+  val retryDue = live.map { case (v, e) => v && !e.paddrValid && e.retryEn && e.retryTimer >= retryInterval.U }
+  XSPerfAccumulate("first_wait_entry_cycles", PopCount(awaiting))
+  XSPerfAccumulate("retry_cooldown_entry_cycles", PopCount(cooling))
+  XSPerfAccumulate("retry_due_entry_cycles", PopCount(retryDue))
+  XSPerfAccumulate("pa_ready_entry_cycles", PopCount(live.map { case (v, e) => v && e.paddrValid }))
+  XSPerfAccumulate("source_inputs", in.fire)
+  XSPerfAccumulate("source_allocated_blocks", in.fire && !entryHit && hasFreeEntry)
+  XSPerfAccumulate("source_sent_blocks", out.fire)
+  XSPerfAccumulate("source_output_stall_cycles", out.valid && !out.ready)
   XSPerfAccumulate("in_drop_by_hit", in.valid && entryHit)
   XSPerfAccumulate("in_drop_by_full", in.valid && !entryHit && !hasFreeEntry)
 
@@ -1435,6 +1496,10 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
 
     detectTrigArb.io.in(i) <> detectTrigQueueSeq(i).io.deq(0)
 
+    XSPerfAccumulate(s"detect_eligible_hit_lines_bank$i", detectTrig.valid && enable && hitTrigger)
+    XSPerfAccumulate(s"detect_eligible_refill_lines_bank$i", detectTrig.valid && enable && refillTrigger)
+    XSPerfAccumulate(s"detect_published_halves_bank$i", Mux(detectTrigQueue.io.enq.last.fire,
+      PopCount(detectTrigQueue.io.enq.map(_.fire)), 0.U))
     XSPerfAccumulate(s"detect_trig_num_bank$i", detectTrig.valid && enable)
     XSPerfAccumulate(s"detect_trig_drop0_bank$i", detectTrigQueue.io.enq(0).valid && !detectTrigQueue.io.enq(0).ready && enable)
     XSPerfAccumulate(s"detect_trig_drop1_bank$i", detectTrigQueue.io.enq(1).valid && !detectTrigQueue.io.enq(1).ready && enable)
@@ -1546,6 +1611,13 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
 
     degreeBufArb.io.in(i) <> buf.io.deq(0)
 
+    val offered = PopCount(buf.io.enq.map(_.valid))
+    val handshakes = PopCount(buf.io.enq.map(_.fire))
+    // MIMOQueue publishes the batch by advancing enq_ptr on the last input's fire.
+    XSPerfAccumulate(s"degree_offered_blocks_pipe$i", offered)
+    XSPerfAccumulate(s"degree_handshake_blocks_pipe$i", handshakes)
+    XSPerfAccumulate(s"degree_published_blocks_pipe$i", Mux(buf.io.enq.last.fire, handshakes, 0.U))
+    XSPerfAccumulate(s"degree_dequeued_blocks_pipe$i", buf.io.deq.head.fire)
     XSPerfAccumulate(s"drop_by_acc_pipe$i", Mux(req.valid, degree.U - issueDegree, 0.U))
   }
 

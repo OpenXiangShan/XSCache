@@ -38,6 +38,7 @@ class OverwriteQueue[T <: Data](
 ) extends Module {
   val io = IO(new Bundle {
     val enq = Flipped(DecoupledIO(gen))
+    val overwrite = Output(Bool())
     val deq = DecoupledIO(gen)
   })
   def wrapInc(ptr: UInt): UInt = Mux(ptr === (entries - 1).U, 0.U, ptr + 1.U)
@@ -74,6 +75,8 @@ class OverwriteQueue[T <: Data](
 
   val overwriteHappens =  full &&  do_enq && !do_deq 
   
+  io.overwrite := overwriteHappens
+
   when(overwriteHappens) {
     maybe_full := true.B // Overwrite: both pointers advance together, queue stays full
   } .elsewhen(do_enq =/= do_deq) {
