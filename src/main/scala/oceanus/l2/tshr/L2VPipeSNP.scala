@@ -175,12 +175,47 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     nested_evict_to_invalid -> false.B
   ))
 
-  val rxsnp_do_not_read_ds = rxsnp_snpQuery || rxsnp_snpMakeInvalid || rxsnp_snpMakeInvalidStash || 
+  val p_rxsnp_shared_class = RegEnable(rxsnp_to_shared, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_invalid_class = RegEnable(rxsnp_to_invalid, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_once_class = RegEnable(rxsnp_snpOnce, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_once_fwd_class = RegEnable(rxsnp_snpOnceFwd, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_clean_shared_class = RegEnable(rxsnp_snpCleanShared, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_nested_no_meta_write_class = RegEnable(nested_evt_no_meta_write, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_no_home_data_base_class = RegEnable(
+    rxsnp_snpQuery || rxsnp_snpMakeInvalid || rxsnp_snpPreferUniqueFwd || rxsnp_snpUniqueFwd ||
+    rxsnp_snpStashUnique || rxsnp_snpStashShared || rxsnp_snpMakeInvalidStash,
+    false.B, io.DnRXSNP.fire
+  )
+  val p_rxsnp_fwd_resp_sc_class = RegEnable(
+    rxsnp_snpCleanFwd || rxsnp_snpSharedFwd || rxsnp_snpNotSharedDirtyFwd,
+    false.B, io.DnRXSNP.fire
+  )
+  val p_rxsnp_fwd_resp_unique_class = RegEnable(
+    rxsnp_snpUniqueFwd || rxsnp_snpPreferUniqueFwd,
+    false.B, io.DnRXSNP.fire
+  )
+  val p_rxsnp_query_class = RegEnable(rxsnp_snpQuery, false.B, io.DnRXSNP.fire)
+  val p_rxsnp_stash_resp_i_class = RegEnable(
+    rxsnp_snpStashUnique || rxsnp_snpStashShared,
+    false.B, io.DnRXSNP.fire
+  )
+
+  val commit_meta_write_invalid = MuxCase(false.B, Seq(
+    !req_evict_valid -> p_rxsnp_invalid_class,
+    nested_writeCleanFull -> p_rxsnp_invalid_class,
+    nested_evict_to_invalid -> !p_rxsnp_nested_no_meta_write_class
+  ))
+
+  val commit_meta_write_shared = MuxCase(false.B, Seq(
+    !req_evict_valid -> p_rxsnp_shared_class,
+    nested_writeCleanFull -> (p_rxsnp_shared_class || p_rxsnp_once_fwd_class || p_rxsnp_once_class),
+    nested_evict_to_invalid -> false.B
+  ))
+
+  val rxsnp_do_not_read_ds = rxsnp_snpQuery || rxsnp_snpMakeInvalid || rxsnp_snpMakeInvalidStash ||
                              rxsnp_snpStashUnique || rxsnp_snpStashShared
-  val rxsnp_do_not_send_home_data = rxsnp_snpQuery || rxsnp_snpMakeInvalid || 
-                                    rxsnp_snpPreferUniqueFwd || rxsnp_snpUniqueFwd || 
-                                    (rxsnp_snpOnceFwd && !nested_writeBackFull && !nested_writeCleanFull) || 
-                                    rxsnp_snpStashUnique || rxsnp_snpStashShared || rxsnp_snpMakeInvalidStash
+  val commit_do_not_send_home_data = p_rxsnp_no_home_data_base_class ||
+    (p_rxsnp_once_fwd_class && !nested_writeBackFull && !nested_writeCleanFull)
 
   def metaToResp(state: UInt, dirty: Bool, passDirty: Bool): UInt = {
     val resp = Wire(UInt(CHICohResps.WIDTH.W))
@@ -196,19 +231,19 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val rxsnp_meta_write_en = WireDefault(0.U.asTypeOf(new L2Directory.MetaWriteMask))
   val rxsnp_meta_write_meta = WireDefault(0.U.asTypeOf(new L2Directory.Meta))
 
-  rxsnp_meta_write_en.state := meta_write_invalid || meta_write_shared
-  rxsnp_meta_write_en.dirty := meta_write_invalid || meta_write_shared || rxsnp_snpCleanShared
-  rxsnp_meta_write_en.clients.foreach(_ := meta_write_invalid)
+  rxsnp_meta_write_en.state := commit_meta_write_invalid || commit_meta_write_shared
+  rxsnp_meta_write_en.dirty := commit_meta_write_invalid || commit_meta_write_shared || p_rxsnp_clean_shared_class
+  rxsnp_meta_write_en.clients.foreach(_ := commit_meta_write_invalid)
 
   rxsnp_meta_write_meta.state := MuxCase(io.tshr_dirResult.state, Seq(
-    meta_write_invalid -> L2Directory.MetaState.I,
-    meta_write_shared -> Mux(io.tshr_dirResult.state === L2Directory.MetaState.I, 
+    commit_meta_write_invalid -> L2Directory.MetaState.I,
+    commit_meta_write_shared -> Mux(io.tshr_dirResult.state === L2Directory.MetaState.I,
                              L2Directory.MetaState.I, L2Directory.MetaState.S)
   ))
   rxsnp_meta_write_meta.dirty := MuxCase(dirty_or_passdirty, Seq(
-    meta_write_invalid -> false.B,
-    meta_write_shared -> false.B,
-    rxsnp_snpCleanShared -> false.B
+    commit_meta_write_invalid -> false.B,
+    commit_meta_write_shared -> false.B,
+    p_rxsnp_clean_shared_class -> false.B
   ))
   // rxsnp_meta_write_meta.clients only when to invalid
   rxsnp_meta_write_meta.clients.foreach(_ := false.B)
@@ -219,24 +254,20 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val pass_dirty_resp = metaToResp(rxsnp_meta_write_meta.state, false.B, true.B)
 
   val fwd_resp_state = MuxCase(CHICohResps.I, Seq(
-    rxsnp_snpOnceFwd -> CHICohResps.I,
-    rxsnp_snpCleanFwd -> CHICohResps.SC,
-    rxsnp_snpSharedFwd -> CHICohResps.SC,
-    rxsnp_snpNotSharedDirtyFwd -> CHICohResps.SC,
-    rxsnp_snpUniqueFwd -> Mux(dirty_or_passdirty, CHICohResps.UD_PD, CHICohResps.UC),
-    rxsnp_snpPreferUniqueFwd -> Mux(dirty_or_passdirty, CHICohResps.UD_PD, CHICohResps.UC)
+    p_rxsnp_once_fwd_class -> CHICohResps.I,
+    p_rxsnp_fwd_resp_sc_class -> CHICohResps.SC,
+    p_rxsnp_fwd_resp_unique_class -> Mux(dirty_or_passdirty, CHICohResps.UD_PD, CHICohResps.UC)
   ))
   val home_resp_state = MuxCase(current_resp, Seq(
-    rxsnp_snpQuery -> current_resp,
-    rxsnp_snpStashUnique -> CHICohResps.I,
-    rxsnp_snpStashShared -> CHICohResps.I,
-    meta_write_invalid -> CHICohResps.I,
-    meta_write_shared -> make_clean_resp
+    p_rxsnp_query_class -> current_resp,
+    p_rxsnp_stash_resp_i_class -> CHICohResps.I,
+    commit_meta_write_invalid -> CHICohResps.I,
+    commit_meta_write_shared -> make_clean_resp
   ))
   val home_data_resp_state = MuxCase(current_resp, Seq(
-    rxsnp_snpCleanShared -> Mux(dirty_or_passdirty, pass_dirty_resp, current_resp),
-    meta_write_invalid -> Mux(dirty_or_passdirty, CHICohResps.I_PD, CHICohResps.I),
-    meta_write_shared -> Mux(dirty_or_passdirty, pass_dirty_resp, make_clean_resp)
+    p_rxsnp_clean_shared_class -> Mux(dirty_or_passdirty, pass_dirty_resp, current_resp),
+    commit_meta_write_invalid -> Mux(dirty_or_passdirty, CHICohResps.I_PD, CHICohResps.I),
+    commit_meta_write_shared -> Mux(dirty_or_passdirty, pass_dirty_resp, make_clean_resp)
   ))
   // ---------------------------------------------------------
 
@@ -255,7 +286,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val enter_noop_meta_write = io.tshr_dirResult.state === L2Directory.MetaState.I
   val enter_need_meta_write = io.DnRXSNP.fire && (meta_write_shared || meta_write_invalid || rxsnp_snpCleanShared) &&
                               !enter_noop_meta_write
-  val need_home_txdat = io.tshr_dirResult.state =/= L2Directory.MetaState.I && !rxsnp_do_not_send_home_data && 
+  val need_home_txdat = io.tshr_dirResult.state =/= L2Directory.MetaState.I && !commit_do_not_send_home_data &&
                         (p_rxsnp.RetToSrc.get.asBool || dirty_or_passdirty)
   val enter_need_dct_txdat = io.DnRXSNP.fire && rxsnp_fwd && io.tshr_dirResult.state =/= L2Directory.MetaState.I
   val need_dct_txdat = p_rxsnp_need_dct_txdat
@@ -670,6 +701,25 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
       "TSHR @ %m SNP vPipe retained a meta write for an opcode that does not modify meta")
     assert(!s_snpcompack || rxsnp_snpCleanShared,
       "TSHR @ %m SNP vPipe retained SnpCompAck on a non-ToClean path")
+    assert(p_rxsnp_shared_class === rxsnp_to_shared &&
+           p_rxsnp_invalid_class === rxsnp_to_invalid &&
+           p_rxsnp_once_class === rxsnp_snpOnce &&
+           p_rxsnp_once_fwd_class === rxsnp_snpOnceFwd &&
+           p_rxsnp_clean_shared_class === rxsnp_snpCleanShared &&
+           p_rxsnp_nested_no_meta_write_class === nested_evt_no_meta_write,
+      "TSHR @ %m SNP vPipe entrance decode does not match the active request")
+    assert(commit_meta_write_invalid === meta_write_invalid &&
+           commit_meta_write_shared === meta_write_shared,
+      "TSHR @ %m SNP vPipe registered commit decode disagrees with the active request")
+    assert(p_rxsnp_no_home_data_base_class ===
+             (rxsnp_snpQuery || rxsnp_snpMakeInvalid || rxsnp_snpPreferUniqueFwd || rxsnp_snpUniqueFwd ||
+              rxsnp_snpStashUnique || rxsnp_snpStashShared || rxsnp_snpMakeInvalidStash) &&
+           p_rxsnp_fwd_resp_sc_class ===
+             (rxsnp_snpCleanFwd || rxsnp_snpSharedFwd || rxsnp_snpNotSharedDirtyFwd) &&
+           p_rxsnp_fwd_resp_unique_class === (rxsnp_snpUniqueFwd || rxsnp_snpPreferUniqueFwd) &&
+           p_rxsnp_query_class === rxsnp_snpQuery &&
+           p_rxsnp_stash_resp_i_class === (rxsnp_snpStashUnique || rxsnp_snpStashShared),
+      "TSHR @ %m SNP vPipe entrance response decode does not match the active request")
   }
   when (p_home_txdat_valid) {
     assert((p_txdat_dataID === 0.U && s_home_resp0 && s_home_resp2) ||
