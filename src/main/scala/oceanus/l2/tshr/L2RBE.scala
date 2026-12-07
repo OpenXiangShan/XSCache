@@ -37,14 +37,17 @@ class L2RBE[T <: Bundle](
     val out = Valid(gen.cloneType)
 
     val valid = Output(Bool())
+    // Valid after non-Directory blocks; the caller applies the final read-done gate.
+    val outBeforeDirectory = Output(Bool())
   })
 
   // blocking conditions
   val blockByTSHR = io.blockFromTSHR
   val blockByVPipe = io.blockFromVPipe.asUInt.orR
   val blockByDirectory = !io.directoryReadDone && io.directoryReadNeed
+  val blockExceptDirectory = blockByTSHR || blockByVPipe
 
-  val block = blockByTSHR || blockByVPipe || blockByDirectory
+  val block = blockExceptDirectory || blockByDirectory
 
   // auxiliary
   val _is_stalling = Wire(Bool())
@@ -65,6 +68,7 @@ class L2RBE[T <: Bundle](
 
     // misc output
     io.valid := queue.io.deq.valid
+    io.outBeforeDirectory := queue.io.deq.valid && !blockExceptDirectory
 
     //
     _is_stalling := queue.io.deq.valid && !queue.io.deq.ready
@@ -77,6 +81,7 @@ class L2RBE[T <: Bundle](
     io.in.ready := !block
 
     io.valid := io.in.valid
+    io.outBeforeDirectory := io.in.valid && !blockExceptDirectory
 
     //
     _is_stalling := io.in.valid && !io.in.ready
