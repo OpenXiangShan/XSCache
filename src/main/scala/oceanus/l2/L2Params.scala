@@ -48,6 +48,10 @@ import utility.Code
   * controller input. This elaboration-time option defaults on; disabling it
   * restores the direct input routing.
   *
+  * resetInputPipelineStages registers the incoming reset into parallel local
+  * reset branches without adding reset synchronization. Payload pruning only
+  * removes reset from Directory data qualified by resettable valid state.
+  *
   * These are case-class defaults, not the release-top overrides. Top_L2Top uses
   * 8 ways, 1024 sets, 32 TSHRs by default, ECC enabled, and MBIST enabled.
   */
@@ -72,11 +76,16 @@ case class L2Params(
     dirRelSingleCycle: Boolean = true,
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
+    resetInputPipelineStages: Int = 1,
+    resetTreeTshrGroupSize: Int = 8,
+    enableResetPayloadPruning: Boolean = true,
     hitFastPathDsRespFlow: Boolean = true,
     hitFastPathDirRespFlow: Boolean = true,
     hitFastPathEarlyInactive: Boolean = true,
     hitFastPathDsRespIssue: Boolean = true,
 ) {
+    require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
+    require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
     require(Seq("dirrel-high", "rr", "dirrel-low").contains(dirRelArbitration),
       s"DirRel arbitration must be dirrel-high, rr, or dirrel-low: $dirRelArbitration")
     require(!dirRelSingleCycle || (drripUseSRAM && !originUseSRAM),
