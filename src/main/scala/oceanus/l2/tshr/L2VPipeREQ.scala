@@ -39,6 +39,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val UpRXREQ = Flipped(Valid(new FlitREQStripped))
     val UpRXEVB = Flipped(Valid(new L2VPipeREQ.FlitEVB))
+    val UpRXEVB_before_dir = Input(Bool())
 
     val DnTXREQ = Decoupled(new CHIBundleREQ)
 
@@ -97,6 +98,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val ds_rd_en = Output(Bool())
     val ds_rd_cancel = Output(Bool())
     val ds_rd_done = Input(Bool())
+    val dir_rd_done = Input(Bool())
 
     val repl_en = Output(Bool())
     val repl_reset = Output(Bool())
@@ -258,15 +260,17 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   assert(!(p_prefill_miss && p_prefill_hit),
     "REQ vPipe miss-prefill and conflict-hit prefill overlapped")
 
-  val rxevb_unsatisfied_evictback = rxevb_evictback &&
-                                    dirResult.state > MetaState.I && dirResult.hit &&
-                                    dirResult.way === rxevb.Way &&
-                                    !p_prefill_any
+  val rxevb_unsatisfied_condition = dirResult.state > MetaState.I && dirResult.hit &&
+                                    dirResult.way === rxevb.Way && !p_prefill_any
+  val rxevb_satisfied_condition = dirResult.state === MetaState.I || !dirResult.hit ||
+                                  dirResult.way =/= rxevb.Way || p_prefill_any
 
-  val rxevb_satisfied_evictback = rxevb_evictback &&
-                                  (dirResult.state === MetaState.I || !dirResult.hit || 
-                                   dirResult.way =/= rxevb.Way ||
-                                   p_prefill_any)
+  val rxevb_unsatisfied_evictback = rxevb_evictback && rxevb_unsatisfied_condition
+  val rxevb_satisfied_evictback = rxevb_evictback && rxevb_satisfied_condition
+
+  val rxevb_prepare = io.UpRXEVB_before_dir
+  val rxevb_unsatisfied_prepare = rxevb_prepare && rxevb_unsatisfied_condition
+  val rxevb_satisfied_prepare = rxevb_prepare && rxevb_satisfied_condition
   // ----------------------------------------------------------------
 
   // -- Enchantment modules and signals of downstream RX channels
@@ -2049,12 +2053,15 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // victim data before this EvictBack has read it. (Previously released immediately.)
   // A satisfied conflict-hit EVB follows the same ordering when its buffer is incomplete:
   // preserve the surrendered line before either peer lock can release a competing refill.
-  val evictback_peer_unlock_dir_immediate = rxevb_unsatisfied_evictback && io.ds_rd_done ||
-                                            (rxevb_satisfied_evictback &&
-                                             !rxevb_prefill_hit_need_data &&
-                                             (p_prefill_any ||
-                                              dirResult.way =/= rxevb.Way ||
-                                              (!io.tshr_meta_modified && !io.tshr_tag_modified)))
+  val rxevb_prepare_prefill_hit_need_data = rxevb_prepare && p_prefill_hit &&
+                                            !prefill_hit_data_ready
+  val evb_dir_immediate_prepare = rxevb_unsatisfied_prepare && io.ds_rd_done ||
+                                  (rxevb_satisfied_prepare &&
+                                   !rxevb_prepare_prefill_hit_need_data &&
+                                   (p_prefill_any ||
+                                    dirResult.way =/= rxevb.Way ||
+                                    (!io.tshr_meta_modified && !io.tshr_tag_modified)))
+  val evictback_peer_unlock_dir_immediate = io.dir_rd_done && evb_dir_immediate_prepare
 
   val sched_evictback_peer_unlock_dir = rxevb_evictback &&
                                         !evictback_peer_unlock_dir_immediate
@@ -2080,9 +2087,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     w_s_evict_peer_unlock_dir := false.B
   }
 
-  val evictback_peer_unlock_ds_immediate = rxevb_unsatisfied_evictback && io.ds_rd_done ||
-                                           (rxevb_satisfied_evictback &&
-                                            !rxevb_prefill_hit_need_data)
+  val evb_ds_immediate_prepare = rxevb_unsatisfied_prepare && io.ds_rd_done ||
+                                 (rxevb_satisfied_prepare &&
+                                  !rxevb_prepare_prefill_hit_need_data)
+  val evictback_peer_unlock_ds_immediate = io.dir_rd_done && evb_ds_immediate_prepare
 
   val sched_evictback_peer_unlock_ds = rxevb_evictback &&
                                        !evictback_peer_unlock_ds_immediate
@@ -2106,14 +2114,17 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     w_s_evict_peer_unlock_ds := false.B
   }
 
+  val rxevb_target_oh = UIntToOH(rxevb.TshrId, paramL2.mshrSize)
+  val p_rxevb_target_oh = UIntToOH(p_rxevb.TshrId, paramL2.mshrSize)
+
   io.peer_unlock_dir.zipWithIndex.foreach { case (unlock_dir, i) => {
-    unlock_dir := evictback_peer_unlock_dir_immediate && rxevb.TshrId === i.U ||
-                  evictback_peer_unlock_dir_late && p_rxevb.TshrId === i.U
+    unlock_dir := evictback_peer_unlock_dir_immediate && rxevb_target_oh(i) ||
+                  evictback_peer_unlock_dir_late && p_rxevb_target_oh(i)
   }}
 
   io.peer_unlock_ds.zipWithIndex.foreach { case (unlock_ds, i) => {
-    unlock_ds := evictback_peer_unlock_ds_immediate && rxevb.TshrId === i.U ||
-                 evictback_peer_unlock_ds_late && p_rxevb.TshrId === i.U
+    unlock_ds := evictback_peer_unlock_ds_immediate && rxevb_target_oh(i) ||
+                 evictback_peer_unlock_ds_late && p_rxevb_target_oh(i)
   }}
 
   assert(!(rxevb_prefill_hit_need_data &&

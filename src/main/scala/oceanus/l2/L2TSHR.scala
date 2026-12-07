@@ -592,6 +592,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   vPipeREQ.io.UpRXREQ := rbeREQ.io.out
   vPipeREQ.io.UpRXEVB := rbeEVB.io.out
+  vPipeREQ.io.UpRXEVB_before_dir := rbeEVB.io.outBeforeDirectory
 
   vPipeREQ.io.DnRXRSP := io.DnRXRSP
   vPipeREQ.io.DnRXDAT := io.DnRXDAT
@@ -750,6 +751,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   rbeEVB.io.directoryReadDone := proxyDir.io.rd_done
   rbeREQ.io.directoryReadDone := (if (paramL2.hitFastPathDirRespFlow) proxyDir.io.rd_done_flow
                                   else                               proxyDir.io.rd_done)
+  vPipeREQ.io.dir_rd_done := proxyDir.io.rd_done
+  assert(rbeEVB.io.out.valid === (rbeEVB.io.outBeforeDirectory && proxyDir.io.rd_done),
+    "EVB preparation must differ from admission only by Directory completion")
 
   vPipeREQ.io.repl_retry := proxyDir.io.repl_retry
   vPipeREQ.io.repl_done := proxyDir.io.repl_done
