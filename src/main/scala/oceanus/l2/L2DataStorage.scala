@@ -399,7 +399,11 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   issueReq.isRd := grantRd
   val issuedReq_r = RegEnable(issueReq, 0.U.asTypeOf(issueReq), launchNow)
   val issueWdata = Mux1H(winWbOH_r, io.fromTSHR.map(_.DATA))
-  val issuedWdata_r = RegEnable(issueWdata, 0.U(blockBits.W), wbPending)
+  val issuedWdata_r = if (paramL2.enableResetPayloadPruning) {
+    RegEnable(issueWdata, wbPending)
+  } else {
+    RegEnable(issueWdata, 0.U(blockBits.W), wbPending)
+  }
 
   when(grantAheadRd) { rrAheadRdDebug := winAheadRd }
 

@@ -50,7 +50,8 @@ import utility.Code
   *
   * resetInputPipelineStages registers the incoming reset into parallel local
   * reset branches without adding reset synchronization. Payload pruning only
-  * removes reset from Directory data qualified by resettable valid state.
+  * removes reset from Directory/DataStorage data qualified by resettable valid
+  * state.
   *
   * These are case-class defaults, not the release-top overrides. Top_L2Top uses
   * 8 ways, 1024 sets, 32 TSHRs by default, ECC enabled, and MBIST enabled.

@@ -1742,7 +1742,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
 
   val tagWriteValidLaunch_s1 = RegNext(tagWriteValid, false.B)
   val metaWriteValidLaunch_s1 = RegNext(metaWriteValid, false.B)
-  val tagWriteDataLaunch_s1 = RegInit(0.U(tagWidth.W))
+  val tagWriteDataLaunch_s1 = payloadReg(UInt(tagWidth.W))
   tagWriteDataLaunch_s1 := Mux(initActive, initEntry.tag, dirWbTag)
   val metaWriteDataLaunch_s1 = RegInit(0.U.asTypeOf(new L2Directory.Meta))
   metaWriteDataLaunch_s1 := dirWriteEntry.meta
