@@ -147,7 +147,7 @@ case class L2Param(
   sliceCoherentClientMap: Option[Seq[Int]] = None,
 
   // Split each L2 slice into two pipelines selected by the local set LSB.
-  enableDualSetBankPipe: Boolean = false,
+  enableDualSetBankPipe: Boolean = true,
 
   // Enable sram test support
   hasMbist: Boolean = false,
