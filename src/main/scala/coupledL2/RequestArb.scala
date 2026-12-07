@@ -47,6 +47,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
     /* send task to mainpipe */
     val taskToPipe_s2 = ValidIO(new TaskBundle())
+    val cancelPreview_s2 = Input(Bool())
     /* send s1 task info to mainpipe to help hint */
     val mshrHintQInfo = ValidIO(new TaskBundle)
     val sinkCHintQInfo = ValidIO(new TaskBundle)
@@ -230,9 +231,9 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
   s2_ready  := !ds_mcp2_stall && !hint_stall
 
-  val task_s2 = RegInit(0.U.asTypeOf(task_s1))
-  task_s2.valid := s1_fire
-  when(s1_fire) { task_s2.bits := task_s1.bits }
+  val task_s2 = Wire(chiselTypeOf(task_s1))
+  task_s2.valid := RegNext(s1_fire, false.B) && !io.cancelPreview_s2
+  task_s2.bits := RegEnable(task_s1.bits, 0.U.asTypeOf(task_s1.bits), s1_fire)
 
 /*  val sameSet_s2 = task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === A_task.set
   val sameSet_s3 = RegNext(task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask) &&

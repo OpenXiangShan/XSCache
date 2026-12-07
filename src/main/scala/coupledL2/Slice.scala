@@ -19,6 +19,7 @@ package xscache.coupledL2
 
 import chisel3._
 import chisel3.util._
+import freechips.rocketchip.tilelink.TLMessages.AcquireBlock
 import utility.mbist.MbistPipeline
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
@@ -35,6 +36,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val io = IO(new BaseSliceIO[OuterBundle] {
     override val out: OuterBundle = new OuterBundle
   })
+  val specPreview = Option.when(cacheParams.specMissPreview)(IO(Input(new SpecMissPreview)))
+  require(!cacheParams.specMissPreview || cacheParams.innerBuf.a.depth == 0)
   val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
 
   val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
@@ -108,6 +111,17 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.msInfo := mshrCtl.io.msInfo
 
   reqBuf.io.in <> sinkA.io.task
+  sinkA.io.previewPending := specPreview.map(_.pending).getOrElse(false.B)
+  reqBuf.io.inPending := sinkA.io.pendingTask
+  val previewFire = sinkA.io.pendingTask && sinkA.io.a.fire
+  val previewInS2 = RegNext(previewFire, false.B)
+  val cancelPreview = previewInS2 && !specPreview.map(_.commit).getOrElse(false.B)
+  reqArb.io.cancelPreview_s2 := cancelPreview
+  directory.io.cancelReadS2 := cancelPreview
+  specPreview.foreach { result =>
+    when(previewFire) { assert(reqArb.io.sinkA.fire && sinkA.io.a.bits.opcode === AcquireBlock) }
+    assert(!result.commit || previewInS2)
+  }
   reqBuf.io.mshrInfo := mshrCtl.io.msInfo
   reqBuf.io.mainPipeBlock := mainPipe.io.toReqBuf
   reqBuf.io.pipeStatusVec(0) := reqArb.io.status_vec(1) // s2 status

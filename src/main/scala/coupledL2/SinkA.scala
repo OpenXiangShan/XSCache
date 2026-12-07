@@ -27,9 +27,17 @@ import xscache.coupledL2.prefetch.PrefetchReq
 import utility.{MemReqSource, XSPerfAccumulate}
 import xscache.common.{AliasKey, PrefetchKey}
 
+// pending marks an unresolved A transfer. After it fires, commit resolves it in the next cycle.
+class SpecMissPreview extends Bundle {
+  val pending = Bool()
+  val commit = Bool()
+}
+
 class SinkA(implicit p: Parameters) extends L2Module {
   val io = IO(new Bundle() {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
+    val previewPending = Input(Bool())
+    val pendingTask = Output(Bool())
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
@@ -48,6 +56,9 @@ class SinkA(implicit p: Parameters) extends L2Module {
   val wayVal = way.getOrElse(0.U)
   val cmoAllValid = stateVal === sCMOREQ
   val cmoAllBlock = stateVal === sCMOREQ || stateVal === sWAITLINE
+  val selectA = io.a.valid && !cmoAllBlock
+  io.pendingTask := selectA && io.previewPending
+  io.a.ready := io.task.ready && !cmoAllBlock
   io.cmoAll.foreach { cmoAll => cmoAll.l2FlushDone := stateVal === sDONE }
   io.cmoAll.foreach { cmoAll => cmoAll.cmoAllBlock := cmoAllBlock }
 
@@ -133,18 +144,16 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task
   }
   if (prefetchOpt.nonEmpty) {
-    io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
+    io.task.valid := selectA || io.prefetchReq.get.valid || cmoAllValid
     io.task.bits := Mux(
-      io.a.valid || cmoAllValid,
+      selectA || cmoAllValid,
       fromTLAtoTaskBundle(io.a.bits),
       fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
     ))
-    io.a.ready := io.task.ready && !cmoAllBlock
-    io.prefetchReq.get.ready := io.task.ready && !io.a.valid
+    io.prefetchReq.get.ready := io.task.ready && !selectA && !cmoAllValid
   } else {
-    io.task.valid := io.a.valid && !cmoAllBlock || cmoAllValid
+    io.task.valid := selectA || cmoAllValid
     io.task.bits := fromTLAtoTaskBundle(io.a.bits) 
-    io.a.ready := io.task.ready && !cmoAllBlock
   }
 
   /*
