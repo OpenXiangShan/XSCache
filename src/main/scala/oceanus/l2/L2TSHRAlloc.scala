@@ -96,6 +96,8 @@ object L2TSHRAlloc {
   class PathFromTSHR(implicit val p: Parameters) extends Bundle with HasL2Params {
     val paddr = UInt(paramL2.physicalAddrWidth.W)
     val busy = new L2TSHRTarget
+    // Observation-only: true while this TSHR's internal prefetch REQ vPipe is active.
+    val activePrefetch = Bool()
   }
 
   class PathToTSHR(implicit val p: Parameters) extends Bundle with HasL2Params {
@@ -386,6 +388,38 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   assert(PopCount(io.toTSHR.map(_.reuse.SNP).asUInt) <= 1.U, "Multiple TSHR reused for SNP within 1 cycle")
   assert(PopCount(io.toTSHR.map(_.reuse.EVB).asUInt) <= 1.U, "Multiple TSHR reused for EVB within 1 cycle")
   assert(PopCount(io.toTSHR.map(_.reuse.REQ).asUInt) <= 1.U, "Multiple TSHR reused for REQ within 1 cycle")
+
+  // Observe demand requests that reached the REQ entrance and were rejected
+  // specifically because a same-line TSHR cannot accept another REQ. Keep
+  // reservation and other same-line rejection separate from the busy buckets.
+  if (L2PrefetchObservation.enabled) {
+    val req = io.fromTSHRCtrl.RXREQ
+    // Internal PF requests use StashShared; count only demand opcodes and do
+    // not couple this observation to the optional shared-PF quota interface.
+    val demand = req.bits.Opcode === ReadShared.U || req.bits.Opcode === ReadUnique.U ||
+      req.bits.Opcode === MakeUnique.U
+    val selectedReq = postcluster.map(p => p.valid && p.bits.target.REQ).reduce(_ || _)
+    val blockedReqEntrance = demand && req.valid && !req.ready && selectedReq
+    val samePaHits = io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
+      t.valid && (t.bits.paddr >> 6) === (req.bits.Addr >> 6)
+    }
+    val samePaPrefetchReqBusy = samePaHits.zipWithIndex.map { case (hit, tIdx) =>
+      hit && io.fromTSHR(tIdx).bits.activePrefetch && io.fromTSHR(tIdx).bits.busy.REQ &&
+        resv_allow(config.cluster.indexWhere(_.contains(L2TSHRAllocTarget.REQ)))(tIdx)
+    }.reduce(_ || _)
+    val samePaOtherReqBusy = samePaHits.zipWithIndex.map { case (hit, tIdx) =>
+      hit && !io.fromTSHR(tIdx).bits.activePrefetch && io.fromTSHR(tIdx).bits.busy.REQ &&
+        resv_allow(config.cluster.indexWhere(_.contains(L2TSHRAllocTarget.REQ)))(tIdx)
+    }.reduce(_ || _)
+    val samePaOtherBlock = ParallelOR(samePaHits) && !samePaPrefetchReqBusy && !samePaOtherReqBusy
+
+    XSPerfAccumulate("pfobs_ingress_same_pa_internal_pf_req_rbe_busy",
+      blockedReqEntrance && samePaPrefetchReqBusy)
+    XSPerfAccumulate("pfobs_ingress_same_pa_non_pf_req_rbe_busy",
+      blockedReqEntrance && samePaOtherReqBusy)
+    XSPerfAccumulate("pfobs_ingress_same_pa_other_block",
+      blockedReqEntrance && samePaOtherBlock)
+  }
 
   io.toTSHR.zipWithIndex.foreach { case (t, tIdx) =>
     t.paddr := ParallelMux(alloc_vec.map(_(tIdx)).zip(reuse_vec.map(_(tIdx))).zipWithIndex.map { 

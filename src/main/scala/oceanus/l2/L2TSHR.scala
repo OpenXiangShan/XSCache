@@ -167,6 +167,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   }
 
   io.toAlloc.paddr := tshr_paddr
+  io.toAlloc.activePrefetch := vPipeREQ.io.bopPerf.activePrefetch
 
   val tshr_inactive_rbe = Wire(Bool())
   val tshr_inactive_vpipe = Wire(Bool())

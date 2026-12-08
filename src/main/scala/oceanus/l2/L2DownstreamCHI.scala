@@ -9,6 +9,7 @@ import oceanus.chi.link.OceanusChannelAdapter
 import oceanus.chi.opcode.CHIRNFOpcodesRSP
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.{ChannelIO, Decoupled2LCredit, LCredit2Decoupled, LinkState, LinkStates}
+import utility._
 
 case class RNFLinkParams(
   rxsnpLCredits: Int = 4,
@@ -60,6 +61,17 @@ class L2DownstreamCHI(
   Decoupled2LCredit(txreqQueue.io.deq, txreqChannel, LinkState(txState), Some("oceanus_txreq"))
   Decoupled2LCredit(txrspQueue.io.deq, txrspChannel, LinkState(txState), Some("oceanus_txrsp"))
   Decoupled2LCredit(txdatQueue.io.deq, txdatChannel, LinkState(txState), Some("oceanus_txdat"))
+
+  // CHI TX channels use L-Credits instead of ready on the physical link.
+  // Count a queued head flit that the credit/link-state adapter cannot issue.
+  if (L2PrefetchObservation.enabled) {
+    XSPerfAccumulate("pfobs_downstream_txreq_stall",
+      txreqQueue.io.deq.valid && !txreqQueue.io.deq.ready)
+    XSPerfAccumulate("pfobs_downstream_txrsp_stall",
+      txrspQueue.io.deq.valid && !txrspQueue.io.deq.ready)
+    XSPerfAccumulate("pfobs_downstream_txdat_stall",
+      txdatQueue.io.deq.valid && !txdatQueue.io.deq.ready)
+  }
 
   OceanusChannelAdapter.connectTX(txreqChannel, io.out.txreq, REQ)
   OceanusChannelAdapter.connectTX(txrspChannel, io.out.txrsp, RSP)
