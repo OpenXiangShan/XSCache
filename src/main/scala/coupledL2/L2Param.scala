@@ -71,6 +71,11 @@ case object SDBPSourceKey extends ControlKey[SDBPSource.Type]("sdbpSource")
 case class SDBPSourceField() extends BundleField[SDBPSource.Type](
   SDBPSourceKey, Output(SDBPSource()), _ := SDBPSource.L1None)
 
+// Source of the request that first allocated the L1D MissQueue entry.
+case object L1DAllocSourceKey extends ControlKey[UInt]("l1dAllocSource")
+case class L1DAllocSourceField() extends BundleField[UInt](
+  L1DAllocSourceKey, Output(UInt(MemReqSource.reqSourceBits.W)), _ := MemReqSource.NoWhere.id.U)
+
 case class L2Param(
   name: String = "L2",
   ways: Int = 4,
@@ -95,7 +100,8 @@ case class L2Param(
   echoField: Seq[BundleFieldBase] = Nil,
   reqField: Seq[BundleFieldBase] = Nil,
   respKey: Seq[BundleKeyBase] = Seq(IsHitKey),
-  reqKey: Seq[BundleKeyBase] = Seq(AliasKey, VaddrKey, PrefetchKey, ReqSourceKey, PCKey, PCValidKey, SDBPSourceKey),
+  reqKey: Seq[BundleKeyBase] = Seq(
+    AliasKey, VaddrKey, PrefetchKey, ReqSourceKey, PCKey, PCValidKey, SDBPSourceKey, L1DAllocSourceKey),
   respField: Seq[BundleFieldBase] = Nil,
 
   innerBuf: TLBufferParams = TLBufferParams(),

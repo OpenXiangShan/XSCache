@@ -31,6 +31,7 @@ class ReplacerInfo(implicit p: Parameters) extends L2Bundle {
   val channel = UInt(3.W)
   val opcode = UInt(4.W)
   val reqSource = UInt(MemReqSource.reqSourceBits.W)
+  val l1dAllocSource = UInt(MemReqSource.reqSourceBits.W)
   val refill_prefetch = Bool()
   val pcValid = Bool()
   val signature = UInt(15.W)
@@ -125,6 +126,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
 
   // for TopDown Monitor (# TopDown)
   val reqSource = UInt(MemReqSource.reqSourceBits.W)
+  val l1dAllocSource = UInt(MemReqSource.reqSourceBits.W)
 
   def hasData = opcode(0)
 

@@ -19,6 +19,7 @@ package xscache.coupledL2
 import org.chipsalliance.cde.config.Parameters
 import chisel3._
 import chisel3.util._
+import freechips.rocketchip.tilelink.TLMessages.{AcquireBlock, AcquirePerm}
 import xscache.coupledL2.prefetch.PfSource
 import xscache.coupledL2.utils._
 import utility._
@@ -31,6 +32,19 @@ class PfStatInMSHRBundle()(implicit p: Parameters) extends L2Bundle {
 
   val hitPf = Bool()
   val hitPfReqSrc = UInt(MemReqSource.reqSourceBits.W)
+}
+
+private[coupledL2] object L1DAllocSourcePerf {
+  private val sources = Seq(
+    MemReqSource.CPULoadData, MemReqSource.CPUStoreData, MemReqSource.CPUAtomicData, MemReqSource.L1DataPrefetch)
+
+  def acquireCombinations = for {
+    source <- sources
+    (opcodeName, opcode) <- Seq("AcquireBlock" -> AcquireBlock, "AcquirePerm" -> AcquirePerm)
+  } yield (source, opcodeName, opcode)
+
+  def prefix(cacheName: String, source: MemReqSource.Value, opcodeName: String): String =
+    s"E2_${cacheName}AReqL1DAllocSource_${source}_${opcodeName}"
 }
 
 // TODO: Accommodate CHI
@@ -116,6 +130,17 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
     val sourceName = MemReqSource.apply(i).toString
     XSPerfAccumulate(s"E2_${cacheParams.name}AReqSource_${sourceName}_Total", PopCount(sourceMatchVec))
     XSPerfAccumulate(s"E2_${cacheParams.name}AReqSource_${sourceName}_Miss", PopCount(sourceMatchVecMiss))
+  }
+
+  for ((source, opcodeName, opcode) <- L1DAllocSourcePerf.acquireCombinations) {
+    val requests = dirResultMatchVec(r =>
+      r.replacerInfo.l1dAllocSource === source.id.U && r.replacerInfo.opcode === opcode)
+    val hits = requests.zip(io.dirResult).map { case (matched, r) => matched && r.bits.hit }
+    val misses = requests.zip(io.dirResult).map { case (matched, r) => matched && !r.bits.hit }
+    val prefix = L1DAllocSourcePerf.prefix(cacheParams.name, source, opcodeName)
+    XSPerfAccumulate(s"${prefix}_Total", PopCount(requests))
+    XSPerfAccumulate(s"${prefix}_Hit", PopCount(hits))
+    XSPerfAccumulate(s"${prefix}_Miss", PopCount(misses))
   }
 
   /* ====== MISC ======

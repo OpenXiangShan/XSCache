@@ -321,6 +321,13 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     XSPerfAccumulate("recv_normal", io.in.fire && !isPrefetch)
     XSPerfAccumulate("chosenQ_cancel", chosenQValid && cancel)
     XSPerfAccumulate("req_buffer_mergeA", io.hasMergeA)
+    // An Acquire consumed by an in-flight prefetch MSHR has no directory result of its own.
+    val mergedBeforeLookup = io.in.fire && mergeA && !doFlow
+    for ((source, opcodeName, opcode) <- L1DAllocSourcePerf.acquireCombinations) {
+      val prefix = L1DAllocSourcePerf.prefix(cacheParams.name, source, opcodeName)
+      XSPerfAccumulate(s"${prefix}_MergedBeforeLookup",
+        mergedBeforeLookup && in.l1dAllocSource === source.id.U && in.opcode === opcode)
+    }
     // TODO: count conflict
     for(i <- 0 until entries){
       val cntEnable = PopCount(buffer.map(_.valid)) === i.U

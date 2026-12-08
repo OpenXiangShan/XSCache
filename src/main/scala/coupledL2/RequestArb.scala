@@ -182,6 +182,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.dirRead_s1.bits.replacerInfo.opcode := task_s1.bits.opcode
   io.dirRead_s1.bits.replacerInfo.channel := task_s1.bits.channel
   io.dirRead_s1.bits.replacerInfo.reqSource := task_s1.bits.reqSource
+  io.dirRead_s1.bits.replacerInfo.l1dAllocSource := task_s1.bits.l1dAllocSource
   io.dirRead_s1.bits.replacerInfo.pcValid := task_s1.bits.pcValid
   io.dirRead_s1.bits.replacerInfo.signature := task_s1.bits.signature
   io.dirRead_s1.bits.replacerInfo.sdbpSource := task_s1.bits.sdbpSource
