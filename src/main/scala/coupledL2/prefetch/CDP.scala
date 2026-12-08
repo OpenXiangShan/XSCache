@@ -1324,6 +1324,7 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
 class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
   val io = IO(new Bundle {
     val enable = Input(Bool())
+    val fdbkDegree = Input(UInt(degreeBits.W))
 
     // detect
     val l2DetectTriggers = Flipped(Vec(banks, ValidIO(new CDPDetectTask(dataBits=blockBits))))
@@ -1541,7 +1542,8 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     val req = detectPipeSeq(i).io.pftReq
     buf.io.flush := reset.asBool
     for (j <- 0 until degree) {
-      buf.io.enq(j).valid := req.valid && j.U < issueDegree
+      // Stop new candidates while feedback pauses CDP; accepted requests keep draining.
+      buf.io.enq(j).valid := req.valid && j.U < issueDegree && io.fdbkDegree.orR
       buf.io.enq(j).bits := req.bits
 
       if (j > 0) {
@@ -1552,6 +1554,7 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     degreeBufArb.io.in(i) <> buf.io.deq(0)
 
     XSPerfAccumulate(s"drop_by_acc_pipe$i", Mux(req.valid, degree.U - issueDegree, 0.U))
+    XSPerfAccumulate(s"drop_by_feedback_pipe$i", Mux(req.valid && !io.fdbkDegree.orR, issueDegree, 0.U))
   }
 
   // SendUnit

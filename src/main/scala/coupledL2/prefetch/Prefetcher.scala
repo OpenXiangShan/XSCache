@@ -369,6 +369,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val vbopDegree = prefetchController.io.l2PfFbCtrl.vbopDegree
   val pbopDegree = prefetchController.io.l2PfFbCtrl.pbopDegree
   val tpDegree = prefetchController.io.l2PfFbCtrl.tpDegree
+  val cdpDegree = prefetchController.io.l2PfFbCtrl.cdpDegree
 
   // NoC pressure tier per bank: CHI E.b CBusy[1:0] of the target bank HN
   // folded with the global SN hint (00 <50%, 01 >50%, 10 >75%, 11 >90%).
@@ -460,7 +461,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val pbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pbop_en
   val vbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_vbop_en
   val tp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_tp_en
-  val cdp_en = false.B
+  val cdp_en = pfCtrlFromCore.l2_cdp_en
   val delay_latency = pfCtrlFromCore.l2_pf_delay_latency
 
   /**
@@ -654,6 +655,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   if (hasCDP) {
     cdp.get.io.enable := cdp_en
+    cdp.get.io.fdbkDegree := cdpDegree
 
     // Train
     cdp.get.io.vpnTrain.valid  := train.valid && train.bits.cdp_vpn_train_valid.get && train.bits.reqsource =/= MemReqSource.L1DataPrefetch.id.U
