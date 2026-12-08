@@ -41,6 +41,7 @@ class L2PfFeedbackCtrl(implicit p: Parameters) extends PrefetchBundle {
   val vbopDegree = UInt(degreeBits.W)
   val pbopDegree = UInt(degreeBits.W)
   val tpDegree = UInt(degreeBits.W)
+  val cdpDegree = UInt(degreeBits.W)
 }
 
 class PrefetchFeedbackBundle(implicit p: Parameters) extends PrefetchBundle {
@@ -707,6 +708,7 @@ when(controlMode === ipop.U) {
   io.l2PfFbCtrl.vbopDegree := pfDegree(PF_VBOP)
   io.l2PfFbCtrl.pbopDegree := pfDegree(PF_PBOP)
   io.l2PfFbCtrl.tpDegree := pfDegree(PF_TP)
+  io.l2PfFbCtrl.cdpDegree := pfDegree(PF_CDP)
 
   // record for debug //
   // epochs waited before re-enable after disable
