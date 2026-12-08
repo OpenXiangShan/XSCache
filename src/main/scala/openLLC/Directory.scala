@@ -20,7 +20,7 @@ package xscache.openLLC
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
-import xscache.coupledL2.utils.{SRAMTemplate, ReplacementPolicy}
+import xscache.coupledL2.utils.{SRAMTemplate, ReplacementPolicy, PseudoLRU}
 import utility.{ParallelPriorityMux}
 import xscache.chi.HasCHIOpcodes
 
@@ -135,7 +135,8 @@ class SubDirectory[T <: Data](
   meta_init_fn: () => T,
   meta_valid_fn: T => Bool,
   invalid_way_sel: (Seq[T], UInt) => (Bool, UInt), // try to find a invalid way
-  replacement: String)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
+  replacement: String,
+  cleanWayMaskFn: Option[Seq[T] => UInt] = None)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   override def setBits = log2Ceil(sets)
   override def wayBits = log2Ceil(ways)
@@ -231,7 +232,10 @@ class SubDirectory[T <: Data](
     repl_state
   }
 
-  replaceWay := repl.get_replace_way(repl_state_s3)
+  replaceWay := (cleanWayMaskFn match {
+    case Some(maskFn) => repl.asInstanceOf[PseudoLRU].get_replace_way(repl_state_s3, maskFn(metaAll_s3.toSeq))
+    case None => repl.get_replace_way(repl_state_s3)
+  })
 
   /** Update replacer meta **/
   // PLRU: update replacer only when Snoopable-Read hit or refill, at stage 3
@@ -338,7 +342,17 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
       meta_init_fn = () => SelfMetaEntry(),
       meta_valid_fn = meta => meta.valid,
       invalid_way_sel = self_invalid_way_sel,
-      replacement = cacheParams.replacement
+      replacement = cacheParams.replacement,
+      cleanWayMaskFn = if (cacheParams.cleanFirst) Some((metas: Seq[SelfMetaEntry]) => {
+        val anyClean = VecInit(metas.map(m => m.valid && !m.dirty)).asUInt
+        val preferredClean = if (cacheParams.cleanFirstProtectStash) {
+          val nonStashClean = VecInit(metas.map(m => m.valid && !m.dirty && !m.stash)).asUInt
+          Mux(nonStashClean.orR, nonStashClean, anyClean)
+        } else anyClean
+        val dirtyCount = PopCount(metas.map(m => m.valid && m.dirty))
+        Mux(dirtyCount < cacheParams.cleanFirstMaxDirty.U && preferredClean.orR,
+          preferredClean, Fill(selfWays, true.B))
+      }) else None
     )
   )
 

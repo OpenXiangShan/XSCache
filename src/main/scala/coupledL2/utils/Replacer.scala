@@ -286,6 +286,37 @@ class PseudoLRU(n_ways: Int) extends ReplacementPolicy {
 
   def get_replace_way(state: UInt): UInt = OHToUInt(get_replace_OH(state))
 
+  // Follow the original tree preference whenever both subtrees contain eligible ways.
+  def get_replace_OH(state: UInt, eligible: UInt, tree_nways: Int): UInt = {
+    require(state.getWidth == tree_nways - 1)
+    require(eligible.getWidth == tree_nways)
+    if (tree_nways > 2) {
+      val right_nways = 1 << (log2Ceil(tree_nways) - 1)
+      val left_nways = tree_nways - right_nways
+      val left_mask = eligible(tree_nways - 1, right_nways)
+      val right_mask = eligible(right_nways - 1, 0)
+      val left_has = left_mask.orR
+      val right_has = right_mask.orR
+      val choose_left = left_has && (!right_has || state(tree_nways - 2))
+      val left_victim = if (left_nways > 1) {
+        get_replace_OH(state(tree_nways - 3, right_nways - 1), left_mask, left_nways)
+      } else 1.U(1.W)
+      val right_victim = get_replace_OH(state(right_nways - 2, 0), right_mask, right_nways)
+      Cat(Fill(left_nways, choose_left) & left_victim,
+        Fill(right_nways, !choose_left) & right_victim)
+    } else if (tree_nways == 2) {
+      val left_has = eligible(1)
+      val right_has = eligible(0)
+      val choose_left = left_has && (!right_has || state(0))
+      Cat(choose_left, !choose_left)
+    } else {
+      1.U(1.W)
+    }
+  }
+
+  def get_replace_way(state: UInt, eligible: UInt): UInt =
+    OHToUInt(get_replace_OH(state, eligible, n_ways))
+
   def way = get_replace_way(state_reg)
   def miss = access(way)
   def hit = {}

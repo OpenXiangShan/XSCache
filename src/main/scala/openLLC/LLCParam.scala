@@ -37,6 +37,9 @@ case class OpenLLCParam
   mshrs: ResourceConfig = ResourceConfig(16, 16, 16, 16),
   fullAddressBits: Int = 16,
   replacement: String = "plru",
+  cleanFirst: Boolean = false,
+  cleanFirstMaxDirty: Int = 16,
+  cleanFirstProtectStash: Boolean = false,
   clientCaches: Seq[L2Param] = Nil,
   banks: Int = 4,
   FPGAPlatform: Boolean = false,
@@ -51,6 +54,9 @@ case class OpenLLCParam
   // Network layer SAM
   sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0)
 ) {
+  require(!cleanFirst || replacement == "plru", "clean-first requires Tree-PLRU")
+  require(cleanFirstMaxDirty >= 0 && (!cleanFirst || cleanFirstMaxDirty <= ways))
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
