@@ -411,6 +411,8 @@ class NestedWriteback(implicit p: Parameters) extends L2Bundle {
 }
 
 class PrefetchCtrlFromCore extends Bundle {
+  val snPrefetchRetryPending = Bool()
+  val snPrefetchRetryGenerated = Bool()
   val l2_pf_master_en = Bool()
   val l2_pf_recv_en = Bool()
   val l2_pbop_en = Bool()
@@ -450,6 +452,10 @@ class L2ToL1PfCtrl extends Bundle {
   val strideDegree = UInt(2.W)
   val bertiDegree = UInt(2.W)
   val smsDegree = UInt(2.W)
+  val snPrefetchBlocked = Bool()
+  val snPrefetchRetry = Bool()
+  val snPrefetchRetryStream = Bool()
+  val snPrefetchRetryEpoch = Bool()
   val hermesFeedback = Valid(new HermesFeedback)
 }
 
@@ -460,6 +466,10 @@ object L2ToL1PfCtrl {
     ctrl.strideDegree := 1.U
     ctrl.bertiDegree := 1.U
     ctrl.smsDegree := 1.U
+    ctrl.snPrefetchBlocked := false.B
+    ctrl.snPrefetchRetry := false.B
+    ctrl.snPrefetchRetryStream := false.B
+    ctrl.snPrefetchRetryEpoch := false.B
     ctrl.hermesFeedback.valid := false.B
     ctrl.hermesFeedback.bits := 0.U.asTypeOf(new HermesFeedback)
     ctrl
