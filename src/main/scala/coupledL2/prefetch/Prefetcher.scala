@@ -411,7 +411,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   io.tlb_req.resp.ready := true.B
 
   val stashPrefetcher = Module(new StashPrefetcher)
-  // Stop L3 stash issue on the busy bank when CBusy[1:0] is >75% or TXREQ stays backpressured.
+  // Runtime stash throttles are opt-in for both congestion and TXREQ pressure.
+  val stashCBusyGateEnable = Constantin.createRecord(s"stashCBusyGateEnable${cacheParams.hartId}", initValue = false)
+  val stashTxreqGateEnable = Constantin.createRecord(s"stashTxreqGateEnable${cacheParams.hartId}", initValue = false)
   val l2HardCnt = RegInit(0.U(3.W))
   when(io.txreqHardStall) {
     l2HardCnt := Mux(l2HardCnt === 7.U, l2HardCnt, l2HardCnt + 1.U)
@@ -420,7 +422,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   val l2Hard = l2HardCnt >= 2.U
   stashPrefetcher.io.recv := io.l3_recv
-  stashPrefetcher.io.allow := VecInit(pftFarOff.map(off => !off && !l2Hard))
+  stashPrefetcher.io.allow := VecInit(pftFarOff.map(off =>
+    (!stashCBusyGateEnable || !off) && (!stashTxreqGateEnable || !l2Hard)))
   XSPerfAccumulate("pftq_l2hard", l2Hard)
   io.stash_txreq <> stashPrefetcher.io.txreq
   stashPrefetcher.io.rxrsp <> io.stash_rxrsp
