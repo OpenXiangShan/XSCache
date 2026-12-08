@@ -167,7 +167,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   }
 
   io.toAlloc.paddr := tshr_paddr
-  io.toAlloc.activePrefetch := vPipeREQ.io.bopPerf.activePrefetch
 
   val tshr_inactive_rbe = Wire(Bool())
   val tshr_inactive_vpipe = Wire(Bool())
@@ -516,6 +515,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   val vPipeEVT = Module(new L2VPipeEVT(Seq(/*TODO: client devices*/), sliceNum))
   val vPipeSNP = Module(new L2VPipeSNP(Seq(/*TODO: client devices*/), sliceNum))
   val vPipeREQ = Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum, pfTrainEnable))
+  io.toAlloc.activePrefetch := vPipeREQ.io.bopPerf.activePrefetch
   val snoopAgent = Module(new L2SnoopAgent(sliceNum))
 
   // Query while Directory is being read, independently of its hit result;
