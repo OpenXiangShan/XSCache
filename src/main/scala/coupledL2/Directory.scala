@@ -26,7 +26,7 @@ import utility.sram.SRAMTemplate
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2.prefetch.PfSource
 import freechips.rocketchip.tilelink.TLMessages._
-import freechips.rocketchip.util.SeqToAugmentedSeq
+import freechips.rocketchip.util.{SeqToAugmentedSeq, UIntIsOneOf}
 
 class MetaEntry(implicit p: Parameters) extends L2Bundle {
   val dirty = Bool()
@@ -409,20 +409,15 @@ class Directory(implicit p: Parameters) extends L2Module {
   io.replWayOH := finalReplOH
 
   /* ====== Update ====== */
-  val isSRRIP = cacheParams.replacement == "srrip"
-  val isDRRIP = cacheParams.replacement == "drrip"
-  val opcode_s3 = replacerInfo_s3.opcode
-  // A DRRIP Hint hit leaves RRPV unchanged. Skip the write to avoid marking it as reuse and stalling a same-bank read.
-  val updateOnA = replacerInfo_s3.channel(0) &&
-    (opcode_s3 === AcquirePerm || opcode_s3 === AcquireBlock || (isSRRIP.B && opcode_s3 === Hint))
-  val updateOnC = (isSRRIP || isDRRIP).B && replacerInfo_s3.channel(2) &&
-    (opcode_s3 === Release || opcode_s3 === ReleaseData)
-  val updateHit = reqValid_s3 && hit_s3 && (updateOnA || updateOnC)
+  val isRRIP = Seq("drrip", "srrip").contains(cacheParams.replacement)
+  val updateAcquireHit = reqValid_s3 && hit_s3 && replacerInfo_s3.channel(0) &&
+    replacerInfo_s3.opcode.isOneOf(AcquirePerm, AcquireBlock)
+  val updateReleaseHit = isRRIP.B && reqValid_s3 && hit_s3 && replacerInfo_s3.channel(2) &&
+    replacerInfo_s3.opcode.isOneOf(Release, ReleaseData)
   val updateRefill = refillReqValid_s3 && !refillRetry
-  replacerWen := updateHit || updateRefill
+  replacerWen := updateAcquireHit || updateReleaseHit || updateRefill
 
-  // hit-Promotion, miss-Insertion for RRIP
-  // origin-bit marks whether the data_block is reused
+  // The origin bit records whether L1D has released the line since its L2 refill.
   val origin_bit_opt = if(random_repl) None else
     Some(Module(new SplittedSRAM(
       gen = Bool(),
@@ -438,7 +433,9 @@ class Directory(implicit p: Parameters) extends L2Module {
   val origin_bits_r = origin_bit_opt.get.io.r(io.read.fire, io.read.bits.set).resp.data
   val origin_bits_hold = Wire(Vec(ways, Bool()))
   origin_bits_hold := RegEnable(origin_bits_r, reqValid_s2)
-  origin_bit_opt.get.io.w(replacerWen, hit_s3, set_s3, wayOH_s3)
+  val originWen = updateRefill || updateReleaseHit
+  val originWayOH = Mux(updateRefill, finalReplOH, hitOH)
+  origin_bit_opt.get.io.w(originWen, updateReleaseHit && !updateRefill, set_s3, originWayOH)
   val rrip_req_type = WireInit(0.U(4.W))
   // [3]: 0-firstuse, 1-reuse;
   // [2]: 0-acquire, 1-release;
@@ -452,13 +449,13 @@ class Directory(implicit p: Parameters) extends L2Module {
     req_s3.refill
   )
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(1, "L2Directory", mbist)
-  if (isSRRIP) {
+  if (cacheParams.replacement == "srrip") {
     val next_state_s3 = repl.get_next_state(repl_state_s3, wayOH_s3, hit_s3, inv, rrip_req_type)
     val repl_init = Wire(Vec(ways, UInt(2.W)))
     repl_init.foreach(_ := 2.U(2.W))
     replacer_sram_opt.get.io.w(replacerWen, next_state_s3, set_s3, 1.U)
 
-  } else if (isDRRIP) {
+  } else if (cacheParams.replacement == "drrip") {
     // Set Dueling
     val PSEL = RegInit(512.U(10.W)) //32-monitor sets, 10-bits psel
     // track monitor sets' hit rate for each policy
