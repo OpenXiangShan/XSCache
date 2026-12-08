@@ -74,7 +74,19 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     val t4p = Vec(t4NIDs.size, new CCHIInterfaceType4)
 
     val chi = new CHIRNFInterface
+    val resetDft = if (paramL2.hasMbist) Some(Input(new DFTResetSignals)) else None
   })
+
+  private val managedReset = if (paramL2.bypassResetGen) {
+    println("reset tree timing might fail")
+    reset
+  } else {
+    withReset(reset.asAsyncReset) {
+      val resetGen = Module(new ResetGen(3))
+      resetGen.dft := io.resetDft.getOrElse(0.U.asTypeOf(new DFTResetSignals))
+      resetGen.o_reset
+    }
+  }
 
   // ----------------------------------------------------------------
 
@@ -127,7 +139,11 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   // ----------------------------------------------------------------
 
   //
-  val slices = Seq.tabulate(config.sliceNum)(i => Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId)))
+  val slices = Seq.tabulate(config.sliceNum) { i =>
+    withReset(managedReset) {
+      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId))
+    }
+  }
 
   slices.zipWithIndex.foreach { case (slice, i) =>
     slice.io.consts.sliceIdx := i.U
@@ -302,7 +318,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
 
   // - Downstream CHI Link
-  val chiLink = Module(new L2DownstreamCHI())
+  val chiLink = withReset(managedReset) { Module(new L2DownstreamCHI()) }
 
   fastArb(slices.map(_.io.DnTXREQ), chiLink.io.txreq, Some("CHI_TXREQ"))
   fastArb(slices.map(_.io.DnTXRSP), chiLink.io.txrsp, Some("CHI_TXRSP"))
@@ -347,7 +363,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   io.chi <> chiLink.io.out
 
   //
-  val clientTable = Module(new L2ClientTable(config.sliceNum, t1NIDs))
+  val clientTable = withReset(managedReset) { Module(new L2ClientTable(config.sliceNum, t1NIDs)) }
 
   clientTable.io.queryEVT.zip(slices.map(_.io.toClientTableEVT)).foreach { case (sinks, sources) => {
     sinks.zip(sources).foreach { case (sink, source) => sink := source }
@@ -366,7 +382,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   }}
 
   //
-  val pCreditPool = Module(new L2PCreditPool(config.sliceNum)) 
+  val pCreditPool = withReset(managedReset) { Module(new L2PCreditPool(config.sliceNum)) }
 
   pCreditPool.io.pCrdGrant := chiLink.io.pCrdGrant
 

@@ -70,24 +70,55 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val fromClientTableEVT = Input(Vec(paramL2.mshrSize, Vec(1, Bool()))) // TODO: parameterize with coherent l2 client count
   })
 
-  // Timing-only reset distribution: reset-to-one stages preserve reset assertion
-  // while equal-depth parallel branches keep local reset release aligned.
+  // ResetGen synchronizes the normal-mode root. Asynchronous trunks and equal-
+  // depth branches preserve immediate assertion and align local reset release.
+  private val resetTshrGroupSize = paramL2.resetTreeTshrGroupSize
+  private val resetTree = new L2ResetTreeContext(
+    reset,
+    paramL2.resetInputPipelineStages,
+    asynchronous = !paramL2.bypassResetGen,
+    trunkCount = if (paramL2.bypassResetGen) 0 else paramL2.resetTreeTrunkCount
+  )
+  private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
-    if (paramL2.resetInputPipelineStages == 0) {
-      reset
-    } else {
-      (0 until paramL2.resetInputPipelineStages).foldLeft(reset.asBool) {
-        case (upstream, stage) =>
-          RegNext(upstream, true.B).suggestName(s"${name}_stage_${stage}")
-      }
+    val consumers = name match {
+      case "control_reset" => Seq("evb_queue", "dn_rx_input_pipeline", "evbRotateLen")
+      case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
+      case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
+      case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
+      case "up_txrsp_reset" => Seq("TSHRsToUpTXRSP")
+      case "up_txdat_reset" => Seq("TSHRsToUpTXDAT")
+      case "dn_txreq_reset" => Seq("TSHRsToDnTXREQ")
+      case "dn_txrsp_reset" => Seq("TSHRsToDnTXRSP")
+      case "dn_txdat_reset" => Seq("TSHRsToDnTXDAT")
+      case "directory_reset" => Seq("Directory")
+      case "data_storage_reset" => Seq("DataStorage")
+      case groupName if groupName.startsWith("tshr_group_") =>
+        val group = groupName.stripPrefix("tshr_group_").stripSuffix("_reset").toInt
+        val first = group * resetTshrGroupSize
+        val end = math.min(first + resetTshrGroupSize, paramL2.mshrSize)
+        (first until end).map(i => s"L2TSHR_$i")
+      case _ => Seq.empty
     }
+    resetTree.branch(name, resetBranchDepth, consumers)
   }
   private val controlReset = resetBranch("control_reset")
-  private val resetTshrGroupSize = paramL2.resetTreeTshrGroupSize
   private val tshrResetBranches = Seq.tabulate(
     (paramL2.mshrSize + resetTshrGroupSize - 1) / resetTshrGroupSize
   ) { group =>
-    resetBranch(s"tshr_group_${group}_reset")
+    val first = group * resetTshrGroupSize
+    val end = math.min(first + resetTshrGroupSize, paramL2.mshrSize)
+    val name = if (resetTshrGroupSize == 1) s"tshr_${first}_core_reset" else s"tshr_group_${group}_core_reset"
+    resetTree.branch(name, resetBranchDepth, (first until end).map(i => s"L2TSHR_$i.core"))
+  }
+  private val tshrReqResetBranches = Seq.tabulate(paramL2.mshrSize) { i =>
+    resetTree.branch(s"tshr_${i}_req_reset", resetBranchDepth, Seq(s"L2TSHR_$i.vPipeREQ"))
+  }
+  private val tshrSnpResetBranches = Seq.tabulate(paramL2.mshrSize) { i =>
+    resetTree.branch(s"tshr_${i}_snp_reset", resetBranchDepth, Seq(s"L2TSHR_$i.vPipeSNP"))
+  }
+  private val tshrEvtResetBranches = Seq.tabulate(paramL2.mshrSize) { i =>
+    resetTree.branch(s"tshr_${i}_evt_reset", resetBranchDepth, Seq(s"L2TSHR_$i.vPipeEVT"))
   }
 
   // EVB_Q is the only request-entry pipeline. pipe=true permits simultaneous
@@ -108,6 +139,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
 
   tshrs.zipWithIndex.foreach { case (t, i) =>
+    t.io.req_reset := tshrReqResetBranches(i)
+    t.io.snp_reset := tshrSnpResetBranches(i)
+    t.io.evt_reset := tshrEvtResetBranches(i)
     t.io.consts.tshrId := i.U
     t.io.consts.sliceIdx := io.consts.sliceIdx
     t.io.consts.sliceNID := io.consts.sliceNID
@@ -238,6 +272,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val directory = withReset(resetBranch("directory_reset")) {
     Module(new Directory)
   }
+  directory.resetRoot := resetTree.subtreeRoot("directory_internal")
 
   directory.io.toDir.zip(tshrs.map(_.io.toDir)).foreach { case (sink, source) => { 
     sink := source 
@@ -310,4 +345,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     sink := source
   }}
   // ----------------------------------------------------------------
+
+  println(resetTree.graphString)
 }

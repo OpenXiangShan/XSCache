@@ -554,6 +554,49 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     }
   })
 
+  val resetRoot = IO(Input(Reset()))
+
+  private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
+  private val resetTree = new L2ResetTreeContext(
+    resetRoot,
+    paramL2.resetInputPipelineStages,
+    asynchronous = !paramL2.bypassResetGen
+  )
+  private val replCAMResetGroupCount = (nMSHR + 7) / 8
+  private val replCAMReset = Seq.tabulate(replCAMResetGroupCount) { group =>
+    val first = group * 8
+    val end = math.min(first + 8, paramL2.mshrSize)
+    resetTree.branch(
+      s"directory_replcam_group_${group}_reset",
+      resetBranchDepth,
+      (first until end).flatMap(i => Seq(s"replCAM_$i", s"replCAMOwnerMaskVec_$i"))
+    )
+  }
+  private val replPipeReset = resetTree.branch(
+    "directory_replpipe_ab_reset",
+    resetBranchDepth,
+    Seq("replPipeAValid", "replPipeAOH", "replPipeBValid", "replPipeBOH",
+      "replPipeBSet", "replPipeBCAMHit", "replPipeBCAMIndex")
+  )
+  private val lockTableReset = Seq.tabulate(replCAMResetGroupCount) { group =>
+    val first = group * 8
+    val end = math.min(first + 8, paramL2.mshrSize)
+    resetTree.branch(
+      s"directory_locktable_group_${group}_reset",
+      resetBranchDepth,
+      (first until end).map(i => s"lockTable_$i")
+    )
+  }
+  private val refillPendingCAMOHReset = resetTree.branch(
+    "directory_refill_pending_camoh_reset",
+    resetBranchDepth,
+    Seq("refillPendingCAMOH_s4")
+  )
+
+  private def resetDomain(input: Reset): Reset = {
+    if (paramL2.bypassResetGen) input.asBool else input.asAsyncReset
+  }
+
   val sets = paramL2.sets
   val ways = paramL2.ways
   require(paramL2.replacement == "plru" || useRRIP,
@@ -651,12 +694,17 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // 7. An unrelated zero-owner entry may also write back and invalidate in an
   //    eligible DirWb window. CAM-full is an assertion on new-set allocation,
   //    not a backpressure mechanism; capacity must be bounded by the TSHRs.
-  val replCAM = if (useRRIPSram) {
-    Some(RegInit(VecInit(Seq.fill(nMSHR)(0.U.asTypeOf(
-      new L2Directory.ReplCAMEntry(replBits, useOriginSram))))))
+  val replCAMRows = if (useRRIPSram) {
+    Some((0 until nMSHR).map { row =>
+      withReset(resetDomain(replCAMReset(row / 8))) {
+        RegInit(0.U.asTypeOf(new L2Directory.ReplCAMEntry(replBits, useOriginSram)))
+          .suggestName(s"replCAM_$row")
+      }
+    })
   } else {
     None
   }
+  val replCAM = replCAMRows.map(rows => VecInit(rows))
   val replCAMValidBits = if (useRRIPSram) VecInit(replCAM.get.map(_.valid)).asUInt else 0.U(nMSHR.W)
   def replCAMMatch(set: UInt): UInt = {
     if (useRRIPSram) {
@@ -834,7 +882,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // physical table update, without overriding a newer same-slot hit lock.
   // Its one-hot identity is registered so current-cycle conflicts avoid a
   // binary TSHR decoder on the effective-lock fanout.
-  val lockTable = RegInit(VecInit(Seq.fill(nMSHR)(0.U.asTypeOf(new L2Directory.RefillLockEntry))))
+  val lockTableRows = (0 until nMSHR).map { row =>
+    withReset(resetDomain(lockTableReset(row / 8))) {
+      RegInit(0.U.asTypeOf(new L2Directory.RefillLockEntry)).suggestName(s"lockTable_$row")
+    }
+  }
+  val lockTable = VecInit(lockTableRows)
   val refillPending_s4 = RegInit(false.B)
   val refillPendingTshr_s4 = RegInit(0.U(idxW.W))
   val refillPendingOH_s4 = RegInit(0.U(nMSHR.W))
@@ -842,7 +895,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val refillPendingWay_s4 = RegInit(0.U(wayBits.W))
   val refillPendingWayOH_s4 = RegInit(0.U(ways.W))
   val refillPendingCAMIndex_s4 = RegInit(0.U(idxW.W))
-  val refillPendingCAMOH_s4 = RegInit(0.U(nMSHR.W))
+  val refillPendingCAMOH_s4 = withReset(resetDomain(refillPendingCAMOHReset)) { RegInit(0.U(nMSHR.W)) }
   val refillThisEntryVec = VecInit((0 until nMSHR).map { i =>
     refillPending_s4 && refillPendingOH_s4(i)
   })
@@ -917,13 +970,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     (s2_valid && s2_replCAMAlloc && s2_set === set) ||
     (s3_valid && s3_replCAMAlloc && s3_set === set)
   })
-  val replPipeAValid = RegInit(false.B)
-  val replPipeAOH = RegInit(0.U(nMSHR.W))
-  val replPipeBValid = RegInit(false.B)
-  val replPipeBOH = RegInit(0.U(nMSHR.W))
-  val replPipeBSet = RegInit(0.U(setBits.W))
-  val replPipeBCAMHit = RegInit(false.B)
-  val replPipeBCAMIndex = RegInit(0.U(idxW.W))
+  val replPipeAValid = withReset(resetDomain(replPipeReset)) { RegInit(false.B) }
+  val replPipeAOH = withReset(resetDomain(replPipeReset)) { RegInit(0.U(nMSHR.W)) }
+  val replPipeBValid = withReset(resetDomain(replPipeReset)) { RegInit(false.B) }
+  val replPipeBOH = withReset(resetDomain(replPipeReset)) { RegInit(0.U(nMSHR.W)) }
+  val replPipeBSet = withReset(resetDomain(replPipeReset)) { RegInit(0.U(setBits.W)) }
+  val replPipeBCAMHit = withReset(resetDomain(replPipeReset)) { RegInit(false.B) }
+  val replPipeBCAMIndex = withReset(resetDomain(replPipeReset)) { RegInit(0.U(idxW.W)) }
   val dirWbVec  = VecInit(io.toDir.map(_.DirWb))
   val dirWbUnlockVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
     val lock = effectiveLockTable(i)
@@ -954,7 +1007,28 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   }
   // Registered per-row owner masks replace the full lock/CAM owner matrix.
   // expectedOwnerMaskVec is retained only for simulation cross-checking.
-  val replCAMOwnerMaskVec = RegInit(VecInit(Seq.fill(nMSHR)(0.U(ways.W))))
+  val replCAMOwnerMaskRows = (0 until nMSHR).map { row =>
+    withReset(resetDomain(replCAMReset(row / 8))) {
+      RegInit(0.U(ways.W)).suggestName(s"replCAMOwnerMaskVec_$row")
+    }
+  }
+  val replCAMOwnerMaskVec = VecInit(replCAMOwnerMaskRows)
+  def writeReplCAMRow(index: UInt)(body: L2Directory.ReplCAMEntry => Unit): Unit = {
+    if (useRRIPSram) {
+      for (row <- 0 until nMSHR) {
+        when(index === row.U) {
+          body(replCAMRows.get(row))
+        }
+      }
+    }
+  }
+  def clearReplCAMOwnerMask(index: UInt): Unit = {
+    for (row <- 0 until nMSHR) {
+      when(index === row.U) {
+        replCAMOwnerMaskRows(row) := 0.U
+      }
+    }
+  }
   val expectedOwnerMaskVec = if (useRRIPSram) {
     VecInit(replCAM.get.indices.map { rowIndex =>
       val rowOwnerMatches = VecInit(effectiveLockTable.map { lock =>
@@ -1353,9 +1427,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     when (s1ReplCAMAlloc) {
       assert(!replCAMFull, "RRIP CAM full on a new ReplRd set allocation")
       assert(!replCAMMatch(replPipeBSet).orR, "duplicate RRIP CAM set allocation")
-      replCAM.get(replCAMFreeIndex).valid := true.B
-      replCAM.get(replCAMFreeIndex).set := replPipeBSet
-      replCAMOwnerMaskVec(replCAMFreeIndex) := 0.U
+      writeReplCAMRow(replCAMFreeIndex) { row =>
+        row.valid := true.B
+        row.set := replPipeBSet
+      }
+      clearReplCAMOwnerMask(replCAMFreeIndex)
     }
   }
 
@@ -2084,17 +2160,20 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     writeOriginBacking(writePending_s4, writePendingOrigin_s4, writePendingSet_s4, writePendingMask_s4)
     when (replWen) {
       when (s4_replCAMUse) {
-        replCAM.get(s4_replCAMIndex).repl := replNextState
-        if (useOriginSram) {
-          replCAM.get(s4_replCAMIndex).origin.get := nextOrigin
-        } else {
+        writeReplCAMRow(s4_replCAMIndex) { row =>
+          row.repl := replNextState
+          if (useOriginSram) {
+            row.origin.get := nextOrigin
+          }
+        }
+        if (!useOriginSram) {
           writeOriginBacking(true.B, nextOrigin, s4_set, directWriteMask)
         }
       }
     }
     when (s4_valid && s4_isRepl && replRetry && s4_replCAMAlloc) {
-      replCAM.get(s4_replCAMIndex).valid := false.B
-      replCAMOwnerMaskVec(s4_replCAMIndex) := 0.U
+      writeReplCAMRow(s4_replCAMIndex) { _.valid := false.B }
+      clearReplCAMOwnerMask(s4_replCAMIndex)
     }
   } else {
     when (replWen) {
@@ -2146,7 +2225,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       val acquireMask = Mux(increment, UIntToOH(way_s4, ways), 0.U(ways.W))
       val retireMask = Mux(decrement, effectiveLockTable(winDirWb).wayOH, 0.U(ways.W))
       val sameWayHandoff = decrement && (retireMask & acquireMask).orR
-      replCAMOwnerMaskVec(i) := (replCAMOwnerMaskVec(i) & ~retireMask) | acquireMask
+      replCAMOwnerMaskRows(i) := (replCAMOwnerMaskRows(i) & ~retireMask) | acquireMask
       assert(!(increment && (replCAMOwnerMaskVec(i) & acquireMask).orR && !sameWayHandoff),
         "Directory: refill owner way acquired twice")
       assert(!decrement || (replCAMOwnerMaskVec(i) & retireMask).orR,
@@ -2251,8 +2330,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       }
       for (camIndex <- 0 until nMSHR) {
         when (commitIndexOH(camIndex)) {
-          replCAM.get(camIndex).valid := false.B
-          replCAMOwnerMaskVec(camIndex) := 0.U
+          replCAMRows.get(camIndex).valid := false.B
+          replCAMOwnerMaskRows(camIndex) := 0.U
         }
       }
     }
@@ -2308,13 +2387,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   when (dirRelCommitFire) {
     if (useRRIPSram) {
       when (relCommitReplCAMHitNow) {
-        replCAM.get(relCommitReplCAMIndexNow).repl := relNextState
+        writeReplCAMRow(relCommitReplCAMIndexNow) { _.repl := relNextState }
       }.otherwise {
         writeReplBacking(true.B, relNextState, relCommitSet, UIntToOH(relCommitWay, ways))
       }
       if (useOriginSram) {
         when (relCommitReplCAMHitNow) {
-          replCAM.get(relCommitReplCAMIndexNow).origin.get := relNextOrigin
+          writeReplCAMRow(relCommitReplCAMIndexNow) { _.origin.get := relNextOrigin }
         }.otherwise {
           writeOriginBacking(true.B, relNextOrigin, relCommitSet, UIntToOH(relCommitWay, ways))
         }
@@ -2479,7 +2558,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
           }
         }
       }
-      for (lock <- lockTable) {
+      for (lock <- lockTableRows) {
         when (lock.valid && lock.set === readLaunchSet_s1) {
           lock.camIndex := readLaunchReplCAMIndex_s1
           lock.camOH := UIntToOH(readLaunchReplCAMIndex_s1, nMSHR)
@@ -2549,7 +2628,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     }
   }
 
-  lockTable.zipWithIndex.foreach { case (lock, i) =>
+  lockTableRows.zipWithIndex.foreach { case (lock, i) =>
     val legacyClear = pendClearValid && pendClearIdx === i.U &&
       (blockRefillFaultMode =/= L2DirectoryBlockRefillFaultMode.NeverUnlock.U)
     val refillThisEntry = refillThisEntryVec(i)
@@ -2893,4 +2972,5 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   XSPerfAccumulate("dirWb_block_dirRel_inflight", dirWbBlockDirRelInflight)
   // In-flight-W cycles suppressing a real would-be-winning ReplRd grant; winning/R, single-cycle, and idle-normal cycles are excluded.
   XSPerfAccumulate("replRd_block_dirRel_inflight", replRdBlockDirRelInflight)
+  println(resetTree.graphString)
 }
