@@ -236,8 +236,8 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Dealloc */
   buffer.foreach {e =>
-    val isStashRefill = e.task.chiOpcode === StashOnceShared
-    val cancel = e.valid && !isStashRefill && !e.state.w_datRsp && !e.isWrite &&
+    val expectsData = e.isWrite || e.task.chiOpcode === StashOnceShared || e.task.chiOpcode === WriteUniqueFull
+    val cancel = e.valid && !expectsData && !e.state.w_datRsp &&
       e.state.w_snpRsp && !e.beatValids.asUInt.orR
     when(cancel) {
       e.valid := false.B

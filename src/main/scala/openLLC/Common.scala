@@ -24,10 +24,8 @@ import xscache.chi._
 
 abstract class LLCModule(implicit val p: Parameters) extends Module
   with HasOpenLLCParameters
-  with HasCHIMsgParameters
 abstract class LLCBundle(implicit val p: Parameters) extends Bundle
   with HasOpenLLCParameters
-  with HasCHIMsgParameters
 
 class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
   val opcode = UInt(REQ_OPCODE_WIDTH.W)
