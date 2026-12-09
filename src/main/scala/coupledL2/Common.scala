@@ -72,10 +72,11 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val size = UInt(msgSizeBits.W)
   val sourceId = UInt(sourceIdBits.W)     // tilelink sourceID
 
-  // SinkA receive slot; data write DS directly or move to putBuf[mshrId] on MSHR allocation.
+  // SinkA receive slot; data write DS directly or pass through MainPipe to putBuf[mshrId] in S5.
   val putBufIdx = UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)
   val putCommit = Bool()
   val usePutData = Bool()
+  val preferLLC = Bool() // Incoming Put hint; resolved to the bypass decision at MSHR allocation.
 
   val bufIdx = UInt(bufIdxBits.W)         // idx of SinkC buffer
   val needProbeAckData = Bool()           // only used for SinkB reqs, whether L3 needs probeAckData
@@ -263,6 +264,7 @@ class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
 
   // to drop duplicate prefetch reqs
   val isPut = Bool()
+  val noL2Alloc = Bool()
   val isAcqOrPrefetch = Bool()
   val isPrefetch = Bool()
 
