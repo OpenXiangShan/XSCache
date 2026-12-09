@@ -29,22 +29,14 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     val task = DecoupledIO(new Task())
   })
 
-  // Outer interface connection
   /**
-    * TxnID space arrangement:
-    * If this is a cacheable request:
-    * +----------------+-----------+---------------+
-    * |    0.U(1.W)    |  SliceID  |  Inner TxnID  |
-    * +----------------+-----------+---------------+
-    * Otherwise this is an MMIO request:
-    * +----------------+-----------+---------------+
-    * |    1.U(1.W)    |        Inner TxnID        |
-    * +----------------+---------------------------+  
-    *
+    * LLC reqID, also returned to RNs as DBID: 0 | 1 | SliceID | Inner TxnID.
+    * OpenNCB DBIDs are zero-extended queue indices with prefix 00.
+    * Bypassed MMIO requests retain a leading 1 in REQ.TxnID for downstream response routing.
     */
-  val id_pool = RegInit(0.U((TXNID_WIDTH - bankBits - 1).W))
+  val id_pool = RegInit(0.U(reqIDLocalBits.W))
   when(io.task.fire) {
-    id_pool := id_pool + 1.U // maybe fail if in-flight transactions exceed (256/banks) ?
+    id_pool := id_pool + 1.U
   }
 
   io.task.valid := io.req.valid
@@ -60,7 +52,7 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     task.off := off
     task.size := r.size
     task.refillTask := false.B
-    task.reqID := Cat(0.U(1.W), bank, id_pool)
+    task.reqID := Cat(reqIDPrefix.U(reqIDPrefixBits.W), bank, id_pool)
     // this follows TaskBundle.toCHIReqBundle
     task.tgtID := r.tgtID
     task.srcID := r.srcID

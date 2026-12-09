@@ -74,9 +74,8 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
   val txState = RegInit(LinkStates.STOP)
   val rxState = RegInit(LinkStates.STOP)
 
-  // Record the upstream request node's ID
-  val rnID = RegEnable(rxOut.req.flit.asTypeOf(new CHIREQ()).elements.filter(_._1 == "srcID").head._2,
-    0.U(NODEID_WIDTH.W), rxOut.req.flitv)
+  // Use the decoded request so the node ID follows the link's flit packing.
+  val rnID = RegEnable(rxIn.req.bits.srcID, 0.U(NODEID_WIDTH.W), rxIn.req.fire)
 
   Seq(txState, rxState).zip(MixedVecInit(Seq(txOut, rxOut))).foreach { case (state, link) =>
     state := MuxLookup(Cat(link.linkactivereq, link.linkactiveack), LinkStates.STOP)(Seq(
@@ -148,8 +147,7 @@ class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes
     val nodeID = Input(UInt(NODEID_WIDTH.W))
   })
 
-  def reqFromMMIO(req: CHIREQ): Bool = req.txnID(TXNID_WIDTH - 1)
-  def datFromMMIO(dat: CHIDAT): Bool = dat.opcode === NonCopyBackWrData
+  def reqFromMMIO(req: CHIREQ): Bool = req.txnID(mmioTxnIDBit)
 
   val txState = RegInit(LinkStates.STOP)
   val rxState = RegInit(LinkStates.STOP)
@@ -168,8 +166,7 @@ class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes
   val rxDeact = rxrspDeact && rxdatDeact
   Decoupled2LCredit(setSrcID(io.in.tx.req, Mux(reqFromMMIO(io.in.tx.req.bits), io.in.tx.req.bits.srcID, io.nodeID)),
     io.out.tx.req, LinkState(txState), Some("txreq"))
-  Decoupled2LCredit(setSrcID(io.in.tx.dat, Mux(datFromMMIO(io.in.tx.dat.bits), io.in.tx.dat.bits.srcID, io.nodeID)),
-    io.out.tx.dat, LinkState(txState), Some("txdat"))
+  Decoupled2LCredit(io.in.tx.dat, io.out.tx.dat, LinkState(txState), Some("txdat"))
   LCredit2Decoupled(io.out.rx.rsp, io.in.rx.rsp, LinkState(rxState), rxrspDeact, Some("rxrsp"), maxLCreditNum)
   LCredit2Decoupled(io.out.rx.dat, io.in.rx.dat, LinkState(rxState), rxdatDeact, Some("rxdat"), maxLCreditNum)
 

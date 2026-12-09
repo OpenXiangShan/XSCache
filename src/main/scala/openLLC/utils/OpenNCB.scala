@@ -48,6 +48,8 @@ class OpenNCBImp(wrapper: OpenNCB)(implicit p: Parameters) extends LazyModuleImp
   with HasCHIOpcodes {
 
   val ncbParams = p(NCBParametersKey)
+  require(ncbParams.outstandingDepth <= (1 << (DBID_WIDTH - reqIDPrefixBits)),
+    "OpenNCB DBIDs must have prefix 00 to avoid the OpenLLC DBID range")
 
   val io = IO(new Bundle {
     val chi = Flipped(new NoSnpPortIO())

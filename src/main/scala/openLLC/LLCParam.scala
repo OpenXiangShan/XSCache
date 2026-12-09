@@ -20,10 +20,11 @@ package xscache.openLLC
 import chisel3._
 import chisel3.util._
 import freechips.rocketchip.diplomacy._
-import org.chipsalliance.cde.config.{Field, Parameters}
+import org.chipsalliance.cde.config.Field
 import xscache.coupledL2.L2Param
 import utility.ZeroExt
 import xscache.common.CacheParameters
+import xscache.chi.HasCHIMsgParameters
 
 case class ResourceConfig(refill: Int, response: Int, snoop: Int, memory: Int)
 
@@ -64,8 +65,7 @@ case object OpenLLCParamKey extends Field[OpenLLCParam](OpenLLCParam())
 
 
 // common parameters used inside LLC
-trait HasOpenLLCParameters {
-  val p: Parameters
+trait HasOpenLLCParameters extends HasCHIMsgParameters {
   def cacheParams = p(OpenLLCParamKey)
 
   def blockBytes = cacheParams.blockBytes
@@ -80,6 +80,17 @@ trait HasOpenLLCParameters {
   def blockBits = log2Ceil(blocks)
   def offsetBits = log2Ceil(blockBytes)
   def beatBits = offsetBits - log2Ceil(beatBytes)
+
+  // LLC reqID/DBID: 01 | bank | local ID. OpenNCB DBIDs have prefix 00.
+  // Downstream MMIO requests use the highest TxnID bit for response routing.
+  def reqIDPrefixBits = 2
+  def reqIDPrefix = 1
+  def reqIDLocalBits = TXNID_WIDTH - reqIDPrefixBits - bankBits
+  def mmioTxnIDBit = TXNID_WIDTH - 1
+  def llcDBIDBit = TXNID_WIDTH - reqIDPrefixBits
+
+  def reqIDBank(id: UInt): UInt =
+    if (bankBits == 0) 0.U else id(reqIDLocalBits + bankBits - 1, reqIDLocalBits)
 
   def fullAddressBits = cacheParams.fullAddressBits
   def tagBits = fullAddressBits - setBits - bankBits - offsetBits
