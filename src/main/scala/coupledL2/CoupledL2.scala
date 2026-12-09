@@ -366,7 +366,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStreamStore)(StreamPreferLLCKey),
     endSinkId = idsAll * (1 << bankBits)
   )
   val managerNode = TLManagerNode(Seq(managerParameters))
@@ -395,7 +395,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStreamStore)(StreamPreferLLCKey),
     endSinkId = idsAll
   )
 

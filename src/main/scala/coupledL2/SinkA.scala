@@ -32,7 +32,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
-    // Read and release the receive slot when MainPipe writes DS or transfers data to putBuf.
+    // Read and release the receive slot when MainPipe writes DS or captures data for putBuf.
     val putRead = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
     val putResp = ValidIO(new DSBlock)
     val putRelease = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
@@ -68,6 +68,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.off := parseAddress(a.address)._3 // offset
     task.alias.foreach(_ := a.user.lift(AliasKey).getOrElse(0.U))
     task.opcode := Mux(cmoAllValid, CBOFlush, a.opcode)
+    task.preferLLC := cacheParams.enableStreamStore.B && task.opcode === PutFullData &&
+      a.user.lift(StreamPreferLLCKey).getOrElse(false.B)
     task.param := a.param
     task.size := a.size
     task.sourceId := a.source

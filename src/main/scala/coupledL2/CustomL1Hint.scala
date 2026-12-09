@@ -67,11 +67,16 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   def isMergeGrantData(t: TaskBundle): Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === GrantData
   def isMergeGrant(t: TaskBundle):     Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === Grant
   def isAccessAckData(t: TaskBundle):  Bool = t.fromA && t.opcode === AccessAckData
+  def isAccessAck(t: TaskBundle): Bool = cacheParams.enableStreamStore.B && t.fromA &&
+    !t.txChannel.orR && t.opcode === AccessAck
   def isCBOAck(t: TaskBundle):         Bool = t.fromA && t.opcode === CBOAck
 
   val mshr_GrantData_s1 = io.mshrHintQInfo.valid && (isGrantData(mshr_s1) || isMergeGrantData(mshr_s1))
   val mshr_Grant_s1     = io.mshrHintQInfo.valid && (isGrant(mshr_s1) || isMergeGrant(mshr_s1))
   val mshr_AccessAckData_s1 = io.mshrHintQInfo.valid && isAccessAckData(mshr_s1)
+  // Local Put commits must reach the putBuf read before a reused id is written.
+  // Generate their hint in S3 so hint-queue backpressure cannot delay that read.
+  val mshr_AccessAck_s1 = io.mshrHintQInfo.valid && isAccessAck(mshr_s1) && !mshr_s1.putCommit
   val mshr_CBOAck_s1    = io.mshrHintQInfo.valid && isCBOAck(mshr_s1)
   val chn_Release_s1    = io.sinkCHintQInfo.valid
   assert(Mux(chn_Release_s1, sinkC_s1.fromC, true.B))
@@ -89,12 +94,14 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   enqBits_s1.isGrantData := mshr_GrantData_s1
   enqBits_s1.hasData := mshr_GrantData_s1 || mshr_AccessAckData_s1
 
-  // Hint for "chnTask Hit" will fire@s3
+  // Hints for channel hits and local Put commits fire in S3.
   val chn_Grant_s3     = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === Grant
   val chn_GrantData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === GrantData
   val chn_AccessAckData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === AccessAckData
   val enqBits_s3 = Wire(new HintQueueEntry)
-  val enqValid_s3 = chn_Grant_s3 || chn_GrantData_s3 || chn_AccessAckData_s3
+  val put_AccessAck_s3 = task_s3.valid && isAccessAck(task_s3.bits) &&
+    ((!mshrReq_s3 && !need_mshr_s3) || (mshrReq_s3 && task_s3.bits.putCommit))
+  val enqValid_s3 = chn_Grant_s3 || chn_GrantData_s3 || chn_AccessAckData_s3 || put_AccessAck_s3
   enqBits_s3.source := task_s3.bits.sourceId
   enqBits_s3.isKeyword := task_s3.bits.isKeyword.getOrElse(false.B)
   enqBits_s3.isGrantData := chn_GrantData_s3
@@ -105,7 +112,8 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   val hintEntriesWidth = log2Ceil(hintEntries)
   val hintQueue = Module(new Queue(new HintQueueEntry, hintEntries))
   val canFlow_s1 = !hintQueue.io.deq.valid || hintQueue.io.count === 1.U && hintQueue.io.deq.fire
-  val valid_s1 = mshr_GrantData_s1 || mshr_Grant_s1 || mshr_AccessAckData_s1 || mshr_CBOAck_s1 || chn_Release_s1
+  val valid_s1 = mshr_GrantData_s1 || mshr_Grant_s1 || mshr_AccessAckData_s1 || mshr_AccessAck_s1 ||
+    mshr_CBOAck_s1 || chn_Release_s1
   val flow_s1, drop_s1, enq_s3 = Wire(Decoupled(new HintQueueEntry))
   val dcacheClient = probeClients.head
   // noSpaceForSinkReq in GrantBuffer may ensure that these queues will not overflow
