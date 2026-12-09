@@ -74,6 +74,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
   val isCleanInvalid_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === CleanInvalid
   val isCleanShared_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === CleanShared
   val isWriteCleanFull_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === WriteCleanFull
+  val isWriteUniqueFull_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === WriteUniqueFull
 
   val isRead_s1  = isReadNotSharedDirty_s1 || isReadUnique_s1 || isStashOnceShared_s1
   val isClean_s1 = isCleanInvalid_s1 || isCleanShared_s1 || isWriteCleanFull_s1
@@ -123,7 +124,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
   val blockByMem = Cat(memInfo.map(e =>
     e.valid && Cat(e.bits.tag, e.bits.set) === Cat(tag_s1, set_s1) &&
       e.bits.opcode === WriteNoSnpFull &&
-      (task_s1.bits.refillTask || isClean_s1 || !e.bits.w_datRsp && isRead_s1)
+      (task_s1.bits.refillTask || isWriteUniqueFull_s1 || isClean_s1 || !e.bits.w_datRsp && isRead_s1)
   )).orR ||
     Cat(memInfo.map(e => e.valid && e.bits.reqID === reqID_s1 && !task_s1.bits.refillTask)).orR ||
     (inflight_memAccess +& potential_memAccess) >= mshrs.memory.U
