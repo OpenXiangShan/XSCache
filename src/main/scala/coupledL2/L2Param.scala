@@ -59,6 +59,9 @@ case class MemPageTypeNCField() extends BundleField[Bool](MemPageTypeNC, Output(
 case object VaddrKey extends ControlKey[UInt]("vaddr")
 case class VaddrField(width: Int) extends BundleField[UInt](VaddrKey, Output(UInt(width.W)), _ := 0.U(width.W))
 
+case object StreamPreferLLCKey extends ControlKey[Bool]("streamPreferLLC")
+case class StreamPreferLLCField() extends BundleField[Bool](StreamPreferLLCKey, Output(Bool()), _ := false.B)
+
 // Pass load_miss_acquire_keyword of upper level cache (L1)
 case object IsKeywordKey extends ControlKey[Bool]("isKeyword")
 case class IsKeywordField() extends BundleField[Bool](IsKeywordKey, Output(Bool()), _ := false.B)

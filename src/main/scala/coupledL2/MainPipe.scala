@@ -209,11 +209,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     afterIssueEbOrElse(req_s3.chiOpcode.get === WriteEvictOrEvict, false.B)
   val mshr_evict_s3             = mshr_req_s3 && req_s3.toTXREQ && req_s3.chiOpcode.get === Evict
   
-  val mshr_cbWrData_s3          = mshr_req_s3 && req_s3.toTXDAT && req_s3.chiOpcode.get === CopyBackWrData
+  val mshr_wrData_s3            = mshr_req_s3 && req_s3.toTXDAT &&
+    (req_s3.chiOpcode.get === CopyBackWrData || req_s3.chiOpcode.get === NonCopyBackWrData)
+  val mshr_cbWrData_s3          = mshr_wrData_s3 && req_s3.chiOpcode.get === CopyBackWrData
 
   val meta_has_clients_s3       = meta_s3.clients.orR
   val metaOnHit_has_clients_s3    = metaOnHit_s3.clients.orR
-  val req_needT_s3              = req_put_s3 || needT(req_s3.opcode, req_s3.param)
+  val req_needT_s3              = needT(req_s3.opcode, req_s3.param)
 
   val cmo_cbo_retention_s3      = req_cbo_clean_s3 || req_cbo_flush_s3
   val cmo_cbo_s3                = req_cbo_clean_s3 || req_cbo_flush_s3 || req_cbo_inval_s3
@@ -242,6 +244,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val l2Error_s3                = io.dirResp_s3.error
 
   val mshr_put_s3 = cacheParams.enableStreamStore.B && mshr_req_s3 && req_s3.putCommit
+  // TL AccessAck shares its numeric opcode with the unused TL field on CHI tasks.
+  val mshr_putAckOnly_s3 = cacheParams.enableStreamStore.B && mshr_req_s3 && req_s3.fromA &&
+    !req_s3.txChannel.orR && req_s3.opcode === AccessAck && !req_s3.putCommit
   val mshr_refill_s3 = mshr_put_s3 || mshr_accessackdata_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
   val replResp_valid_hold = io.replResp.bits.validHold
   val retry = replResp_valid_hold && io.replResp.bits.retry
@@ -256,6 +261,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       "STREAM Put directory/data error handling is not implemented")
   }
 
+  val putToLLC_s3 = req_put_s3 && req_s3.preferLLC && !dirResult_s3.hit
   val acquire_on_miss_s3 = req_put_s3 || req_acquire_s3 || req_prefetch_s3 || req_get_s3
   val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
   val need_acquire_s3_a = req_s3.fromA && (Mux(
@@ -324,23 +330,22 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   alloc_state.elements.foreach(_._2 := true.B)
   io.toMSHRCtl.mshr_alloc_s3.valid := task_s3.valid && !mshr_req_s3 && need_mshr_s3
   io.toMSHRCtl.mshr_alloc_s3.bits.dirResult := nestable_dirResult_s3
+  io.toMSHRCtl.mshr_alloc_s3.bits.dirResult.meta := Mux(putToLLC_s3, MetaEntry(), nestable_dirResult_s3.meta)
   io.toMSHRCtl.mshr_alloc_s3.bits.state := alloc_state
   io.toMSHRCtl.mshr_alloc_s3.bits.task match { case task =>
     task := req_s3
+    task.preferLLC := putToLLC_s3
     task.bufIdx := 0.U(bufIdxBits.W)
-    task.putBufIdx := 0.U // The MSHR owns putBuf[mshrId], not the SinkA receive slot.
     task.mshrTask := false.B
     task.aliasTask.foreach(_ := cache_alias)
     task.wayMask := 0.U(cacheParams.ways.W)
     // TODO
   }
 
-  // Initial Put data either move to the allocated MSHR or write DS directly; both free the receive slot.
-  io.putBufWrite.valid := io.toMSHRCtl.mshr_alloc_s3.valid && req_put_s3
-  io.putBufWrite.bits.id := io.fromMSHRCtl.mshr_alloc_ptr
-  io.putBufWrite.bits.data := io.sinkAPutResp_s3.bits
-  io.putBufWrite.bits.beatMask := Fill(beatSize, true.B)
-  // TODO: revisit how to express receive-slot release; S3 currently guarantees a DS write or MSHR data handoff.
+  // Capture allocated Put data in S4/S5 before reusing its SinkA receive slot.
+  // A final local Put commit has no replacer or hint stall, only a possible DS bank bubble.
+  // Writing in S5 lets its S2 read finish before this allocation overwrites the reused MSHR id.
+  val need_write_putBuf = io.toMSHRCtl.mshr_alloc_s3.valid && req_put_s3
   io.putRelease.valid := task_s3.valid && req_put_s3
   io.putRelease.bits := req_s3.putBufIdx
   when(io.putRelease.valid) {
@@ -504,7 +509,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   source_req_s3.isKeyword.foreach(_ := req_s3.isKeyword.getOrElse(false.B))
 
   /* ======== Interact with DS ======== */
-  val data_s3 = Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)
+  val data_s3 = Mux(req_put_s3, io.sinkAPutResp_s3.bits.data,
+    Mux(mshr_wrData_s3 && req_s3.usePutData, io.putBufResp_s3.bits.data,
+      Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)))
   val c_releaseData_s3 = io.bufResp.data.asUInt
   val hasData_s3_tl = source_req_s3.opcode(0) // whether to respond data to TileLink-side
   val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
@@ -548,8 +555,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       )
     )
   )
-  when(task_s3.valid && wen && req_s3.usePutData) {
-    assert(io.putBufResp_s3.valid, "Put commit requires the owning MSHR putBuf data")
+  when(task_s3.valid && (wen || mshr_wrData_s3) && req_s3.usePutData) {
+    assert(io.putBufResp_s3.valid, "Put data task requires the owning MSHR putBuf data")
   }
 
   /* ======== Read DS and store data in Buffer ======== */
@@ -660,7 +667,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Interact with Channels (SourceD/TXREQ/TXRSP/TXDAT) ======== */
   val chnl_fire_s3 = d_s3.fire || txreq_s3.fire || txrsp_s3.fire || txdat_s3.fire
-  val req_drop_s3 = !need_write_releaseBuf && (
+  val req_drop_s3 = !need_write_releaseBuf && !need_write_putBuf && (
     !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
   ) || mshr_refill_s3 && retry
 
@@ -675,14 +682,16 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     */
   val d_s3_latch = true
   val txdat_s3_latch = true
+  val mshrD_s3 = mshr_putAckOnly_s3 || mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) ||
+    mshr_refill_s3 && !retry
   val isD_s3 = Mux(
     mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
+    mshrD_s3,
     req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !io.cmoAllBlock.getOrElse(false.B)
   )
   val isD_s3_ready = Mux(
     mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
+    mshrD_s3,
     req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !d_s3_latch.B
   )
   val isTXRSP_s3 = Mux(
@@ -692,13 +701,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   )
   val isTXDAT_s3 = Mux(
     mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
+    mshr_snpRespDataX_s3 || mshr_wrData_s3 || mshr_dct_s3,
     req_s3.fromB && !need_mshr_s3_b && 
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
   val isTXDAT_s3_ready = Mux(
     mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
+    mshr_snpRespDataX_s3 || mshr_wrData_s3 || mshr_dct_s3,
     req_s3.fromB && !need_mshr_s3_b && !txdat_s3_latch.B &&
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
@@ -831,6 +840,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val data_s4 = Reg(UInt((blockBytes * 8).W))
   val ren_s4 = RegInit(false.B)
   val need_write_releaseBuf_s4 = RegInit(false.B)
+  val need_write_putBuf_s4 = RegInit(false.B)
   val isD_s4, isTXREQ_s4, isTXRSP_s4, isTXDAT_s4 = RegInit(false.B)
   val tagError_s4 = RegInit(false.B)
   val dataError_s4 = RegInit(false.B)
@@ -852,6 +862,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     data_s4 := data_s3
     ren_s4 := ren
     need_write_releaseBuf_s4 := need_write_releaseBuf
+    need_write_putBuf_s4 := need_write_putBuf
     isD_s4 := isD_s3
     isTXREQ_s4 := isTXREQ_s3
     isTXRSP_s4 := isTXRSP_s3
@@ -861,10 +872,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     l2Error_s4 := l2Error_s3
   }
 
-  // for reqs that CANNOT give response in MainPipe, but needs to write releaseBuf/refillBuf
+  // for reqs that CANNOT give response in MainPipe, but need to write releaseBuf/putBuf
   // we cannot drop them at s3, we must let them go to s4/s5
   val chnl_fire_s4 = d_s4.fire || txreq_s4.fire || txrsp_s4.fire || txdat_s4.fire
-  val req_drop_s4 = !need_write_releaseBuf_s4 && chnl_fire_s4
+  val req_drop_s4 = !need_write_releaseBuf_s4 && !need_write_putBuf_s4 && chnl_fire_s4
 
   val chnl_valid_s4 = task_s4.valid && !RegNext(chnl_fire_s3, false.B)
   d_s4.valid := chnl_valid_s4 && isD_s4 &&
@@ -884,6 +895,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val ren_s5 = RegInit(false.B)
   val data_s5 = Reg(UInt((blockBytes * 8).W))
   val need_write_releaseBuf_s5 = RegInit(false.B)
+  val need_write_putBuf_s5 = RegInit(false.B)
   val isD_s5, isTXREQ_s5, isTXRSP_s5, isTXDAT_s5 = RegInit(false.B)
   val tagError_s5 = RegInit(false.B)
   val dataMetaError_s5 = RegInit(false.B)
@@ -896,6 +908,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     ren_s5 := ren_s4
     data_s5 := data_s4
     need_write_releaseBuf_s5 := need_write_releaseBuf_s4
+    need_write_putBuf_s5 := need_write_putBuf_s4
     isD_s5 := isD_s4 || pendingD_s4
     isTXREQ_s5 := isTXREQ_s4
     isTXRSP_s5 := isTXRSP_s4
@@ -919,11 +932,19 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.hint_s1QueueFull := customL1Hint.io.hint_s1QueueFull
 
   customL1Hint.io.s3.task      := task_s3
+  customL1Hint.io.s3.task.valid := task_s3.valid && !(mshr_put_s3 && retry)
   // overwrite opcode: if sinkReq can respond, use sink_resp_s3.bits.opcode = Grant/GrantData
   customL1Hint.io.s3.task.bits.opcode := Mux(sink_resp_s3.valid, sink_resp_s3.bits.opcode, task_s3.bits.opcode)
   customL1Hint.io.s3.need_mshr := need_mshr_s3_a
 
   customL1Hint.io.l1Hint <> io.l1Hint
+
+  io.putBufWrite.valid := task_s5.valid && need_write_putBuf_s5
+  io.putBufWrite.bits.id := task_s5.bits.mshrId
+  io.putBufWrite.bits.data.data := data_s5
+  io.putBufWrite.bits.beatMask := Fill(beatSize, true.B)
+  assert(io.putBufWrite.valid === RegNextN(need_write_putBuf, 2, Some(false.B)),
+    "Allocated Put data must be transferred to putBuf in S5")
 
   io.releaseBufWrite.valid := task_s5.valid && need_write_releaseBuf_s5
   io.releaseBufWrite.bits.id := task_s5.bits.mshrId
@@ -1021,7 +1042,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   require(io.status_vec_toD.size == 3)
   io.status_vec_toD(0).valid := task_s3.valid && Mux(
     mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
+    mshrD_s3,
     true.B
     // TODO:
     // To consider grantBuffer capacity conflict, only " req_s3.fromC || req_s3.fromA && !need_mshr_s3 " is needed
@@ -1054,14 +1075,18 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // ! Caution: s_ and w_ are false-as-valid
   when (req_s3.fromA) {
     alloc_state.s_refill := cmo_cbo_s3
-    alloc_state.w_replResp := cmo_cbo_s3 || dirResult_s3.hit
+    alloc_state.w_replResp := cmo_cbo_s3 || dirResult_s3.hit || putToLLC_s3
     // need Acquire downwards
     when (need_acquire_s3_a) {
       alloc_state.s_acquire := io.cmoAllBlock.getOrElse(false.B)
-      alloc_state.s_rcompack.get := !need_compack_s3_a
+      alloc_state.s_rcompack.get := !need_compack_s3_a || putToLLC_s3
       alloc_state.w_grantfirst := io.cmoAllBlock.getOrElse(false.B)
-      alloc_state.w_grantlast := io.cmoAllBlock.getOrElse(false.B)
+      // WriteUniqueFull does not receive refill data.
+      alloc_state.w_grantlast := putToLLC_s3 || io.cmoAllBlock.getOrElse(false.B)
       alloc_state.w_grant := io.cmoAllBlock.getOrElse(false.B)
+    }
+    when(putToLLC_s3) {
+      alloc_state.s_cbwrdata.get := false.B
     }
     // need Probe for alias
     // need Probe when Get hits on a TRUNK block

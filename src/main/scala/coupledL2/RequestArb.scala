@@ -214,13 +214,15 @@ class RequestArb(implicit p: Parameters) extends L2Module
     get_data_bank(task_s1.bits.set) === prev_ds_bank
 
   // mirror of the s1 hint-generation conditions in CustomL1Hint:
-  // MSHR Grant/GrantData/AccessAckData/CBOAck (incl. merged A) and any sinkC
+  // MSHR Grant/GrantData/bypass AccessAck/AccessAckData/CBOAck (incl. merged A) and any sinkC
   // Release. Such a fire must be blocked when the hint staging queue is full,
   // since the hint it generates would have nowhere to go.
   val mshr_wouldHint_s1 = mshr_task_s1.valid && mshr_task_s1.bits.fromA && (
     mshr_task_s1.bits.opcode === Grant ||
     mshr_task_s1.bits.opcode === GrantData ||
     mshr_task_s1.bits.opcode === AccessAckData ||
+    cacheParams.enableStreamStore.B && !mshr_task_s1.bits.txChannel.orR &&
+      mshr_task_s1.bits.opcode === AccessAck && !mshr_task_s1.bits.putCommit ||
     mshr_task_s1.bits.opcode === CBOAck ||
     mshr_task_s1.bits.mergeA && (
       mshr_task_s1.bits.aMergeTask.opcode === Grant ||

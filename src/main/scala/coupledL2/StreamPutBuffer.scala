@@ -23,7 +23,7 @@ import freechips.rocketchip.tilelink._
 import org.chipsalliance.cde.config.Parameters
 import utility.XSPerfAccumulate
 
-/** Full-line A receive slots, held until MainPipe writes DS or transfers data to putBuf. */
+/** Full-line A receive slots, held until MainPipe writes DS or captures data for putBuf. */
 class StreamPutBuffer(implicit p: Parameters) extends L2Module {
   private val entries = cacheParams.streamPutEntries
   private val idxBits = math.max(1, log2Ceil(entries))
@@ -69,6 +69,7 @@ class StreamPutBuffer(implicit p: Parameters) extends L2Module {
       assert(io.header.sourceId === headers(slot).sourceId)
       assert(io.header.tag === headers(slot).tag && io.header.set === headers(slot).set)
       assert(io.header.param === headers(slot).param && io.header.size === headers(slot).size)
+      assert(io.header.preferLLC === headers(slot).preferLLC)
     }
     receiving := !last
     beat := Mux(last, 0.U, Mux(receiving, beat + 1.U, 1.U))

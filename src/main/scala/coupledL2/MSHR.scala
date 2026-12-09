@@ -161,15 +161,16 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val meta_no_client = !meta.clients.orR
 
   val req_put = cacheParams.enableStreamStore.B && req.fromA && req.opcode === PutFullData
-  val req_needT = req_put || needT(req.opcode, req.param)
+  val req_put_llc = req_put && req.preferLLC
+  val req_put_l2 = req_put && !req.preferLLC
+  val req_needT = needT(req.opcode, req.param)
   val req_needB = needB(req.opcode, req.param)
   val req_acquire = req.opcode === AcquireBlock && req.fromA || req.opcode === AcquirePerm // AcquireBlock and Probe share the same opcode
   val req_acquirePerm = req.opcode === AcquirePerm
   val req_get = req.opcode === Get
   val req_prefetch = req.opcode === Hint
-  val req_isDemandOrPrefetch = req_put || req_acquire || req_get || req_prefetch
 
-  val req_mayRepl = req_put || req_acquire || req_get || req_prefetch
+  val req_mayRepl = req_put_l2 || req_acquire || req_get || req_prefetch
 
   val req_chiOpcode = req.chiOpcode.get
 
@@ -282,11 +283,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.tasks.txrsp.valid := rcompack_valid || wcompack_valid
   io.tasks.source_b.valid := !state.s_pprobe || !state.s_rprobe
   val mp_release_valid = release_valid1
-  val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
+  // On a bypass Put, w_grantfirst tracks DBID and w_grant tracks Comp.
+  val mp_cbwrdata_valid = !state.s_cbwrdata.get && Mux(req_put_llc, state.w_grantfirst, state.w_releaseack)
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
-  // Put uses normal refill response timing; replacement keeps the MSHR and putBuf live after AccessAck.
+  // The bypass Put's AccessAck follows its DAT task through RequestArb. The same-bank bubble
+  // puts the Ack in S3 at or after the DAT task reaches its last chance to enqueue in S5.
   val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
-    state.w_grantlast && state.w_grant && state.w_rprobeacklast
+    state.w_grantlast && state.w_grant && state.w_rprobeacklast && (!req_put_llc || state.s_cbwrdata.get)
   val mp_grant_valid = pending_grant_valid && (retryTimes < backoffThreshold.U || backoffTimer === backoffCycles.U)
   val mp_dct_valid = !state.s_dct.getOrElse(true.B) && state.s_probeack
   val mp_cmometaw_valid = !state.s_cmometaw
@@ -390,6 +393,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       req_cboClean                                       -> CleanShared,
       req_cboFlush                                       -> CleanInvalid,
       req_cboInval                                       -> MakeInvalid,
+      req_put_llc                                        -> WriteUniqueFull,
       (req_acquirePerm || req_put)                       -> MakeUnique,
       req_needT                                          -> ReadUnique,
       req_needB /* Default */                            -> ReadNotSharedDirty
@@ -413,7 +417,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     oa.expCompAck := Mux(
       release_valid2,
       afterIssueEbOrElse(req_released_chiOpcode === WriteEvictOrEvict, false.B),
-      !cmo_cbo
+      !cmo_cbo && !req_put_llc
     )
     oa.memAttr := MemAttr(
       cacheable = true.B,
@@ -568,7 +572,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val mp_cbwrdata_task = {
     mp_cbwrdata.channel := req.channel
     mp_cbwrdata.txChannel := CHIChannel.TXDAT
-    mp_cbwrdata.tag := dirResult.tag
+    mp_cbwrdata.tag := Mux(req_put_llc, req.tag, dirResult.tag)
     mp_cbwrdata.set := req.set
     mp_cbwrdata.off := 0.U
     mp_cbwrdata.alias.foreach(_ := 0.U)
@@ -584,7 +588,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_cbwrdata.mshrId := io.id
     mp_cbwrdata.aliasTask.foreach(_ := false.B)
     mp_cbwrdata.useProbeData := false.B // DontCare
-    mp_cbwrdata.readProbeDataDown := true.B
+    mp_cbwrdata.readProbeDataDown := !req_put_llc
+    mp_cbwrdata.usePutData := req_put_llc
     mp_cbwrdata.mshrRetry := false.B
     mp_cbwrdata.way := dirResult.way
     mp_cbwrdata.fromL2pft.foreach(_ := false.B)
@@ -610,8 +615,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_cbwrdata.txnID.get := txnid_wcompack
     mp_cbwrdata.homeNID.get := 0.U
     mp_cbwrdata.dbID.get := 0.U
-    mp_cbwrdata.chiOpcode.get := CopyBackWrData
-    mp_cbwrdata.resp.get := setPD(metaChi, meta.dirty)
+    mp_cbwrdata.chiOpcode.get := Mux(req_put_llc, NonCopyBackWrData, CopyBackWrData)
+    mp_cbwrdata.resp.get := Mux(req_put_llc, I, setPD(metaChi, meta.dirty))
     mp_cbwrdata.fwdState.get := 0.U
     mp_cbwrdata.pCrdType.get := 0.U // TODO
     mp_cbwrdata.retToSrc.get := req.retToSrc.get // DontCare
@@ -752,8 +757,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     )
     mp_grant.size := 0.U(msgSizeBits.W)
     mp_grant.bufIdx := 0.U(bufIdxBits.W)
-    mp_grant.putCommit := req_put
-    mp_grant.usePutData := req_put
+    mp_grant.putCommit := req_put_l2
+    mp_grant.usePutData := req_put_l2
     mp_grant.needProbeAckData := false.B
     mp_grant.denied := denied
     mp_grant.corrupt := corrupt
@@ -802,10 +807,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       accessed = req_put || req_acquire || req_get,
       cdpPfDepth = Mux(req_put, 0.U, req.cdpPfDepth.getOrElse(0.U))
     )
-    mp_grant.metaWen := !cmo_cbo && !denied
-    mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
+    mp_grant.metaWen := !req_put_llc && !cmo_cbo && !denied
+    mp_grant.tagWen := !req_put_llc && !cmo_cbo && !dirResult.hit && !denied
     mp_grant.dsWen := (req_put || gotGrantData || probeDirty &&
-      (req_get || req.aliasTask.getOrElse(false.B))) && !denied
+      (req_get || req.aliasTask.getOrElse(false.B))) && !denied && !req_put_llc
     mp_grant.fromL2pft.foreach(_ := req.fromL2pft.get)
     mp_grant.needHint.foreach(_ := false.B)
     mp_grant.replTask := !dirResult.hit && !state.w_replResp && !denied
@@ -851,7 +856,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant
   }
 
-  when(io.tasks.mainpipe.fire && req_put && (mp_grant_valid || mp_release_valid)) {
+  when(io.tasks.mainpipe.fire && req_put_l2 && (mp_grant_valid || mp_release_valid)) {
     assert(gotT || dirResult.hit && isT(meta.state), "Put commit requires unique permission")
     assert(!dirResult.hit || !meta.clients.orR, "Put commit requires upper copies to be invalidated")
   }
@@ -1076,8 +1081,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       }
     }.elsewhen (mp_cbwrdata_valid) {
       state.s_cbwrdata.get := true.B
-      meta.state := INVALID
-      meta.dirty := false.B
+      when(!req_put_llc) {
+        meta.state := INVALID
+        meta.dirty := false.B
+      }
     }.elsewhen (mp_probeack_valid) {
       state.s_probeack := true.B
     }.elsewhen (mp_dct_valid) {
@@ -1233,7 +1240,14 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       }
     }
 
-    when (rxrsp.bits.chiOpcode.get === Comp) {
+    val opcode = rxrsp.bits.chiOpcode.get
+    val compDBID = opcode === CompDBIDResp
+    val dbidResp = opcode === DBIDResp || afterIssueEbOrElse(opcode === DBIDRespOrd, false.B)
+    when(req_put_llc && (opcode === Comp || compDBID)) {
+      assert(!state.w_grant, "Duplicate WriteUniqueFull completion")
+      state.w_grant := true.B
+    }
+    when (opcode === Comp && !req_put_llc) {
       // There is a pending Read transaction waiting for the Comp resp
       // *NOTICE: In CMO transactions, releases (if there was one) always happen before acquire
       when (!state.w_grant && (state.s_cmoresp || state.w_releaseack)) {
@@ -1264,8 +1278,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
         }
       }
     }
-    when (rxrsp.bits.chiOpcode.get === CompDBIDResp) {
-      state.w_releaseack := true.B
+    when (compDBID || req_put_llc && dbidResp) {
+      when(req_put_llc) {
+        assert(!state.w_grantfirst, "Duplicate WriteUniqueFull DBID")
+        state.w_grantfirst := true.B
+      }.otherwise {
+        state.w_releaseack := true.B
+      }
       tgtid_wcompack := rxrsp.bits.srcID.getOrElse(0.U)
       txnid_wcompack := rxrsp.bits.dbID.getOrElse(0.U)
       cbWrDataTraceTag := rxrsp.bits.traceTag.get
@@ -1357,7 +1376,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.status.bits.needsRepl := releaseNotSent
   // wait for resps, high as valid
   io.status.bits.w_c_resp := !state.w_rprobeacklast || !state.w_pprobeacklast
-  io.status.bits.w_d_resp := !state.w_grantlast || !state.w_grant || !state.w_releaseack
+  io.status.bits.w_d_resp := !state.w_grant ||
+    Mux(req_put_llc, !state.w_grantfirst, !state.w_grantlast || !state.w_releaseack)
   io.status.bits.will_free := will_free
   io.status.bits.is_miss := !dirResult.hit
   io.status.bits.is_prefetch := req_prefetch
@@ -1385,6 +1405,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.meta.dirty := meta.dirty
   io.msInfo.bits.willFree := will_free
   io.msInfo.bits.isPut := req_put
+  io.msInfo.bits.noL2Alloc := req_put_llc
   io.msInfo.bits.isAcqOrPrefetch := req_acquire || req_prefetch
   io.msInfo.bits.isPrefetch := req_prefetch
   io.msInfo.bits.param := req.param
