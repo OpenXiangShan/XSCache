@@ -170,7 +170,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     val sameSet_s2 = task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === set
     val sameSet_s3 = RegNext(task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask) &&
       RegEnable(task_s2.bits.set, task_s2.valid) === set
-    val sameSetCnt = PopCount(VecInit(io.mshrInfo.map(s => s.valid && s.bits.set === set && s.bits.fromA) :+
+    val sameSetCnt = PopCount(VecInit(io.mshrInfo.map(s =>
+      s.valid && s.bits.fromA && !s.bits.noL2Alloc && s.bits.set === set) :+
       sameSet_s2 :+ sameSet_s3).asUInt)
     val noFreeWay = sameSetCnt >= cacheParams.ways.U
     noFreeWay
