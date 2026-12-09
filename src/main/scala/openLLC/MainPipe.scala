@@ -123,6 +123,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val readUnique_s3         = !refill_task_s3 && opcode_s3 === ReadUnique
   val makeUnique_s3         = !refill_task_s3 && opcode_s3 === MakeUnique
   val writeBackFull_s3      = !refill_task_s3 && opcode_s3 === WriteBackFull
+  val writeUniqueFull_s3    = !refill_task_s3 && opcode_s3 === WriteUniqueFull
   val evict_s3              = !refill_task_s3 && opcode_s3 === Evict
   val makeInvalid_s3        = !refill_task_s3 && opcode_s3 === MakeInvalid
   val cleanInvalid_s3       = !refill_task_s3 && opcode_s3 === CleanInvalid
@@ -133,7 +134,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   assert(!task_s3.valid || refill_task_s3 ||
     readNotSharedDirty_s3 || readUnique_s3 || makeUnique_s3 || writeBackFull_s3 || evict_s3 || makeInvalid_s3 ||
-    cleanInvalid_s3 || cleanShared_s3 || writeCleanFull_s3 || writeEvictOrEvict_s3 || stashOnceShared_s3,
+    cleanInvalid_s3 || cleanShared_s3 || writeCleanFull_s3 || writeEvictOrEvict_s3 || stashOnceShared_s3 ||
+    writeUniqueFull_s3,
     "Unsupported opcode")
 
   /**
@@ -165,7 +167,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val new_self_meta_s3 = WireInit(self_meta_s3)
   when(refill_task_s3) {
     new_self_meta_s3.valid := true.B
-    new_self_meta_s3.dirty := passDirty_s3 || self_hit_s3 && selfDirty_s3
+    new_self_meta_s3.dirty := opcode_s3 === WriteUniqueFull || passDirty_s3 || self_hit_s3 && selfDirty_s3
     new_self_meta_s3.stash := opcode_s3 === StashOnceShared
   }
   when(consumeStash_s3) {
@@ -181,7 +183,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val new_clients_meta_s3 = WireInit(clients_meta_s3)
   new_clients_meta_s3.zipWithIndex.foreach { case (meta, i) =>
-    when(srcID_s3 === i.U) {
+    when(writeUniqueFull_s3) {
+      meta.valid := false.B
+    }.elsewhen(srcID_s3 === i.U) {
       meta.valid := !(releaseReq_s3 || invalidReq_s3)
     }.otherwise {
       when(exclusiveReq_s3 || invalidReq_s3) {
@@ -204,12 +208,14 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     *    or peer-RNs have required block
     * 3. release request where requester has the required block
     * 4. invalid request where peer-RNs have required block
+    * 5. WriteUniqueFull request where client directory hits, clearing all client valid bits
     */
   clientsMetaW_s3.valid := task_s3.valid && (
     sharedReq_s3 && !originalRN_hit_s3 ||
     exclusiveReq_s3 && (peerRNs_hit_s3 || !originalRN_hit_s3) ||
     releaseReq_s3 && originalRN_hit_s3 ||
-    invalidReq_s3 && peerRNs_hit_s3
+    invalidReq_s3 && peerRNs_hit_s3 ||
+    writeUniqueFull_s3 && clients_hit_s3
   )
   clientsMetaW_s3.bits.apply(
     lineAddr = reqLineAddr_s3,
@@ -270,6 +276,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val readUnique_s4         = RegNext(readUnique_s3, false.B)
   val makeUnique_s4         = RegNext(makeUnique_s3, false.B)
   val writeBackFull_s4      = RegNext(writeBackFull_s3, false.B)
+  val writeUniqueFull_s4    = RegNext(writeUniqueFull_s3, false.B)
   val evict_s4              = RegNext(evict_s3, false.B)
   val makeInvalid_s4        = RegNext(makeInvalid_s3, false.B)
   val cleanInvalid_s4       = RegNext(cleanInvalid_s3, false.B)
@@ -314,8 +321,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     */
   val unique_peerRN_s4 = !self_hit_s4 && peerRNs_hit_s4 && PopCount(clients_valids_vec_s4) === 1.U
   val replace_snoop_s4 = clients_meta_conflict_s4
-  val request_snoop_s4 = (exclusiveReq_s4 || invalidReq_s4) && peerRNs_hit_s4 || sharedReq_s4 && !self_hit_s4 ||
-    cleanReq_s4 && unique_peerRN_s4
+  val request_snoop_s4 = (exclusiveReq_s4 || invalidReq_s4 || writeUniqueFull_s4) && peerRNs_hit_s4 ||
+    sharedReq_s4 && !self_hit_s4 || cleanReq_s4 && unique_peerRN_s4
   val need_snoop_s4 = replace_snoop_s4 || request_snoop_s4
   val snp_address_s4 = Mux(
     replace_snoop_s4,
@@ -341,7 +348,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     replace_snoop_s4,
     SnpUnique,
     MuxLookup(
-      Cat(readUnique_s4, readNotSharedDirty_s4, makeUnique_s4 || makeInvalid_s4, cleanInvalid_s4, cleanShared_s4),
+      Cat(readUnique_s4, readNotSharedDirty_s4, makeUnique_s4 || makeInvalid_s4 || writeUniqueFull_s4,
+        cleanInvalid_s4, cleanShared_s4),
       SnpUnique
     )(
       Seq(
@@ -355,7 +363,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   )
   snp_task_s4.retToSrc := Mux(
     !replace_snoop_s4,
-    Mux(makeUnique_s4 || makeInvalid_s4 || cleanInvalid_s4 || cleanShared_s4, false.B, !self_hit_s4),
+    Mux(makeUnique_s4 || makeInvalid_s4 || cleanInvalid_s4 || cleanShared_s4 || writeUniqueFull_s4,
+      false.B, !self_hit_s4),
     true.B
   )
 
@@ -364,8 +373,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /** Send refill task **/
   // Cache allocation policy: EXCLUSIVE for single-core, and INCLUSIVE for multi-core
-  // Data blocks are written to local cache only when an upper-level cache writes them back,
-  // or when they are shared among multiple cores
+  // Refill also installs incoming whole-line writes, including hits.
   val snpVec_refill_s4 = VecInit(
     Mux(
       replace_snoop_s4,
@@ -380,7 +388,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   refill_s4.valid := task_s4.valid && (
     (sharedReq_s4 || writeBackFull_s4 || writeEvictOrEvict_s4) && !self_hit_s4 ||
     replace_snoop_s4 ||
-    stashMissRefill_s4
+    stashMissRefill_s4 || writeUniqueFull_s4
   )
   refill_s4.bits.state.s_refill := false.B
   refill_s4.bits.state.w_datRsp := false.B
@@ -421,7 +429,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   comp_s4.valid := task_s4.valid && (
     releaseReq_s4 || invalidReq_s4 || cleanReq_s4 || makeUnique_s4 || writeCleanFull_s4 ||
     (readNotSharedDirty_s4 || readUnique_s4) && !self_hit_s4 ||
-    stashOnceShared_s4
+    stashOnceShared_s4 || writeUniqueFull_s4
   )
   comp_s4.bits.state.s_comp := false.B
   comp_s4.bits.state.s_urgentRead := true.B
@@ -435,6 +443,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /**  Read/Write request to MemUnit **/
   val mem_task_s4 = WireInit(req_s4)
+  // The RN request targets this LLC, which originates downstream requests and write data.
+  mem_task_s4.srcID := req_s4.tgtID
   mem_task_s4.tag := Mux(refill_task_s4, selfDirResp_s4.tag, req_s4.tag)
   mem_task_s4.set := Mux(refill_task_s4, selfDirResp_s4.set, req_s4.set)
   mem_task_s4.txnID := req_s4.reqID

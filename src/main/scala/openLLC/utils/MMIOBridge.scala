@@ -32,8 +32,9 @@ class MMIODiverger(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     }
   })
 
-  def reqFromMMIO(req: CHIREQ): Bool = req.txnID(TXNID_WIDTH - 1)
-  def datFromMMIO(dat: CHIDAT): Bool = dat.opcode === NonCopyBackWrData
+  def reqFromMMIO(req: CHIREQ): Bool = req.txnID(mmioTxnIDBit)
+  // OpenLLC DBIDs have prefix 01; OpenNCB DBIDs have prefix 00.
+  def datFromMMIO(dat: CHIDAT): Bool = dat.opcode === NonCopyBackWrData && !dat.txnID(llcDBIDBit)
 
   val mmioReqArb = Module(new FastArbiter(new CHIREQ(), numRNs))
   val mmioDatArb = Module(new FastArbiter(new CHIDAT(), numRNs))
@@ -123,8 +124,8 @@ class MMIOMerger(implicit p: Parameters) extends LLCModule {
   val in = io.in
   val out = io.out
 
-  def datToMMIO(dat: CHIDAT): Bool = dat.txnID(TXNID_WIDTH - 1)
-  def rspToMMIO(rsp: CHIRSP): Bool = rsp.txnID(TXNID_WIDTH - 1)
+  def datToMMIO(dat: CHIDAT): Bool = dat.txnID(mmioTxnIDBit)
+  def rspToMMIO(rsp: CHIRSP): Bool = rsp.txnID(mmioTxnIDBit)
 
   out.tx.req.valid := in.cache.tx.req.valid || in.uncache.tx.req.valid
   out.tx.req.bits := Mux(in.uncache.tx.req.valid, in.uncache.tx.req.bits, in.cache.tx.req.bits)
