@@ -3,18 +3,36 @@ package oceanus
 import chisel3._
 import chisel3.simulator.{ChiselSim, HasSimulator}
 import oceanus.l2._
+import org.chipsalliance.cde.config.Parameters
 import utility.Constantin
 
-/** Black-box replacement checks: data, tags, permission and provenance. */
+/** Observe selection/state without forcing any RTL state or changing its IO. */
+class PrefetchBufferReplacementTop(entries: Int)(implicit p: Parameters)
+    extends L2PrefetchBuffer(entries, 2) {
+  val selection = IO(Output(UInt(entries.W)))
+  val installing = IO(Output(Bool()))
+  val randomState = IO(Output(UInt(16.W)))
+  selection := target
+  installing := install
+  randomState := random
+}
+
+/** Real storage checks: slot priority, data, tags, permission and provenance. */
 object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
   Constantin.init(false)
   implicit val simulator: HasSimulator = PFSimulator.bounded
   val entries = args.find(_.startsWith("--entries=")).map(_.drop(10).toInt).getOrElse(3)
-  require(entries == 1 || entries == 3)
-  simulate(new L2PrefetchBuffer(entries, 2)(PrefetchBufferTestParams(entries))) { dut =>
+  require(Set(1, 2, 3, 128)(entries))
+  simulate(new PrefetchBufferReplacementTop(entries)(PrefetchBufferTestParams(entries))) { dut =>
     val base = BigInt("1234567800", 16)
     def pa(i: Int): BigInt = base + 64 * i
     def data(i: Int): BigInt = (BigInt(i + 1) << 480) | (BigInt(i + 7) << 256) | (i + 123)
+    def state: BigInt = dut.randomState.peek().litValue
+    def selected: Int = {
+      val mask = dut.selection.peek().litValue
+      assert(mask.bitCount == 1, s"selection must be one-hot: $mask")
+      mask.lowestSetBit
+    }
     def idle(): Unit = {
       dut.io.fill.valid.poke(false.B)
       dut.io.fill.bits.poke(0.U.asTypeOf(dut.io.fill.bits))
@@ -49,44 +67,54 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
         dut.io.result(port).line.pfDepth.expect(1.U)
       }
     }
-    def commit(drop: Boolean): Unit = {
+    def commit(drop: Boolean, replacement: Boolean = false): Unit = {
       dut.io.fill.ready.expect(true.B)
       dut.io.dropped.expect(drop.B)
+      dut.installing.expect((!drop).B)
+      val before = state
       dut.clock.step(); idle()
+      assert((state != before) == replacement, "LFSR advances only on a full installed replacement")
     }
     def full(unique: Boolean = true): Unit = {
       idle(); dut.reset.poke(true.B); dut.clock.step(4); dut.reset.poke(false.B)
-      for (i <- 0 until entries) { offer(i, unique); commit(false) }
-      dut.io.occupancy.expect(entries.U)
+      assert(state == 1, "fixed reset seed")
+      for (i <- 0 until entries) {
+        offer(i, unique)
+        assert(selected == i, "A: lowest free slot first, as in ded4d5e")
+        commit(false)
+        check(i, true, unique)
+        dut.io.occupancy.expect((i + 1).U)
+      }
     }
     val fresh = entries + 1
     for (unique <- Seq(false, true)) {
       full(unique)
-      // Merely looking up a victim does not reserve it. Consumers snapshot on
-      // the execution edge; a non-consuming query must observe the new tags.
-      check(0, true, unique)
-      offer(fresh); commit(false)
-      check(0, false); check(fresh, true)
-      for (i <- 1 until entries) check(i, true, unique)
+      // A non-consuming lookup does not reserve a victim.
+      val victim = selected
+      check(victim, true, unique)
+      offer(fresh); commit(false, replacement = true)
+      check(victim, false); check(fresh, true)
+      for (i <- 0 until entries if i != victim) check(i, true, unique)
       dut.io.occupancy.expect(entries.U)
-      // Full-buffer duplicates do not refresh data, permission or provenance.
+      // E: duplicates never refresh data, permission, provenance or PRNG state.
       offer(fresh, false)
       dut.io.fill.bits.data.poke(999.U)
       dut.io.fill.bits.pfSource.poke(L2PfSource.CDP.U)
       dut.io.fill.bits.pfDepth.poke(3.U)
       commit(true); check(fresh, true)
-      for (i <- 1 until entries) check(i, true, unique)
-      // A cancelled return must not evict any resident even when full.
+      for (i <- 0 until entries if i != victim) check(i, true, unique)
       offer(fresh + 1); dut.io.fill.bits.snoopedInvalidation.poke(true.B)
       commit(true); check(fresh + 1, false); check(fresh, true)
-      for (i <- 1 until entries) check(i, true, unique)
+      for (i <- 0 until entries if i != victim) check(i, true, unique)
       dut.io.occupancy.expect(entries.U)
     }
     for (port <- 0 until 2) {
       full()
       val removed = entries - 1
       check(removed, true, port = port); dut.io.consume(port).poke(true.B)
-      offer(fresh); commit(false)
+      offer(fresh)
+      assert(selected == removed, "B: same-cycle consumption reuses its released slot")
+      commit(false)
       check(removed, false); check(fresh, true)
       for (i <- 0 until removed) check(i, true)
       dut.io.occupancy.expect(entries.U)
@@ -95,13 +123,18 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
       offer(removed); commit(true) // duplicate + same-PA consumption still kills fill
       check(removed, false)
       dut.io.occupancy.expect((entries - 1).U)
+      offer(fresh)
+      assert(selected == removed, "A: already invalid slot wins")
+      commit(false)
     }
     val invalidating = Seq(0x07, 0x15, 0x09, 0x0a, 0x05, 0x06, 0x17, 0x16)
     for (op <- invalidating) {
       full()
       val removed = entries - 1
       snoop(removed, op); check(removed, false)
-      offer(fresh); commit(false)
+      offer(fresh)
+      assert(selected == removed, "B: same-cycle invalidation reuses its released slot")
+      commit(false)
       check(removed, false); check(fresh, true)
       for (i <- 0 until removed) check(i, true)
       dut.io.occupancy.expect(entries.U)
@@ -114,23 +147,58 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     val downgrading = Seq(0x02, 0x04, 0x01, 0x11, 0x12, 0x14)
     for (op <- downgrading) {
       full()
-      snoop(0, op); check(0, true, unique = false)
+      val victim = selected
+      snoop(victim, op); check(victim, true, unique = false)
       dut.clock.step(); idle()
-      check(0, true, unique = false); dut.io.occupancy.expect(entries.U)
-      offer(fresh); commit(false); check(0, false); check(fresh, true)
+      check(victim, true, unique = false); dut.io.occupancy.expect(entries.U)
+      offer(fresh); commit(false, replacement = true); check(victim, false); check(fresh, true)
       full()
       // The old victim's downgrade must not overwrite the incoming UC bit.
-      snoop(0, op); offer(fresh); commit(false)
-      check(fresh, true); check(0, false)
-      for (i <- 1 until entries) check(i, true)
+      val sameCycleVictim = selected
+      snoop(sameCycleVictim, op); offer(fresh); commit(false, replacement = true)
+      check(fresh, true); check(sameCycleVictim, false)
+      for (i <- 0 until entries if i != sameCycleVictim) check(i, true)
       if (entries > 1) {
         full()
-        snoop(entries - 1, op); offer(fresh); commit(false)
-        check(0, false); check(fresh, true)
-        check(entries - 1, true, unique = false)
+        val v = selected
+        val other = (v + 1) % entries
+        snoop(other, op); offer(fresh); commit(false, replacement = true)
+        check(v, false); check(fresh, true)
+        check(other, true, unique = false)
         dut.io.occupancy.expect(entries.U)
       }
     }
-    println(s"PFBUF_REPLACEMENT_PASS entries=$entries clean-SC/UC fixed-victim released-slot-first duplicate cancellation invalidating/downgrading-snoops")
+    // C/D: track physical slots independently from RTL storage through IO lookups.
+    // Replay with idle cycles and rejected fills interleaved: event sequence must match.
+    def sequence(gaps: Boolean): Vector[Int] = {
+      full()
+      val resident = Array.tabulate(entries)(identity)
+      (0 until 48).map { k =>
+        if (gaps) {
+          val before = state
+          dut.clock.step((k % 5) + 1)
+          assert(state == before, "idle must not advance LFSR")
+          offer(resident(0)); commit(true)
+          offer(fresh + 100 + k); dut.io.fill.bits.snoopedInvalidation.poke(true.B); commit(true)
+          offer(fresh + 100 + k); snoop(fresh + 100 + k, 0x09); commit(true)
+        }
+        val incoming = fresh + 2 + k
+        val victim = selected
+        assert(victim >= 0 && victim < entries)
+        val evicted = resident(victim)
+        check(evicted, true)
+        offer(incoming); commit(false, replacement = true)
+        check(evicted, false); check(incoming, true)
+        resident(victim) = incoming
+        resident.foreach(i => check(i, true))
+        dut.io.occupancy.expect(entries.U)
+        victim
+      }.toVector
+    }
+    val victims = sequence(false)
+    assert(victims == sequence(true), "fixed seed and replacement events reproduce the same victims")
+    if (entries > 1) assert(victims.distinct.size > 1 && victims.exists(_ != 0), "D: fixed victim regression")
+    println(s"PFBUF_RANDOM_VICTIMS entries=$entries slots=${victims.mkString(",")}")
+    println(s"PFBUF_REPLACEMENT_PASS entries=$entries A-free B-remove C-install D-random-repeatable E-guards clean-SC/UC invalidating/downgrading-snoops event-gated-LFSR")
   }
 }

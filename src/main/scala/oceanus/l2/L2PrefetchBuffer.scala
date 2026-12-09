@@ -2,6 +2,7 @@ package oceanus.l2
 
 import chisel3._
 import chisel3.util._
+import chisel3.util.random.LFSR
 import oceanus.chi.bundle.CHIBundleSNP
 import oceanus.chi.opcode.CHIRNFOpcodesSNP
 import org.chipsalliance.cde.config.Parameters
@@ -88,12 +89,19 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
     (0 until lookupPorts).map(port => io.consume(port) && io.lookup(port).bits === io.fill.bits.blockPA).reduce(_ || _)
   val replaceable = VecInit((0 until entries).map(i => valid(i) && !remove(i)))
   // Prefer the lowest free slot, including same-cycle consumption/invalidation.
-  // Otherwise replace the lowest resident slot. All residents are clean;
+  // With no free slot, every slot is valid and not being removed. Random maps
+  // into [0, entries), including non-power-of-two sizes; no slot-0 fallback.
+  // Advance only on an installed full-buffer replacement, with a fixed seed.
+  val hasFree = free.asUInt.orR
+  val replace = WireDefault(false.B)
+  val random = LFSR(16, replace, seed = Some(BigInt(1)))
+  // All residents are clean;
   // unique permission alone carries no writeback responsibility.
-  val target = Mux(free.asUInt.orR, PriorityEncoderOH(free.asUInt),
-    PriorityEncoderOH(replaceable.asUInt))
+  val target = Mux(hasFree, PriorityEncoderOH(free.asUInt),
+    Random.oneHot(entries, random) & replaceable.asUInt)
   val install = io.fill.fire && target.orR && !duplicate && !fillKilled &&
     !io.fill.bits.snoopedInvalidation
+  replace := install && !hasFree
   // Full-buffer replacement completes on this edge without eviction traffic.
   io.fill.ready := true.B
   io.dropped := io.fill.fire && !install

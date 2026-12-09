@@ -76,12 +76,14 @@ object TestTop_L2PrefetchBufferStorage extends App with ChiselSim {
     fill(a, 999); assert(flag(dut.io.dropped)); dut.clock.step(); idle()
     assert(query(a) && dut.io.result(0).line.data.peek().litValue == 123, "duplicate preserves resident data")
     fill(c); assert(!flag(dut.io.dropped)); dut.clock.step(); idle()
-    assert(!query(a) && query(c) && query(b, 1) && dut.io.occupancy.peek().litValue == 2,
-      "full buffer replaces the lowest resident slot")
-    assert(query(b))
+    val survivor = if (query(a)) a else b
+    val evicted = if (survivor == a) b else a
+    assert(!query(evicted) && query(c) && query(survivor, 1) && dut.io.occupancy.peek().litValue == 2,
+      "full buffer replaces exactly one resident slot")
+    assert(query(survivor))
     dut.io.consume(0).poke(true.B)
-    fill(a, 789); assert(!flag(dut.io.dropped)); dut.clock.step(); idle()
-    assert(!query(b) && query(a, 1) && query(c), "released slot wins over resident victim")
+    fill(evicted, 789); assert(!flag(dut.io.dropped)); dut.clock.step(); idle()
+    assert(!query(survivor) && query(evicted, 1) && query(c), "released slot wins over resident victim")
     dut.io.consume(1).poke(true.B)
     dut.io.consume(0).poke(true.B)
     dut.clock.step(); idle()

@@ -776,38 +776,57 @@ object TestL2ReadCleanOpenLLC extends App with ChiselSim {
         case "pfbuf-replace" =>
           require(rns==3)
           def resident(pa:BigInt)=dut.storedValid.zip(dut.storedLines).exists{case(v,l)=>b(v)&&n(l.blockPA)==(pa>>6)}
+          def residents= dut.storedValid.zip(dut.storedLines).collect{case(v,l) if b(v)=>n(l.blockPA)<<6}.toSet
+          def replaced(before:Set[BigInt],incoming:BigInt):Set[BigInt]={
+            val after=residents
+            assert(before.size==2&&after.size==2&&after(incoming)&& !before(incoming))
+            assert((before--after).size==1&&(after--before)==Set(incoming),
+              "full replacement must evict exactly one resident and preserve the other")
+            after
+          }
           val a=BigInt(0x4800);val keep=a+64;val c=a+128;val d=a+192;val e=a+256
           for(pa<-Seq(a,keep,c,d,e))memory(pa)=clean(pa)
           for(pa<-Seq(a,keep,c)) {
             prefetch(s"replace-clean-UC-$pa",pa,clean(pa),2,1,0,doReadBack=false)(q=>assert(!q.self&& !q.clients))
           }
-          assert(!resident(a)&&resident(keep)&&resident(c)&&n(dut.occupancy)==2)
+          val ucAfter=replaced(Set(a,keep),c)
+          val ucVictim=(Set(a,keep)--ucAfter).head
+          assert(!resident(ucVictim)&&resident(c)&&n(dut.occupancy)==2)
           // HN's SF can still list the RN after a silent clean eviction.
           // A real peer ReadClean must tolerate the real L2's no-data I reply
           // and recover the clean line from memory without any writeback.
           currentCase="replace-UC-stale-SF-snoop"
           val m0=memReads;val w0=memWrites;val s0=snps;val r0=l2Reqs
           val replies0=replacementSnoopReplies.size
-          setupRead(a,1,clean(a),resp=1,op=2)
+          setupRead(ucVictim,1,clean(ucVictim),resp=1,op=2)
           val replies=replacementSnoopReplies.drop(replies0).toSeq
           assert(replies.size==1&&replies.head.resp==0,"evicted clean UC must reply SnpResp I")
           assert(memReads==m0+1&&memWrites==w0&&snps==s0+1&&l2Reqs==r0)
-          assert(!resident(a)&&resident(keep)&&resident(c)&&n(dut.occupancy)==2)
+          assert(!resident(ucVictim)&&residents==ucAfter&&n(dut.occupancy)==2)
           println("PFBUF_REPLACE_UC_COHERENCE_PASS silentEviction=true staleSFSnoop=I memoryFallback=1 writebacks=0 unrelatedPreserved=true")
 
           currentCase="replace-SC-prepare-HN-dirty"
           setupRead(d,1,clean(d));wb(d,1,dirty(d),6)
           prefetch("replace-SC-HN-owns-dirty",d,dirty(d),1,0,0,doReadBack=false)(q=>
             assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter))
-          assert(resident(d)&&resident(keep)&& !resident(c))
+          replaced(ucAfter,d)
           val dirtyWrites=memWrites
-          prefetch("replace-SC-discard-clean-copy",e,clean(e),2,1,0,doReadBack=false)(q=>assert(!q.self&& !q.clients))
-          assert(!resident(d)&&resident(keep)&&resident(e)&&memWrites==dirtyWrites)
+          var attempts=0
+          while(resident(d)&&attempts<64){
+            val incoming=e+64*attempts;memory(incoming)=clean(incoming)
+            val before=residents
+            prefetch(s"replace-SC-discard-clean-copy-$attempts",incoming,clean(incoming),2,1,0,doReadBack=false)(q=>assert(!q.self&& !q.clients))
+            replaced(before,incoming)
+            attempts+=1
+          }
+          assert(!resident(d)&&memWrites==dirtyWrites,"SC copy must be evicted before HN recovery")
+          val beforeRecovery=residents
           // Re-fetch through the real L2/HN pair, while memory is still stale.
           // No data/dirty responsibility may have been lost with the PF copy.
           prefetch("replace-SC-recover-from-HN",d,dirty(d),1,0,0,doReadBack=false)(q=>
             assert(q.self&&q.dirty&&q.validAfter&&q.dirtyAfter&&q.retained))
-          assert(resident(d)&&resident(keep)&& !resident(e)&&n(dut.occupancy)==2)
+          replaced(beforeRecovery,d)
+          assert(resident(d)&&n(dut.occupancy)==2)
           assert(memory(d)==clean(d)&&memWrites==dirtyWrites)
           println("PFBUF_REPLACE_SC_COHERENCE_PASS HNDirtyRetained=true memoryStillStale=true latestDataRecovered=true recoveryMemoryReads=0 writebacks=0")
         case "cdp-deferred" =>
