@@ -95,10 +95,17 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   val hasFree = free.asUInt.orR
   val replace = WireDefault(false.B)
   val random = LFSR(16, replace, seed = Some(BigInt(1)))
+  val victimRandom = if (entries == 128) {
+    // Fold all 16 bits into seven using disjoint 7/7/2-bit pieces. Mix upper
+    // folded bits down as well to break the low-bit left-shift correlation.
+    // x ^ (x >> 3) is invertible on seven bits, preserving all 128 slots.
+    val folded = random(6, 0) ^ random(13, 7) ^ random(15, 14).pad(7)
+    folded ^ (folded >> 3)
+  } else random
   // All residents are clean;
   // unique permission alone carries no writeback responsibility.
   val target = Mux(hasFree, PriorityEncoderOH(free.asUInt),
-    Random.oneHot(entries, random) & replaceable.asUInt)
+    Random.oneHot(entries, victimRandom) & replaceable.asUInt)
   val install = io.fill.fire && target.orR && !duplicate && !fillKilled &&
     !io.fill.bits.snoopedInvalidation
   replace := install && !hasFree

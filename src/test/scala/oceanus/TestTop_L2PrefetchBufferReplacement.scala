@@ -170,6 +170,7 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     }
     // C/D: track physical slots independently from RTL storage through IO lookups.
     // Replay with idle cycles and rejected fills interleaved: event sequence must match.
+    val lowBitVictims = scala.collection.mutable.ArrayBuffer.empty[Int]
     def sequence(gaps: Boolean): Vector[Int] = {
       full()
       val resident = Array.tabulate(entries)(identity)
@@ -184,6 +185,7 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
         }
         val incoming = fresh + 2 + k
         val victim = selected
+        if (!gaps) lowBitVictims += (state.toInt & 127)
         assert(victim >= 0 && victim < entries)
         val evicted = resident(victim)
         check(evicted, true)
@@ -199,6 +201,24 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     assert(victims == sequence(true), "fixed seed and replacement events reproduce the same victims")
     if (entries > 1) assert(victims.distinct.size > 1 && victims.exists(_ != 0), "D: fixed victim regression")
     println(s"PFBUF_RANDOM_VICTIMS entries=$entries slots=${victims.mkString(",")}")
+    if (entries == 128) {
+      def metrics(slots: Seq[Int]): (Int, Int) = {
+        val pairs = slots.zip(slots.drop(1))
+        val repeats = pairs.count { case (a, b) => a == b }
+        val shifts = pairs.count { case (a, b) => b == ((2 * a) & 127) || b == ((2 * a + 1) & 127) }
+        (repeats, shifts)
+      }
+      val (repeats, shifts) = metrics(victims)
+      val transitions = victims.size - 1
+      // Make "almost all" explicit: 75% or more shift-related pairs fails.
+      println(s"PFBUF_FOLD_DISPERSION entries=128 samples=${victims.size} distinct=${victims.distinct.size} adjacentRepeats=$repeats leftShiftPairs=$shifts/$transitions failAtPercent=75")
+      assert(repeats == 0, "D: adjacent equal victims, including repeated slot zero")
+      assert(shifts * 4 < transitions * 3, "D: victims retain the low-bit left-shift correlation")
+      val (oldRepeats, oldShifts) = metrics(lowBitVictims.toVector)
+      assert(oldRepeats > 0 && oldShifts * 4 >= transitions * 3,
+        "D: strengthened checks must reject the previous raw-low-seven-bit mapping")
+      println(s"PFBUF_FOLD_OLD_MAPPING_REJECTED adjacentRepeats=$oldRepeats leftShiftPairs=$oldShifts/$transitions")
+    }
     println(s"PFBUF_REPLACEMENT_PASS entries=$entries A-free B-remove C-install D-random-repeatable E-guards clean-SC/UC invalidating/downgrading-snoops event-gated-LFSR")
   }
 }
