@@ -23,11 +23,19 @@ import org.chipsalliance.cde.config.Parameters
 import utility._
 import xscache.chi._
 import xscache.chi.CHICohStates._
+import xscache.tpmeta.TPMetaCacheEviction
 
 class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val io = IO(new Bundle() {
     /* receive incoming task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new Task()))
+    val tpMetaFromArb_s2 = Option.when(cacheParams.enableTPMeta)(Flipped(Valid(new LLCTPMetaRequest)))
+    val tpMetaResult = Option.when(cacheParams.enableTPMeta)(Decoupled(new LLCTPMetaResult))
+    val tpMetaInPipe = Option.when(cacheParams.enableTPMeta)(Vec(3, Valid(UInt(setBits.W))))
+    val tpMetaPotentialMemAccess = Option.when(cacheParams.shareTPMeta)(Output(UInt(log2Ceil(6).W)))
+    val tpMetaVictim = Option.when(cacheParams.shareTPMeta)(Valid(new LLCTPMetaVictim))
+    val tpMetaRefillEviction = Option.when(cacheParams.shareTPMeta)(Valid(
+      new TPMetaCacheEviction(setBits, tpMetaTagBits)))
 
     /* get meta at stage 3 */
     val dirResp_s3 = Input(new DirResult())
@@ -81,6 +89,12 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Stage 2 */
   val task_s2 = io.taskFromArb_s2
+  private val tpMeta_s3 = io.tpMetaFromArb_s2.map { fromArb =>
+    val request = Wire(Valid(new LLCTPMetaRequest))
+    request.valid := RegNext(fromArb.valid, false.B)
+    request.bits := RegEnable(fromArb.bits, fromArb.valid)
+    request
+  }
 
   pipeInfo.s2_valid := task_s2.valid
   pipeInfo.s2_tag := task_s2.bits.tag
@@ -107,7 +121,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val srcID_s3       = req_s3.srcID
   val passDirty_s3   = req_s3.resp(2) // Resp[2: 0] = {PassDirty, CacheState[1: 0]}
 
-  val self_hit_s3       = selfDirResp_s3.hit
+  val self_hit_s3       = selfDirResp_s3.hit && !tpMeta_s3.map(_.valid).getOrElse(false.B)
   val selfDirty_s3      = self_meta_s3.dirty
   val clients_hit_s3    = clientsDirResp_s3.hit
   val originalRN_hit_s3 = clients_hit_s3 && clients_meta_s3(srcID_s3).valid
@@ -472,6 +486,123 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   io.toDS_s4.write.bits.set := selfDirResp_s4.set
   io.toDS_s4.wdata := refillData_s4
 
+  private val tpMetaVictim_s6 = Option.when(cacheParams.shareTPMeta)(Wire(Valid(new Task)))
+  io.tpMetaRefillEviction.foreach { notice =>
+    notice.valid := task_s3.valid && selfTagW_s3.valid && self_meta_s3.stash && !self_meta_s3.valid
+    notice.bits.owner := selfDirResp_s3.tpMetaOwner.get
+    notice.bits.location := selfDirResp_s3.set
+  }
+
+  tpMeta_s3.zip(io.tpMetaResult).foreach { case (request_s3, response) =>
+    val selectedWay = selfDirResp_s3.way
+    val dirtyVictim = self_meta_s3.valid && self_meta_s3.dirty
+    val retry = request_s3.bits.releasedVictim.map(_.valid).getOrElse(false.B)
+    val sameVictim = request_s3.bits.releasedVictim.map(victim =>
+      dirtyVictim && victim.bits.way === selectedWay && victim.bits.tag === selfDirResp_s3.tag).getOrElse(false.B)
+    val cleanVictim_s3 = cacheParams.shareTPMeta.B && request_s3.valid && request_s3.bits.write &&
+      dirtyVictim && !retry
+    val write_s3 = request_s3.valid && request_s3.bits.write &&
+      (if (cacheParams.shareTPMeta) Mux(retry, sameVictim, !dirtyVictim) else !self_meta_s3.valid)
+    val read_s3 = request_s3.valid && !request_s3.bits.write && selfDirResp_s3.hit
+    when(request_s3.valid) {
+      assert(!task_s3.valid && selfDirResp_s3.set === request_s3.bits.set)
+      when(retry) { assert(request_s3.bits.write) }
+      selfTagW_s3.valid := write_s3
+      selfTagW_s3.bits.set := request_s3.bits.set
+      selfTagW_s3.bits.way := selectedWay
+      selfTagW_s3.bits.tpMetaOwner.get.valid := write_s3
+      selfTagW_s3.bits.tpMetaOwner.get.bits := request_s3.bits.owner
+      selfMetaW_s3.valid := write_s3
+      selfMetaW_s3.bits.set := request_s3.bits.set
+      selfMetaW_s3.bits.wayOH := UIntToOH(selectedWay, cacheParams.ways)
+      // A nonvalid line with stash set stores TP data. Client-directory state stays independent.
+      selfMetaW_s3.bits.wmeta := SelfMetaEntry(false.B, false.B, true.B)
+    }
+
+    val valid_s4 = RegNext(request_s3.valid, false.B)
+    val request_s4 = RegEnable(request_s3.bits, request_s3.valid)
+    val way_s4 = RegEnable(selectedWay, request_s3.valid)
+    val cleanVictim_s4 = RegNext(cleanVictim_s3, false.B)
+    val read_s4 = RegNext(read_s3, false.B)
+    val write_s4 = RegNext(write_s3, false.B)
+    when(valid_s4) {
+      assert(!task_s4.valid)
+      io.toDS_s4.read.valid := read_s4 || cleanVictim_s4
+      io.toDS_s4.read.bits.way := way_s4
+      io.toDS_s4.read.bits.set := request_s4.set
+      io.toDS_s4.write.valid := write_s4
+      io.toDS_s4.write.bits.way := way_s4
+      io.toDS_s4.write.bits.set := request_s4.set
+      io.toDS_s4.wdata := request_s4.data.asTypeOf(new DSBlock)
+    }
+
+    val status = io.tpMetaInPipe.get
+    val request_s2 = io.tpMetaFromArb_s2.get
+    status(0).valid := request_s2.valid
+    status(0).bits := request_s2.bits.set
+    status(1).valid := request_s3.valid
+    status(1).bits := request_s3.bits.set
+    status(2).valid := valid_s4
+    status(2).bits := request_s4.set
+
+    val reply_s3 = WireDefault(0.U.asTypeOf(new LLCTPMetaResult))
+    reply_s3.set := request_s3.bits.set
+    reply_s3.owner := request_s3.bits.owner
+    reply_s3.write := request_s3.bits.write
+    reply_s3.success := write_s3 || read_s3
+    val previousOwner = selfDirResp_s3.tpMetaOwner.get
+    reply_s3.evictedOwner.valid := write_s3 && self_meta_s3.stash && !self_meta_s3.valid &&
+      previousOwner =/= request_s3.bits.owner
+    reply_s3.evictedOwner.bits := previousOwner
+
+    val valid_s5 = RegNext(valid_s4 && !cleanVictim_s4, false.B)
+    val valid_s6 = RegNext(valid_s5, false.B)
+    val reply_s4 = RegEnable(reply_s3, request_s3.valid)
+    val reply_s5 = RegEnable(reply_s4, valid_s4)
+    val reply_s6 = RegEnable(reply_s5, valid_s5)
+    val read_s6 = RegNextN(read_s4, 2, Some(false.B))
+    val responses = Module(new Queue(new LLCTPMetaResult, 1))
+    responses.io.enq.valid := valid_s6
+    responses.io.enq.bits := reply_s6
+    responses.io.enq.bits.data := Mux(read_s6, rdata_s6.asUInt, 0.U)
+    response <> responses.io.deq
+    when(valid_s6) { assert(responses.io.enq.ready) }
+
+    tpMetaVictim_s6.zip(io.tpMetaVictim).foreach { case (victim, identity) =>
+      identity.valid := cleanVictim_s3
+      identity.bits.way := selectedWay
+      identity.bits.tag := selfDirResp_s3.tag
+      val victimAddress = WireDefault(0.U.asTypeOf(new Task))
+      val bank = request_s3.bits.bank.get
+      val writebackID = Cat(0.U(1.W), bank, Fill(TXNID_WIDTH - bankBits - 1, true.B))
+      victimAddress.set := selfDirResp_s3.set
+      victimAddress.tag := selfDirResp_s3.tag
+      victimAddress.bank := bank
+      victimAddress.reqID := writebackID
+      victimAddress.txnID := writebackID
+      victimAddress.chiOpcode := WriteNoSnpFull
+      victimAddress.size := log2Ceil(blockBytes).U
+      victimAddress.allowRetry := true.B
+      val victim_s4 = RegEnable(victimAddress, cleanVictim_s3)
+      val victim_s5 = RegEnable(victim_s4, cleanVictim_s4)
+      val cleanVictim_s5 = RegNext(cleanVictim_s4, false.B)
+      victim.valid := RegNext(cleanVictim_s5, false.B)
+      victim.bits := RegEnable(victim_s5, cleanVictim_s5)
+      val mayWriteback_s2 = request_s2.valid && request_s2.bits.write &&
+        !request_s2.bits.releasedVictim.get.valid
+      val mayWriteback_s3 = request_s3.valid && request_s3.bits.write && !retry
+      io.tpMetaPotentialMemAccess.get := PopCount(Seq(mayWriteback_s2, mayWriteback_s3,
+        cleanVictim_s4, cleanVictim_s5, victim.valid))
+      XSPerfAccumulate("tp_meta_dirty_victim", cleanVictim_s4)
+      XSPerfAccumulate("tp_meta_retry_victim_mismatch", request_s3.valid && retry && !sameVictim)
+    }
+
+    XSPerfAccumulate("tp_meta_data_read", read_s4)
+    XSPerfAccumulate("tp_meta_data_write", write_s4)
+    XSPerfAccumulate("tp_meta_read_miss", request_s3.valid && !request_s3.bits.write && !read_s3)
+    XSPerfAccumulate("tp_meta_eviction", reply_s3.evictedOwner.valid)
+  }
+
   val req_drop_s4 = !dataUnready_s4 && !cleanSelfDirty_s4
 
   pipeInfo.s4_valid := task_s4.valid
@@ -518,7 +649,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   comp_s6.bits.is_miss := false.B
 
   // Update memory when a dirty block is cleaned
-  mem_s6.valid := task_s6.valid && cleanSelfDirty_s6
+  val cleanDemandVictim_s6 = task_s6.valid && cleanSelfDirty_s6
+  mem_s6.valid := cleanDemandVictim_s6
   mem_s6.bits.state.s_issueReq := false.B
   mem_s6.bits.state.s_issueDat := false.B
   mem_s6.bits.state.w_datRsp := true.B
@@ -526,6 +658,13 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   mem_s6.bits.state.w_comp := false.B
   mem_s6.bits.task := req_s6
   mem_s6.bits.data.get := rdata_s6
+  tpMetaVictim_s6.foreach { victim =>
+    when(victim.valid) {
+      assert(!cleanDemandVictim_s6)
+      mem_s6.valid := true.B
+      mem_s6.bits.task := victim.bits
+    }
+  }
 
   pipeInfo.s6_valid := task_s6.valid
   pipeInfo.s6_tag := task_s6.bits.tag

@@ -44,7 +44,8 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     */
   val id_pool = RegInit(0.U((TXNID_WIDTH - bankBits - 1).W))
   when(io.task.fire) {
-    id_pool := id_pool + 1.U // maybe fail if in-flight transactions exceed (256/banks) ?
+    val next = id_pool + 1.U
+    id_pool := (if (cacheParams.shareTPMeta) Mux(next.andR, 0.U, next) else next)
   }
 
   io.task.valid := io.req.valid

@@ -71,18 +71,21 @@ object ClientMetaEntry {
   }
 }
 
-class SubDirRead(tagBits: Int, setBits: Int, ways: Int)(implicit p: Parameters) extends LLCBundle {
+class SubDirRead(tagBits: Int, setBits: Int, ways: Int, ownerBits: Int = 0)(implicit p: Parameters)
+    extends LLCBundle {
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val replacerInfo = new ReplacerInfo()
+  val tpMetaOwner = Option.when(ownerBits > 0)(Valid(UInt(ownerBits.W)))
+  val tpMetaVictimWay = Option.when(ownerBits > 0 && cacheParams.shareTPMeta)(Valid(UInt(log2Ceil(ways).W)))
 }
 
 class DirRead(implicit p: Parameters) extends LLCBundle with HasClientInfo {
-  val self = new SubDirRead(tagBits, setBits, cacheParams.ways)
+  val self = new SubDirRead(tagBits, setBits, cacheParams.ways, tpMetaTagBits)
   val clients = new SubDirRead(clientTagBits, clientSetBits, clientWays)
 }
 
-class SubDirResult[T <: Data](tagBits: Int, setBits: Int, wayBits: Int, gen: T)
+class SubDirResult[T <: Data](tagBits: Int, setBits: Int, wayBits: Int, gen: T, ownerBits: Int = 0)
   (implicit p: Parameters) extends LLCBundle {
   val hit = Bool()
   val tag = UInt(tagBits.W)
@@ -90,10 +93,11 @@ class SubDirResult[T <: Data](tagBits: Int, setBits: Int, wayBits: Int, gen: T)
   val way = UInt(wayBits.W)
   val meta = gen.cloneType
   val error = Bool()
+  val tpMetaOwner = Option.when(ownerBits > 0)(UInt(ownerBits.W))
 }
 
 class DirResult(implicit p: Parameters) extends LLCBundle with HasClientInfo {
-  val self = new SubDirResult[SelfMetaEntry](tagBits, setBits, wayBits, SelfMetaEntry())
+  val self = new SubDirResult[SelfMetaEntry](tagBits, setBits, wayBits, SelfMetaEntry(), tpMetaTagBits)
   val clients = new SubDirResult[Vec[ClientMetaEntry]](
     clientTagBits,
     clientSetBits,
@@ -115,16 +119,19 @@ class MetaWrite[T <: Data](setBits: Int, ways: Int, gen: T)(implicit p: Paramete
   }
 }
 
-class TagWrite(setBits: Int, wayBits: Int, tagBits: Int)(implicit p: Parameters) extends LLCBundle {
+class TagWrite(setBits: Int, wayBits: Int, tagBits: Int, ownerBits: Int = 0)(implicit p: Parameters)
+    extends LLCBundle {
   val set = UInt(setBits.W)
   val way = UInt(wayBits.W)
   val wtag = UInt(tagBits.W)
+  val tpMetaOwner = Option.when(ownerBits > 0)(Valid(UInt(ownerBits.W)))
 
   def apply(lineAddr: UInt, way: UInt) = {
     require(lineAddr.getWidth == setBits + tagBits)
     this.set  := lineAddr(setBits - 1, 0)
     this.way  := way
     this.wtag := lineAddr(tagBits + setBits - 1, setBits)
+    this.tpMetaOwner.foreach(owner => owner := 0.U.asTypeOf(owner))
   }
 }
 
@@ -135,7 +142,11 @@ class SubDirectory[T <: Data](
   meta_init_fn: () => T,
   meta_valid_fn: T => Bool,
   invalid_way_sel: (Seq[T], UInt) => (Bool, UInt), // try to find a invalid way
-  replacement: String)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
+  replacement: String,
+  reservedWays: Int = 0,
+  ownerBits: Int = 0,
+  tpMetaResident: Option[T => Bool] = None,
+  tpMetaSharedWays: Int = 0)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   override def setBits = log2Ceil(sets)
   override def wayBits = log2Ceil(ways)
@@ -143,16 +154,17 @@ class SubDirectory[T <: Data](
   val meta_init = meta_init_fn()
 
   val io = IO(new Bundle() {
-    val read = Flipped(DecoupledIO(new SubDirRead(tagBits, setBits, ways)))
-    val resp = ValidIO(new SubDirResult[T](tagBits, setBits, wayBits, meta_init))
-    val tagWReq = Flipped(ValidIO(new TagWrite(setBits, wayBits, tagBits)))
+    val read = Flipped(DecoupledIO(new SubDirRead(tagBits, setBits, ways, ownerBits)))
+    val resp = ValidIO(new SubDirResult[T](tagBits, setBits, wayBits, meta_init, ownerBits))
+    val tagWReq = Flipped(ValidIO(new TagWrite(setBits, wayBits, tagBits, ownerBits)))
     val metaWReq = Flipped(ValidIO(new MetaWrite[T](setBits, ways, meta_init)))
   })
 
   val tagWen  = io.tagWReq.valid
   val metaWen = io.metaWReq.valid
 
-  val tagArray = Module(new SRAMTemplate(UInt(tagBits.W), sets, ways, singlePort = true))
+  private val storedTagBits = tagBits.max(ownerBits)
+  val tagArray = Module(new SRAMTemplate(UInt(storedTagBits.W), sets, ways, singlePort = true))
   val metaArray = Module(new SRAMTemplate(chiselTypeOf(meta_init), sets, ways, singlePort = true))
 
   // Replacer
@@ -162,7 +174,7 @@ class SubDirectory[T <: Data](
   val replacer_sram_opt = if(random_repl) None else
     Some(Module(new SRAMTemplate(UInt(repl.nBits.W), sets, 1, singlePort = true, shouldReset = true)))
 
-  val tagRead = Wire(Vec(ways, UInt(tagBits.W)))
+  val tagRead = Wire(Vec(ways, UInt(storedTagBits.W)))
   val metaRead = Wire(Vec(ways, chiselTypeOf(meta_init)))
   val replacerWen = WireInit(false.B)
 
@@ -182,9 +194,11 @@ class SubDirectory[T <: Data](
 
   /* Tag Read/Write */
   tagRead := tagArray.io.r(io.read.fire, io.read.bits.set).resp.data
+  val writeTag = io.tagWReq.bits.tpMetaOwner.map(owner =>
+    Mux(owner.valid, owner.bits, io.tagWReq.bits.wtag)).getOrElse(io.tagWReq.bits.wtag)
   tagArray.io.w(
     io.tagWReq.valid,
-    io.tagWReq.bits.wtag,
+    writeTag,
     io.tagWReq.bits.set,
     UIntToOH(io.tagWReq.bits.way)
   )
@@ -204,15 +218,38 @@ class SubDirectory[T <: Data](
   /* Way selection logic */
   val tagMatchVec = tagAll_s3.map(_ (tagBits - 1, 0) === req_s3.tag)
   val metaValidVec = metaAll_s3.map(meta_valid_fn)
-  val hitVec = tagMatchVec.zip(metaValidVec).map(x => x._1 && x._2)
+  val hitVec = tagMatchVec.zip(metaValidVec).zipWithIndex.map { case ((tagMatch, valid), way) =>
+    tagMatch && valid && (way >= reservedWays).B
+  }
+  private val tpMeta_s3 = req_s3.tpMetaOwner.map(_.valid).getOrElse(false.B)
 
   val hitWay = OHToUInt(hitVec)
   val replaceWay = Wire(UInt(wayBits.W))
   val (inv, invalidWay) = invalid_way_sel(metaAll_s3, replaceWay)
   val chosenWay = Mux(inv, invalidWay, replaceWay)
 
-  val hit_s3 = Cat(hitVec).orR
-  val way_s3 = Mux(hit_s3, hitWay, chosenWay)
+  val ordinaryHit_s3 = Cat(hitVec).orR
+  val (tpMetaHit_s3, tpMetaWay_s3) = req_s3.tpMetaOwner.zip(tpMetaResident).map { case (owner, resident) =>
+    val residents = VecInit(metaAll_s3.map(resident)).asUInt
+    val allowed = if (tpMetaSharedWays > 0) Fill(ways, true.B) else
+      ((BigInt(1) << reservedWays) - 1).U(ways.W)
+    val hits = VecInit(tagAll_s3.map(_ === owner.bits)).asUInt & residents & allowed
+    val empty = ~VecInit(metaValidVec).asUInt & ~residents & allowed
+    val onlyMeta = if (tpMetaSharedWays > 0) {
+      PopCount(residents) >= tpMetaSharedWays.U ||
+        (cacheParams.tpMetaPreferMetaInFullSet.B && residents.orR && !empty.orR)
+    } else true.B
+    val preferred = Mux(onlyMeta, residents & allowed, allowed)
+    val fromReplacement = Mux(preferred(replaceWay), replaceWay, PriorityEncoder(preferred))
+    val fromCapacity = Mux(empty.orR && (!onlyMeta || (tpMetaSharedWays == 0).B), PriorityEncoder(empty),
+      Mux(preferred.orR, fromReplacement, PriorityEncoder(allowed)))
+    when(reqValid_s3 && tpMeta_s3) { assert(PopCount(hits) <= 1.U) }
+    (hits.orR, Mux(hits.orR, OHToUInt(hits), fromCapacity))
+  }.getOrElse((false.B, 0.U))
+  val hit_s3 = Mux(tpMeta_s3, tpMetaHit_s3, ordinaryHit_s3)
+  val retryWay = req_s3.tpMetaVictimWay.map(victim =>
+    Mux(victim.valid, victim.bits, tpMetaWay_s3)).getOrElse(tpMetaWay_s3)
+  val way_s3 = Mux(tpMeta_s3, retryWay, Mux(ordinaryHit_s3, hitWay, chosenWay))
   val meta_s3 = metaAll_s3(way_s3)
   val tag_s3 = tagAll_s3(way_s3)
   val set_s3 = req_s3.set
@@ -221,7 +258,7 @@ class SubDirectory[T <: Data](
   /* Replacement logic */
   /** Read, choose replaceWay **/
   val repl_state_s3 = if(random_repl) {
-    when(io.tagWReq.fire){
+    when(io.tagWReq.fire && !io.tagWReq.bits.tpMetaOwner.map(_.valid).getOrElse(false.B)){
       repl.miss
     }
     0.U
@@ -231,14 +268,16 @@ class SubDirectory[T <: Data](
     repl_state
   }
 
-  replaceWay := repl.get_replace_way(repl_state_s3)
+  val preferredWay = repl.get_replace_way(repl_state_s3)
+  replaceWay := (if (reservedWays == 0) preferredWay
+    else Mux(preferredWay < reservedWays.U, reservedWays.U, preferredWay))
 
   /** Update replacer meta **/
   // PLRU: update replacer only when Snoopable-Read hit or refill, at stage 3
   if (replacement == "plru") {
-    val updateHit = reqValid_s3 && hit_s3 &&
+    val updateHit = reqValid_s3 && ordinaryHit_s3 && !tpMeta_s3 &&
       (replacerInfo_s3.opcode === ReadUnique || replacerInfo_s3.opcode === ReadNotSharedDirty)
-    val updateRefill = reqValid_s3 && req_s3.replacerInfo.refill
+    val updateRefill = reqValid_s3 && !tpMeta_s3 && req_s3.replacerInfo.refill
     replacerWen := updateHit || updateRefill
     val next_state_s3 = repl.get_next_state(repl_state_s3, way_s3)
     replacer_sram_opt.get.io.w(
@@ -255,7 +294,8 @@ class SubDirectory[T <: Data](
   io.resp.bits.hit   := hit_s3
   io.resp.bits.way   := way_s3
   io.resp.bits.meta  := meta_s3
-  io.resp.bits.tag   := tag_s3
+  io.resp.bits.tag   := tag_s3(tagBits - 1, 0)
+  io.resp.bits.tpMetaOwner.foreach(_ := tag_s3)
   io.resp.bits.set   := set_s3
   io.resp.bits.error := false.B
 
@@ -278,7 +318,7 @@ class DirWriteIO(implicit p: Parameters) extends LLCBundle with HasClientInfo {
     new MetaWrite[SelfMetaEntry](setBits, cacheParams.ways, SelfMetaEntry())
   )
   val selfTagWReq = ValidIO(
-    new TagWrite(setBits, wayBits, tagBits)
+    new TagWrite(setBits, wayBits, tagBits, tpMetaTagBits)
   )
   val clientMetaWReq = ValidIO(
     new MetaWrite[Vec[ClientMetaEntry]](
@@ -324,7 +364,9 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
   )
 
   def self_invalid_way_sel(metaVec: Seq[SelfMetaEntry], repl: UInt): (Bool, UInt) = {
-    val invalid_vec = metaVec.map(!_.valid)
+    val invalid_vec = metaVec.zipWithIndex.map { case (meta, way) =>
+      !meta.valid && (way >= cacheParams.tpMetaReservedWays).B
+    }
     val has_invalid_way = Cat(invalid_vec).orR
     val way = ParallelPriorityMux(invalid_vec.zipWithIndex.map(x => x._1 -> x._2.U(selfWayBits.W)))
     (has_invalid_way, way)
@@ -338,7 +380,11 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
       meta_init_fn = () => SelfMetaEntry(),
       meta_valid_fn = meta => meta.valid,
       invalid_way_sel = self_invalid_way_sel,
-      replacement = cacheParams.replacement
+      replacement = cacheParams.replacement,
+      reservedWays = cacheParams.tpMetaReservedWays,
+      ownerBits = tpMetaTagBits,
+      tpMetaResident = Option.when(cacheParams.enableTPMeta)((meta: SelfMetaEntry) => meta.stash && !meta.valid),
+      tpMetaSharedWays = cacheParams.tpMetaSharedWays
     )
   )
 

@@ -64,6 +64,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
       val alloc_s4 = Flipped(ValidIO(new MemRequest(withData = false)))
       val alloc_s6 = Flipped(ValidIO(new MemRequest(withData = true)))
     }
+    val tpMetaWritebackDone = Option.when(cacheParams.shareTPMeta)(Output(Bool()))
 
     // urgent indicating high priority
     // used when all snoops to the upper-level cache fail to retrieve data
@@ -275,12 +276,18 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.state.s_issueDat := true.B
   }
 
-  buffer.foreach { e =>
+  val completedWrites = buffer.map { e =>
     val will_free = e.valid && e.task.chiOpcode === WriteNoSnpFull && e.state.s_issueReq && e.state.s_issueDat &&
       e.state.w_dbid && e.state.w_comp && e.state.w_datRsp
     when(will_free) {
       e.valid := false.B
     }
+    will_free
+  }
+  io.tpMetaWritebackDone.foreach { done =>
+    done := buffer.zip(completedWrites).map { case (entry, complete) =>
+      complete && entry.task.reqID(TXNID_WIDTH - bankBits - 2, 0).andR
+    }.reduce(_ || _)
   }
 
   /* block info */

@@ -22,6 +22,7 @@ import chisel3.util._
 import freechips.rocketchip.amba.axi4._
 import freechips.rocketchip.diplomacy._
 import org.chipsalliance.cde.config.Parameters
+import utility.XSPerfAccumulate
 import xscache.chi._
 
 class Slice()(implicit p: Parameters) extends LLCModule {
@@ -31,6 +32,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
     val snpMask = Output(Vec(numRNs, Bool()))
     val msStatus = topDownOpt.map(_ => Vec(mshrs.response, ValidIO(new ResponseInfo())))
     val l3Miss = Output(Bool())
+    val tpMeta = Option.when(cacheParams.enableTPMeta)(new LLCTPMetaPort)
   })
 
   val txUp = io.in.rx
@@ -96,6 +98,68 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   reqArb.io.respInfo <> responseUnit.io.respInfo
   reqArb.io.snpInfo <> snpUnit.io.snpInfo
   reqArb.io.memInfo <> memUnit.io.memInfo
+  io.tpMeta.foreach { port =>
+    val busy = RegInit(false.B)
+    val request = reqArb.io.sinkTPMeta.get
+    request.valid := port.request.valid && !busy
+    request.bits := port.request.bits
+    port.request.ready := request.ready && !busy
+    reqArb.io.tpMetaInPipe.get := mainPipe.io.tpMetaInPipe.get
+    mainPipe.io.tpMetaFromArb_s2.get := reqArb.io.tpMetaToPipe_s2.get
+    port.result <> mainPipe.io.tpMetaResult.get
+    when(request.fire) { busy := true.B }
+    when(port.result.fire) { busy := false.B }
+
+    port.refillEviction.foreach { notice =>
+      val accepted = RegEnable(port.request.bits, port.request.fire)
+      val victim = mainPipe.io.tpMetaVictim.get
+      val releasedVictim = RegEnable(victim.bits, victim.valid)
+      val retry = RegInit(false.B)
+      when(memUnit.io.tpMetaWritebackDone.get) {
+        assert(busy && accepted.write && !retry)
+        retry := true.B
+      }
+      when(request.fire && retry) { retry := false.B }
+      when(retry) {
+        request.bits := accepted
+        request.bits.releasedVictim.get.valid := true.B
+        request.bits.releasedVictim.get.bits := releasedVictim
+      }
+      val hold = reqArb.io.tpMetaInstallSet.get
+      hold.valid := busy && accepted.write
+      hold.bits := accepted.set
+      reqArb.io.tpMetaPotentialMemAccess.get := mainPipe.io.tpMetaPotentialMemAccess.get
+
+      val pending = Module(new Queue(chiselTypeOf(notice.bits), tpMetaRefillNoticeDepth))
+      val refill_s2 = RegNext(reqArb.io.refillTask_s1.fire, false.B)
+      val refill_s3 = RegNext(refill_s2, false.B)
+      val occupied = pending.io.count +& refill_s2 +& refill_s3
+      reqArb.io.tpMetaRefillEvictionSpace.get := occupied < tpMetaRefillNoticeDepth.U
+      pending.io.enq.valid := mainPipe.io.tpMetaRefillEviction.get.valid
+      pending.io.enq.bits := mainPipe.io.tpMetaRefillEviction.get.bits
+      when(pending.io.enq.valid) { assert(pending.io.enq.ready && refill_s3) }
+      notice <> pending.io.deq
+
+      // An install can reuse a reset hart's slot and generation. Deliver any
+      // older refill notice for its set before letting the install enter.
+      val (enqueueIndex, _) = Counter(pending.io.enq.fire, tpMetaRefillNoticeDepth)
+      val (dequeueIndex, _) = Counter(notice.fire, tpMetaRefillNoticeDepth)
+      val pendingSets = Reg(Vec(tpMetaRefillNoticeDepth, UInt(setBits.W)))
+      val pendingValid = RegInit(VecInit.fill(tpMetaRefillNoticeDepth)(false.B))
+      when(notice.fire) { pendingValid(dequeueIndex) := false.B }
+      when(pending.io.enq.fire) {
+        pendingSets(enqueueIndex) := pending.io.enq.bits.location
+        pendingValid(enqueueIndex) := true.B
+      }
+      val sameSetNotice = pendingSets.zip(pendingValid).map { case (set, valid) =>
+        valid && set === port.request.bits.set
+      }.reduce(_ || _)
+      val waitForNotice = port.request.bits.write && sameSetNotice
+      request.valid := retry || (port.request.valid && !busy && !waitForNotice)
+      port.request.ready := request.ready && !busy && !waitForNotice
+      XSPerfAccumulate("tp_meta_install_wait_refill_notice", port.request.valid && !busy && waitForNotice)
+    }
+  }
 
   mainPipe.io.taskFromArb_s2 <> reqArb.io.taskToPipe_s2
   mainPipe.io.dirResp_s3 <> directory.io.resp.bits

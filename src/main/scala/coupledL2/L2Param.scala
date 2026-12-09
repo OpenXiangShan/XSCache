@@ -151,8 +151,19 @@ case class L2Param(
   hasSramCtl: Boolean = false,
 
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
-  PrivateClintRange: Option[AddressSet] = None
+  PrivateClintRange: Option[AddressSet] = None,
+
+  tpMetaReservedWays: Int = 0,
+  tpMetaOwnerBits: Option[Int] = None
 ) {
+  require(tpMetaReservedWays >= 0 && tpMetaReservedWays < ways)
+  require(tpMetaOwnerBits.forall(_ > 0))
+  require(!enableTPMeta || tpMetaReservedWays == 1)
+
+  def enableTPMeta: Boolean = tpMetaOwnerBits.nonEmpty
+  def tpMetaWay: Int = 0
+  def ordinaryWayMask: BigInt = (BigInt(1) << ways) - (BigInt(1) << tpMetaReservedWays)
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

@@ -36,6 +36,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
     override val out: OuterBundle = new OuterBundle
   })
   val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
+  val io_tpMeta = Option.when(cacheParams.enableTPMeta)(IO(new L2TPMetaPort))
 
   val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
 
@@ -106,6 +107,18 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.fromTXRSP := txrsp.io.toReqArb
   reqArb.io.fromTXREQ := txreq.io.toReqArb
   reqArb.io.msInfo := mshrCtl.io.msInfo
+  io_tpMeta.foreach { port =>
+    val busy = RegInit(false.B)
+    val request = reqArb.io.sinkTPMeta.get
+    val accept = !busy && !io.l2Flush.getOrElse(false.B)
+    request.valid := port.request.valid && accept
+    request.bits := port.request.bits
+    port.request.ready := request.ready && accept
+    mainPipe.io.tpMetaFromArb_s2.get := reqArb.io.tpMetaToPipe_s2.get
+    port.result <> mainPipe.io.tpMetaResult.get
+    when(request.fire) { busy := true.B }
+    when(port.result.fire) { busy := false.B }
+  }
 
   reqBuf.io.in <> sinkA.io.task
   reqBuf.io.mshrInfo := mshrCtl.io.msInfo

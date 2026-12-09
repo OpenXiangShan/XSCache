@@ -49,8 +49,23 @@ case class OpenLLCParam
   hartIds: Seq[Int] = Seq[Int](),
 
   // Network layer SAM
-  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0)
+  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
+
+  tpMetaReservedWays: Int = 0,
+  tpMetaOwnerBits: Option[Int] = None,
+  tpMetaSharedWays: Int = 0,
+  tpMetaPreferMetaInFullSet: Boolean = false
 ) {
+  require(tpMetaReservedWays >= 0 && tpMetaReservedWays < ways)
+  require(tpMetaSharedWays >= 0 && tpMetaSharedWays < ways)
+  require(tpMetaReservedWays == 0 || tpMetaSharedWays == 0)
+  require(tpMetaOwnerBits.forall(_ > 0))
+  require(!enableTPMeta || tpMetaReservedWays + tpMetaSharedWays > 0)
+  require(!shareTPMeta || enableTPMeta)
+  def enableTPMeta: Boolean = tpMetaOwnerBits.isDefined
+  def shareTPMeta: Boolean = tpMetaSharedWays > 0
+  def ordinaryWayMask: BigInt = ((BigInt(1) << ways) - 1) & ~((BigInt(1) << tpMetaReservedWays) - 1)
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
@@ -83,6 +98,11 @@ trait HasOpenLLCParameters {
 
   def fullAddressBits = cacheParams.fullAddressBits
   def tagBits = fullAddressBits - setBits - bankBits - offsetBits
+  def tpMetaBankSetBits = bankBits + setBits
+  def tpMetaSourceBits = log2Ceil(numRNs)
+  def tpMetaLocalOwnerBits = cacheParams.tpMetaOwnerBits.getOrElse(0)
+  def tpMetaTagBits = if (cacheParams.enableTPMeta) tpMetaSourceBits + tpMetaLocalOwnerBits else 0
+  def tpMetaRefillNoticeDepth = 4
 
   def mshrs = cacheParams.mshrs
 

@@ -41,12 +41,14 @@ class RequestArb(implicit p: Parameters) extends L2Module
     val sinkB    = Flipped(DecoupledIO(new TaskBundle))
     val sinkC    = Flipped(DecoupledIO(new TaskBundle))
     val mshrTask = Flipped(DecoupledIO(new TaskBundle))
+    val sinkTPMeta = Option.when(cacheParams.enableTPMeta)(Flipped(Decoupled(new L2TPMetaRequest)))
 
     /* read/write directory */
     val dirRead_s1 = DecoupledIO(new DirRead())  // To directory, read meta/tag
 
     /* send task to mainpipe */
     val taskToPipe_s2 = ValidIO(new TaskBundle())
+    val tpMetaToPipe_s2 = Option.when(cacheParams.enableTPMeta)(Valid(new L2TPMetaRequest))
     /* send s1 task info to mainpipe to help hint */
     val mshrHintQInfo = ValidIO(new TaskBundle)
     val sinkCHintQInfo = ValidIO(new TaskBundle)
@@ -147,18 +149,27 @@ class RequestArb(implicit p: Parameters) extends L2Module
     io.sinkB.valid && !block_B,
     io.sinkA.valid && !block_A
   )).asUInt
+  val selectTPMeta_s1 = io.sinkTPMeta.map(_.valid && !sinkValids(0) && !sinkValids(1)).getOrElse(false.B)
+  val tpMetaTask_s1 = io.sinkTPMeta.map { request =>
+    val task = WireInit(0.U.asTypeOf(new TaskBundle))
+    task.set := request.bits.set
+    task.tag := request.bits.owner
+    task
+  }
 
   // TODO: A Hint is allowed to enter if !s2_ready for mcp2_stall
 
   val sink_ready_basic = io.dirRead_s1.ready && resetFinish && !mshr_task_s1.valid && s2_ready
 
-  io.sinkA.ready := sink_ready_basic && !block_A && !sinkValids(1) && !sinkValids(0) // SinkC prior to SinkA & SinkB
+  io.sinkA.ready := sink_ready_basic && !block_A && !sinkValids(1) && !sinkValids(0) && !selectTPMeta_s1
   io.sinkB.ready := sink_ready_basic && !block_B && !sinkValids(0) // SinkB prior to SinkA
   io.sinkC.ready := sink_ready_basic && !block_C
+  io.sinkTPMeta.foreach(_.ready := sink_ready_basic && !sinkValids(0) && !sinkValids(1))
 
   val chnl_task_s1 = Wire(Valid(new TaskBundle()))
-  chnl_task_s1.valid := io.dirRead_s1.ready && sinkValids.orR && resetFinish
-  chnl_task_s1.bits := ParallelPriorityMux(sinkValids, Seq(C_task, B_task, A_task))
+  chnl_task_s1.valid := io.dirRead_s1.ready && (sinkValids.orR || selectTPMeta_s1) && resetFinish
+  val ordinaryTask_s1 = ParallelPriorityMux(sinkValids, Seq(C_task, B_task, A_task))
+  chnl_task_s1.bits := tpMetaTask_s1.map(Mux(selectTPMeta_s1, _, ordinaryTask_s1)).getOrElse(ordinaryTask_s1)
 
   // mshr_task_s1 is s1_[reg]
   // task_s1 is [wire] to s2_reg
@@ -178,7 +189,8 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.dirRead_s1.valid := s2_ready && (chnl_task_s1.valid && !mshr_task_s1.valid || s1_needs_replRead && !io.fromMainPipe.blockG_s1)
   // Directory ready depends on the candidate's bank. Use candidate presence,
   // which is independent of ready, to keep idle addresses known without a loop.
-  val haveDirCandidate = mshr_task_s1.valid || sinkValids.orR
+  val tpMetaInPipe_s1 = selectTPMeta_s1 && !mshr_task_s1.valid
+  val haveDirCandidate = mshr_task_s1.valid || sinkValids.orR || selectTPMeta_s1
   io.dirRead_s1.bits.set := Mux(haveDirCandidate, task_s1.bits.set, 0.U)
   io.dirRead_s1.bits.tag := task_s1.bits.tag
   // invalid way which causes mshr_retry
@@ -190,8 +202,9 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.dirRead_s1.bits.replacerInfo.refill_prefetch := s1_needs_replRead && (mshr_task_s1.bits.opcode === HintAck && mshr_task_s1.bits.dsWen)
   io.dirRead_s1.bits.refill := s1_needs_replRead
   io.dirRead_s1.bits.mshrId := task_s1.bits.mshrId
-  io.dirRead_s1.bits.cmoAll := A_task.cmoAll
+  io.dirRead_s1.bits.cmoAll := A_task.cmoAll && !tpMetaInPipe_s1
   io.dirRead_s1.bits.cmoWay := A_task.way
+  io.dirRead_s1.bits.tpMeta.foreach(_ := tpMetaInPipe_s1)
 
   // block same-set A req
   io.s1Entrance.valid := mshr_task_s1.valid && s2_ready && mshr_task_s1.bits.metaWen || io.sinkC.fire || io.sinkB.fire
@@ -242,6 +255,16 @@ class RequestArb(implicit p: Parameters) extends L2Module
   noFreeWay := sameSetCnt >= cacheParams.ways.U
  */
   io.taskToPipe_s2 := task_s2
+  io.sinkTPMeta.zip(io.tpMetaToPipe_s2).foreach { case (request, sideband) =>
+    sideband.valid := RegNext(request.fire, false.B)
+    sideband.bits := RegEnable(request.bits, request.fire)
+    when(request.fire) {
+      assert(s1_fire && io.dirRead_s1.fire)
+    }
+    XSPerfAccumulate("tp_meta_directory_grant", request.fire)
+    XSPerfAccumulate("tp_meta_wait_directory", request.valid && !request.ready)
+    XSPerfAccumulate("tp_meta_blocks_demand", request.fire && io.sinkA.valid && !block_A)
+  }
 
   // MSHR task
   val mshrTask_s2 = task_s2.valid && task_s2.bits.mshrTask
@@ -293,16 +316,17 @@ class RequestArb(implicit p: Parameters) extends L2Module
  // io.status_s1.isKeyword := VecInit(Seq(C_task.isKeyword, B_task.isKeyword, io.isKeyword, mshr_task_s1.bits.isKeyword))
 
   require(io.status_vec.size == 2)
-  io.status_vec.zip(Seq(task_s1, task_s2)).foreach {
-    case (status, task) =>
-      status.valid := task.valid
+  val tpMetaInPipe = Seq(tpMetaInPipe_s1, io.tpMetaToPipe_s2.map(_.valid).getOrElse(false.B))
+  io.status_vec.zip(Seq(task_s1, task_s2).zip(tpMetaInPipe)).foreach {
+    case (status, (task, isTPMeta)) =>
+      status.valid := task.valid && !isTPMeta
       status.bits.channel := task.bits.channel
   }
 
   require(io.status_vec_toTX.size == 2)
-  io.status_vec_toTX.zip(Seq(task_s1, task_s2)).foreach {
-    case (status, task) =>
-      status.valid := task.valid
+  io.status_vec_toTX.zip(Seq(task_s1, task_s2).zip(tpMetaInPipe)).foreach {
+    case (status, (task, isTPMeta)) =>
+      status.valid := task.valid && !isTPMeta
       status.bits.channel := task.bits.channel
       status.bits.txChannel := task.bits.txChannel
       status.bits.mshrTask := task.bits.mshrTask
