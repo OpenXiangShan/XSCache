@@ -27,6 +27,7 @@ import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
 import xscache.coupledL2.prefetch.{PrefetchTrain, PfSource, CDPDetectTask, CDPParameters, ReplaceBundle}
 import xscache.coupledL2.MetaData._
+import xscache.tpmeta.TPMetaCacheEviction
 import xscache.chi.{CHIREQ, HasCHIOpcodes}
 import xscache.chi.CHICohStates._
 
@@ -34,6 +35,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val io = IO(new Bundle() {
     /* receive task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
+    val tpMetaFromArb_s2 = Option.when(cacheParams.enableTPMeta)(Flipped(Valid(new L2TPMetaRequest)))
+    val tpMetaResult = Option.when(cacheParams.enableTPMeta)(Decoupled(new L2TPMetaResult))
+    val tpMetaRefillEviction = Option.when(cacheParams.shareTPMeta)(Valid(
+      new TPMetaCacheEviction(setBits, tagBits)))
+    val tpMetaVictimDone = Option.when(cacheParams.shareTPMeta)(Valid(Bool()))
     /* status from arbiter at stage1  */
     val mshrHintQInfo = Flipped(ValidIO(new TaskBundle))
     val sinkCHintQInfo = Flipped(ValidIO(new TaskBundle))
@@ -151,17 +157,52 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val reqWayOH_s2 = UIntToOH(task_s2.bits.way, cacheParams.ways)
 
   /* ======== Stage 3 ======== */
-  val task_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
-  task_s3.valid := task_s2.valid
+  val pipeTask_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
+  pipeTask_s3.valid := task_s2.valid
   when (task_s2.valid) {
-    task_s3.bits := task_s2.bits
+    pipeTask_s3.bits := task_s2.bits
+  }
+  private val tpMeta_s3 = io.tpMetaFromArb_s2.map { fromArb =>
+    val request = Wire(Valid(new L2TPMetaRequest))
+    request.valid := RegNext(fromArb.valid, false.B)
+    request.bits := RegEnable(fromArb.bits, fromArb.valid)
+    request
+  }
+  val task_s3 = WireInit(pipeTask_s3)
+  task_s3.valid := pipeTask_s3.valid && !tpMeta_s3.map(_.valid).getOrElse(false.B)
+  private val tpMetaEvictVictim_s3 = if (cacheParams.shareTPMeta) {
+    val request = tpMeta_s3.get
+    request.valid && request.bits.write && !request.bits.victimRelease.get.valid &&
+      io.dirResp_s3.meta.state =/= INVALID && !io.dirResp_s3.error
+  } else false.B
+  io.tpMetaVictimDone.foreach { done =>
+    val pending = RegInit(false.B)
+    val mshr = RegEnable(io.fromMSHRCtl.mshr_alloc_ptr, tpMetaEvictVictim_s3)
+    val task = pipeTask_s3.bits
+    done.valid := pending && pipeTask_s3.valid && task.mshrTask && task.fromA &&
+      task.mshrId === mshr && task.opcode === CBOAck
+    done.bits := !task.denied && !task.corrupt
+    when(tpMetaEvictVictim_s3) {
+      assert(!pending && io.toMSHRCtl.mshr_alloc_s3.valid)
+      pending := true.B
+      task_s3.valid := true.B
+      task_s3.bits.channel := 1.U
+      task_s3.bits.opcode := CBOFlush
+      task_s3.bits.tag := io.dirResp_s3.tag
+      task_s3.bits.size := log2Ceil(blockBytes).U
+    }
+    when(done.valid) {
+      pending := false.B
+      task_s3.valid := false.B
+    }
   }
   val reqWayOH_s3 = RegEnable(reqWayOH_s2, task_s2.valid)
 
   /* ======== Enchantment ======== */
-  val dirResult_s3    = io.dirResp_s3
+  val dirResult_s3    = WireInit(io.dirResp_s3)
+  when(tpMetaEvictVictim_s3) { dirResult_s3.hit := true.B }
   val meta_s3         = dirResult_s3.meta
-  val metaOnHit_s3    = io.metaOnHit_s3
+  val metaOnHit_s3    = Mux(tpMetaEvictVictim_s3, io.dirResp_s3.meta, io.metaOnHit_s3)
   val req_s3          = task_s3.bits
   val cmoHitInvalid   = io.cmoAllBlock.getOrElse(false.B) && io.cmoHitInvalid
 
@@ -619,6 +660,73 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.tagWReq.bits.wayOH := Mux(mshr_refill_s3 && req_s3.replTask, io.dirReplWayOH_s3, reqWayOH_s3)
   io.tagWReq.bits.wtag := req_s3.tag
 
+  io.tpMetaRefillEviction.foreach { notice =>
+    notice.valid := task_s3.valid && io.tagWReq.valid && mshr_refill_s3 && req_s3.replTask &&
+      replResp_valid_hold && io.replResp.bits.meta.isTPMeta
+    notice.bits.owner := io.replResp.bits.tag
+    notice.bits.location := req_s3.set
+  }
+
+  tpMeta_s3.zip(io.tpMetaResult).foreach { case (request, result) =>
+    val releaseFailed = request.bits.victimRelease.map(release =>
+      release.valid && !release.bits).getOrElse(false.B)
+    val write_s3 = request.valid && request.bits.write && meta_s3.state === INVALID &&
+      !dirResult_s3.error && !releaseFailed
+    val read_s3 = request.valid && !request.bits.write && dirResult_s3.hit && !dirResult_s3.error
+    val way = dirResult_s3.way
+    val wayOH = UIntToOH(way, cacheParams.ways)
+    val tpMetaEntry = MetaEntry()
+    // In the reserved way, state stays invalid for coherence and accessed tracks TP residency.
+    tpMetaEntry.accessed := true.B
+    tpMetaEntry.tpMeta.foreach(_ := true.B)
+    when(request.valid && !tpMetaEvictVictim_s3) {
+      assert(pipeTask_s3.valid && resetFinish)
+      assert(dirResult_s3.way === way && dirResult_s3.set === request.bits.set)
+      io.toDS.en_s3 := write_s3 || read_s3
+      io.toDS.req_s3.valid := write_s3 || read_s3
+      io.toDS.req_s3.bits.way := way
+      io.toDS.req_s3.bits.set := request.bits.set
+      io.toDS.req_s3.bits.wen := write_s3
+      io.toDS.wdata_s3.data := request.bits.data
+      io.metaWReq.valid := write_s3
+      io.metaWReq.bits.set := request.bits.set
+      io.metaWReq.bits.wayOH := wayOH
+      io.metaWReq.bits.wmeta := tpMetaEntry
+      io.tagWReq.valid := write_s3
+      io.tagWReq.bits.set := request.bits.set
+      io.tagWReq.bits.wayOH := wayOH
+      io.tagWReq.bits.wtag := request.bits.owner
+    }
+
+    val reply_s3 = WireDefault(0.U.asTypeOf(new L2TPMetaResult))
+    reply_s3.set := request.bits.set
+    reply_s3.owner := request.bits.owner
+    reply_s3.write := request.bits.write
+    reply_s3.success := write_s3 || read_s3
+    reply_s3.evictedOwner.valid := write_s3 && meta_s3.isTPMeta && !dirResult_s3.error &&
+      dirResult_s3.tag =/= request.bits.owner
+    reply_s3.evictedOwner.bits := dirResult_s3.tag
+    val valid_s4 = RegNext(request.valid && !tpMetaEvictVictim_s3, false.B)
+    val reply_s4 = RegEnable(reply_s3, request.valid)
+    val valid_s5 = RegNext(valid_s4, false.B)
+    val reply_s5 = RegEnable(reply_s4, valid_s4)
+    val read_s5 = RegNextN(read_s3, 2, Some(false.B))
+    val response = Module(new Queue(new L2TPMetaResult, 1))
+    response.io.enq.valid := valid_s5
+    response.io.enq.bits := reply_s5
+    response.io.enq.bits.success := reply_s5.success && (!read_s5 || !io.toDS.error_s5)
+    response.io.enq.bits.data := Mux(read_s5, io.toDS.rdata_s5.data, 0.U)
+    result <> response.io.deq
+    when(valid_s5) { assert(response.io.enq.ready) }
+
+    XSPerfAccumulate("tp_meta_data_read", read_s3)
+    XSPerfAccumulate("tp_meta_data_write", write_s3)
+    XSPerfAccumulate("tp_meta_write_tag_error", request.valid && request.bits.write && dirResult_s3.error)
+    XSPerfAccumulate("tp_meta_read_miss", request.valid && !request.bits.write && !read_s3)
+    XSPerfAccumulate("tp_meta_eviction", reply_s3.evictedOwner.valid)
+    XSPerfAccumulate("tp_meta_ordinary_victim", tpMetaEvictVictim_s3)
+  }
+
   sink_resp_s3_b_metaWen := metaW_valid_s3_b
   sink_resp_s3_b_meta := metaW_s3_b
 
@@ -1020,7 +1128,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     alloc_state.s_refill := cmo_cbo_s3
     alloc_state.w_replResp := cmo_cbo_s3 || dirResult_s3.hit
     // need Acquire downwards
-    when (need_acquire_s3_a) {
+    when (need_acquire_s3_a && !tpMetaEvictVictim_s3) {
       alloc_state.s_acquire := io.cmoAllBlock.getOrElse(false.B)
       alloc_state.s_rcompack.get := !need_compack_s3_a
       alloc_state.w_grantfirst := io.cmoAllBlock.getOrElse(false.B)

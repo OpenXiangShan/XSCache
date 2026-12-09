@@ -22,6 +22,7 @@ import chisel3.util._
 import freechips.rocketchip.diplomacy._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi._
+import xscache.tpmeta.TPMetaCachePort
 
 class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   private val sizeBytes = cacheParams.toCacheParams.capacity.toDouble 
@@ -43,6 +44,8 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
       val addrMatch = Vec(cacheParams.hartIds.length, Output(Bool()))
     }
     val l3Miss = Output(Bool())
+    val tpMeta = Option.when(cacheParams.enableTPMeta)(Vec(numRNs, new TPMetaCachePort(
+      fullAddressBits - offsetBits, tpMetaLocalOwnerBits, blockBytes * 8, tpMetaBankSetBits)))
   })
 
   println(s"CHI Issue Version: ${p(CHIIssue)}")
@@ -64,6 +67,11 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     rnXbar.io.snpMasks(i) := slice.io.snpMask 
     snXbar.io.in(i) <> slice.io.out
     slice
+  }
+  io.tpMeta.foreach { clients =>
+    val router = Module(new LLCTPMetaRouter)
+    router.io.client <> clients
+    router.io.slice.zip(slices).foreach { case (port, slice) => port <> slice.io.tpMeta.get }
   }
 
   for (i <- 0 until numRNs) {

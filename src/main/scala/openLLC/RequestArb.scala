@@ -29,12 +29,15 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
     /* receive incoming tasks from s1 */
     val busTask_s1 = Flipped(DecoupledIO(new Task()))
     val refillTask_s1 = Flipped(DecoupledIO(new Task()))
+    val sinkTPMeta = Option.when(cacheParams.enableTPMeta)(Flipped(Decoupled(new LLCTPMetaRequest)))
 
     /* read local/client directory */
     val dirRead_s1 = DecoupledIO(new DirRead())
 
     /* send task to mainPipe */
     val taskToPipe_s2 = ValidIO(new Task())
+    val tpMetaToPipe_s2 = Option.when(cacheParams.enableTPMeta)(Valid(new LLCTPMetaRequest))
+    val tpMetaInPipe = Option.when(cacheParams.enableTPMeta)(Flipped(Vec(3, Valid(UInt(setBits.W)))))
 
     /* send refillBuf read request */
     val refillBufRead_s2 = ValidIO(new RefillBufRead())
@@ -128,13 +131,24 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
     Cat(memInfo.map(e => e.valid && e.bits.reqID === reqID_s1 && !task_s1.bits.refillTask)).orR ||
     (inflight_memAccess +& potential_memAccess) >= mshrs.memory.U
 
-  val blockEntrance = blockByMainPipe || blockByRefill || blockByResp || blockByMem
+  private def metaSetBusy(set: UInt): Bool = io.tpMetaInPipe.map { entries =>
+    entries.map(entry => entry.valid && entry.bits === set).reduce(_ || _)
+  }.getOrElse(false.B)
+  private val selectTPMeta_s1 = io.sinkTPMeta.map { request =>
+    val set = request.bits.set
+    val sameSet = (pipeInfo.s2_valid && pipeInfo.s2_set === set) ||
+      (pipeInfo.s3_valid && pipeInfo.s3_set === set) || (pipeInfo.s4_valid && pipeInfo.s4_set === set)
+    request.valid && !io.refillTask_s1.valid && !sameSet && !metaSetBusy(set)
+  }.getOrElse(false.B)
+  val blockEntrance = blockByMainPipe || blockByRefill || blockByResp || blockByMem || metaSetBusy(set_s1)
 
-  task_s1.valid := io.dirRead_s1.ready && (io.busTask_s1.valid || io.refillTask_s1.valid) && !blockEntrance
+  task_s1.valid := io.dirRead_s1.ready && (io.busTask_s1.valid || io.refillTask_s1.valid) &&
+    !blockEntrance && !selectTPMeta_s1
   task_s1.bits := Mux(io.refillTask_s1.valid, io.refillTask_s1.bits, io.busTask_s1.bits)
 
-  io.busTask_s1.ready := io.dirRead_s1.ready && !io.refillTask_s1.valid && !blockEntrance
+  io.busTask_s1.ready := io.dirRead_s1.ready && !io.refillTask_s1.valid && !blockEntrance && !selectTPMeta_s1
   io.refillTask_s1.ready := io.dirRead_s1.ready && !blockEntrance
+  io.sinkTPMeta.foreach(_.ready := selectTPMeta_s1 && io.dirRead_s1.ready)
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
@@ -144,12 +158,26 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
   }
 
   // Meta read request
-  io.dirRead_s1.valid := task_s1.valid
+  io.dirRead_s1.valid := task_s1.valid || (selectTPMeta_s1 && io.dirRead_s1.ready)
+  val dirSet_s1 = io.sinkTPMeta.map(request =>
+    Mux(selectTPMeta_s1, request.bits.set, set_s1)).getOrElse(set_s1)
+  val dirTag_s1 = Mux(selectTPMeta_s1, 0.U, tag_s1)
   val rports = Seq(io.dirRead_s1.bits.self, io.dirRead_s1.bits.clients)
   rports.foreach { p =>
-    addrConnect(p.set, p.tag, set_s1, tag_s1)
-    p.replacerInfo.opcode := task_s1.bits.chiOpcode
-    p.replacerInfo.refill := task_s1.bits.refillTask
+    addrConnect(p.set, p.tag, dirSet_s1, dirTag_s1)
+    p.replacerInfo.opcode := Mux(selectTPMeta_s1, 0.U, task_s1.bits.chiOpcode)
+    p.replacerInfo.refill := !selectTPMeta_s1 && task_s1.bits.refillTask
+  }
+  io.sinkTPMeta.zip(io.tpMetaToPipe_s2).foreach { case (request, sideband) =>
+    val owner = io.dirRead_s1.bits.self.tpMetaOwner.get
+    owner.valid := selectTPMeta_s1
+    owner.bits := request.bits.owner
+    sideband.valid := RegNext(request.fire, false.B)
+    sideband.bits := RegEnable(request.bits, request.fire)
+    when(request.fire) { assert(io.dirRead_s1.fire && !task_s1.valid) }
+    XSPerfAccumulate("tp_meta_directory_grant", request.fire)
+    XSPerfAccumulate("tp_meta_wait_directory", request.valid && !request.ready)
+    XSPerfAccumulate("tp_meta_blocks_demand", request.fire && io.busTask_s1.valid && !blockEntrance)
   }
 
   /* Stage 2 */

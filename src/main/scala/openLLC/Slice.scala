@@ -31,6 +31,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
     val snpMask = Output(Vec(numRNs, Bool()))
     val msStatus = topDownOpt.map(_ => Vec(mshrs.response, ValidIO(new ResponseInfo())))
     val l3Miss = Output(Bool())
+    val tpMeta = Option.when(cacheParams.enableTPMeta)(new LLCTPMetaPort)
   })
 
   val txUp = io.in.rx
@@ -96,6 +97,18 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   reqArb.io.respInfo <> responseUnit.io.respInfo
   reqArb.io.snpInfo <> snpUnit.io.snpInfo
   reqArb.io.memInfo <> memUnit.io.memInfo
+  io.tpMeta.foreach { port =>
+    val busy = RegInit(false.B)
+    val request = reqArb.io.sinkTPMeta.get
+    request.valid := port.request.valid && !busy
+    request.bits := port.request.bits
+    port.request.ready := request.ready && !busy
+    reqArb.io.tpMetaInPipe.get := mainPipe.io.tpMetaInPipe.get
+    mainPipe.io.tpMetaFromArb_s2.get := reqArb.io.tpMetaToPipe_s2.get
+    port.result <> mainPipe.io.tpMetaResult.get
+    when(request.fire) { busy := true.B }
+    when(port.result.fire) { busy := false.B }
+  }
 
   mainPipe.io.taskFromArb_s2 <> reqArb.io.taskToPipe_s2
   mainPipe.io.dirResp_s3 <> directory.io.resp.bits

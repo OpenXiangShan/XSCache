@@ -36,6 +36,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
     override val out: OuterBundle = new OuterBundle
   })
   val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
+  val io_tpMeta = Option.when(cacheParams.enableTPMeta)(IO(new L2TPMetaPort))
 
   val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
 
@@ -106,6 +107,50 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.fromTXRSP := txrsp.io.toReqArb
   reqArb.io.fromTXREQ := txreq.io.toReqArb
   reqArb.io.msInfo := mshrCtl.io.msInfo
+  io_tpMeta.foreach { port =>
+    val busy = RegInit(false.B)
+    val request = reqArb.io.sinkTPMeta.get
+    val accept = !busy && !io.l2Flush.getOrElse(false.B)
+    request.valid := port.request.valid && accept
+    request.bits := port.request.bits
+    port.request.ready := request.ready && accept
+    mainPipe.io.tpMetaFromArb_s2.get := reqArb.io.tpMetaToPipe_s2.get
+    port.result <> mainPipe.io.tpMetaResult.get
+    when(request.fire) { busy := true.B }
+    when(port.result.fire) { busy := false.B }
+
+    port.refillEviction.foreach { notice =>
+      val accepted = RegEnable(port.request.bits, port.request.fire)
+      val done = mainPipe.io.tpMetaVictimDone.get
+      val retryPending = RegInit(false.B)
+      val releaseOK = RegEnable(done.bits, done.valid)
+      when(done.valid) {
+        assert(busy && accepted.write && !retryPending)
+        retryPending := true.B
+      }
+      when(request.fire && retryPending) { retryPending := false.B }
+      request.valid := retryPending || (port.request.valid && accept)
+      when(retryPending) {
+        request.bits := accepted
+        request.bits.victimRelease.get.valid := true.B
+        request.bits.victimRelease.get.bits := releaseOK
+      }
+      val hold = reqArb.io.tpMetaInstallSet.get
+      hold.valid := busy && accepted.write
+      hold.bits := accepted.set
+
+      val pending = Module(new Queue(chiselTypeOf(notice.bits), cacheParams.tpMetaRefillNoticeDepth))
+      val dir = reqArb.io.dirRead_s1
+      val refill_s2 = RegNext(dir.fire && dir.bits.refill, false.B)
+      val refill_s3 = RegNext(refill_s2, false.B)
+      val occupied = pending.io.count +& refill_s2 +& refill_s3
+      reqArb.io.tpMetaRefillEvictionSpace.get := occupied < cacheParams.tpMetaRefillNoticeDepth.U
+      pending.io.enq.valid := mainPipe.io.tpMetaRefillEviction.get.valid
+      pending.io.enq.bits := mainPipe.io.tpMetaRefillEviction.get.bits
+      when(pending.io.enq.valid) { assert(pending.io.enq.ready && refill_s3) }
+      notice <> pending.io.deq
+    }
+  }
 
   reqBuf.io.in <> sinkA.io.task
   reqBuf.io.mshrInfo := mshrCtl.io.msInfo

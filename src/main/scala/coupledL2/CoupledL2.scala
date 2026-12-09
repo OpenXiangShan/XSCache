@@ -39,6 +39,7 @@ import freechips.rocketchip.tilelink.TLArbiter
 import xscache.coupledL2.utils._
 import xscache.common.BankBitsKey
 import xscache.chi._
+import xscache.tpmeta.{TPMetaCachePort, TPMetaCacheResult}
 
 trait HasCoupledL2Parameters {
   val p: Parameters
@@ -457,6 +458,11 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
     val io = IO(new Bundle {
       val hartId = Input(UInt(hartIdLen.W))
+      val tpMeta = cacheParams.tpMetaOwnerBits.map { ownerBits =>
+        val lineBits = node.in.head._2.bundle.addressBits - offsetBits
+        val evictionBits = if (cacheParams.shareTPMeta) setBits + bankBits else 0
+        new TPMetaCachePort(lineBits, ownerBits, blockBits, evictionBits)
+      }
       val pfCtrlFromCore = Input(new PrefetchCtrlFromCore)
       val l2_fdbk_pf_ctrl = Output(new L2ToL1PfCtrl)
       val l2_hint = Vec(hintChannelCount, ValidIO(new L2ToL1Hint()(l2ECCParams)))
@@ -729,6 +735,61 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         }
 
         slice
+    }
+
+    io.tpMeta.foreach { port =>
+      val ownerBits = cacheParams.tpMetaOwnerBits.get
+      val line = port.request.bits.line
+      val set = line(bankBits + setBits - 1, bankBits)
+      val selectedBank = if (banks == 1) 0.U else line(bankBits - 1, 0)
+      val responses = Module(new RRArbiter(new TPMetaCacheResult(ownerBits, blockBits), banks))
+      val evictions = port.eviction.map(notice => Module(new RRArbiter(chiselTypeOf(notice.bits), banks * 2)))
+      def location(set: UInt, bank: Int): UInt =
+        if (bankBits == 0) set else Cat(set, bank.U(bankBits.W))
+      val requestReady = VecInit(slices.zipWithIndex.map { case (slice, bank) =>
+        val endpoint = slice.io_tpMeta.get
+        require(endpoint.request.bits.owner.getWidth >= ownerBits)
+        endpoint.request.valid := port.request.valid && selectedBank === bank.U
+        endpoint.request.bits.set := set
+        endpoint.request.bits.owner := port.request.bits.owner
+        endpoint.request.bits.write := port.request.bits.write
+        endpoint.request.bits.data := port.request.bits.data
+        endpoint.request.bits.victimRelease.foreach(release => release := 0.U.asTypeOf(release))
+        val response = responses.io.in(bank)
+        response.valid := endpoint.result.valid
+        endpoint.result.ready := response.ready
+        response.bits.owner := endpoint.result.bits.owner
+        response.bits.write := endpoint.result.bits.write
+        response.bits.success := endpoint.result.bits.success
+        response.bits.evictedOwner.valid := endpoint.result.bits.evictedOwner.valid
+        response.bits.evictedOwner.bits := endpoint.result.bits.evictedOwner.bits
+        response.bits.data := endpoint.result.bits.data
+        evictions.foreach { arb =>
+          val notified = RegInit(false.B)
+          val result = endpoint.result
+          val writeEviction = arb.io.in(bank)
+          writeEviction.valid := result.valid && result.bits.evictedOwner.valid && !notified
+          writeEviction.bits.location := location(result.bits.set, bank)
+          writeEviction.bits.owner := result.bits.evictedOwner.bits
+          val pending = result.bits.evictedOwner.valid && !notified
+          response.valid := result.valid && !pending
+          result.ready := response.ready && !pending
+          response.bits.evictedOwner.valid := false.B
+          when(writeEviction.fire) { notified := true.B }
+          when(result.fire) { notified := false.B }
+
+          val refill = endpoint.refillEviction.get
+          val refillEviction = arb.io.in(bank + banks)
+          refillEviction.valid := refill.valid
+          refillEviction.bits.location := location(refill.bits.location, bank)
+          refillEviction.bits.owner := refill.bits.owner
+          refill.ready := refillEviction.ready
+        }
+        endpoint.request.ready
+      })
+      port.request.ready := (if (banks == 1) requestReady.head else requestReady(selectedBank))
+      port.result <> responses.io.out
+      port.eviction.zip(evictions).foreach { case (notice, arb) => notice <> arb.io.out }
     }
 
     val stashTxReqOpt = prefetcher.map { pf =>

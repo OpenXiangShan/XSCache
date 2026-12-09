@@ -39,6 +39,9 @@ class MetaEntry(implicit p: Parameters) extends L2Bundle {
   val accessed = Bool()
   val tagErr = Bool() // ECC error from L1/L3; DataCheck for CHI
   val dataErr = Bool()
+  val tpMeta = Option.when(cacheParams.shareTPMeta)(Bool())
+
+  def isTPMeta: Bool = tpMeta.getOrElse(state === MetaData.INVALID && accessed)
 
   // for CDP
   val cdpPfDepth = if (hasCDP) Some(UInt(cdpPfDepthBits.get.W)) else None
@@ -67,6 +70,7 @@ object MetaEntry {
     entry.accessed := accessed
     entry.tagErr := tagErr
     entry.dataErr := dataErr
+    entry.tpMeta.foreach(_ := false.B)
     entry.cdpPfDepth.foreach(_ := cdpPfDepth)
     entry
   }
@@ -84,6 +88,7 @@ class DirRead(implicit p: Parameters) extends L2Bundle {
   // when flush l2
   val cmoAll = Bool()
   val cmoWay = UInt(wayBits.W)
+  val tpMeta = Option.when(cacheParams.enableTPMeta)(Bool())
 }
 
 class DirResult(implicit p: Parameters) extends L2Bundle {
@@ -148,8 +153,10 @@ class Directory(implicit p: Parameters) extends L2Module {
     val retryFastFwd = Output(Bool())
   })
 
-  def invalid_way_sel(metaVec: Seq[MetaEntry]) = {
-    val invalid_vec = metaVec.map(_.state === MetaData.INVALID)
+  def invalid_way_sel(metaVec: Seq[MetaEntry], allowed: UInt) = {
+    val invalid_vec = metaVec.zipWithIndex.map { case (entry, way) =>
+      entry.state === MetaData.INVALID && allowed(way)
+    }
     val has_invalid_way = Cat(invalid_vec).orR
     val invalid_oh = MaskToOH(invalid_vec.asUInt)
     val invalid_way = ParallelPriorityMux(invalid_vec.zipWithIndex.map(x => x._1 -> x._2.U(wayBits.W)))
@@ -158,6 +165,7 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   val sets = cacheParams.sets
   val ways = cacheParams.ways
+  private val ordinaryWays = cacheParams.ordinaryWayMask.U(ways.W)
   private val setBankCount = p(L2ParamKey).dirSetSplit
   private val setBankBits = log2Ceil(setBankCount)
   require(isPow2(setBankCount), "directory set-bank split must be a power of two")
@@ -250,7 +258,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   // Tag(ECC) R/W
   val tagWrite = if (enableTagECC) {
     Cat(VecInit(Seq.tabulate(tagBankSplit)(i =>
-      io.tagWReq.bits.wtag(tagBankBits * (i + 1) - 1, tagBankBits * i))).map(tag => cacheParams.dataCode.encode(tag)))
+      io.tagWReq.bits.wtag(tagBankBits * (i + 1) - 1, tagBankBits * i))).map(tag => cacheParams.tagCode.encode(tag)))
   } else {
     io.tagWReq.bits.wtag
   }
@@ -276,25 +284,31 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   val metaAll_s3 = RegEnable(metaRead, 0.U.asTypeOf(metaRead), reqValid_s2)
   val tagRead_s3 = RegEnable(tagRead, reqValid_s2)
-  val tagAll_s3 = if (enableTagECC) {
-    tagRead_s3.map(x =>
-      Cat(VecInit(Seq.tabulate(tagBankSplit)(i => x(encTagBankBits * (i + 1) - 1, encTagBankBits * i)(tagBankBits - 1, 0))))
-    )
-  } else {
-    tagRead_s3
-  }
-  val errorAll_s3 = if (enableTagECC) {
-    tagRead_s3.map(x =>
-      VecInit(Seq.tabulate(tagBankSplit)(i => x(encTagBankBits * (i + 1) - 1, encTagBankBits * i))).
-        map(tag => cacheParams.dataCode.decode(tag).error).reduce(_ | _)
-    )
-  } else {
-    VecInit(Seq.fill(ways)(false.B))
-  }
+  private val decodedTags_s3 = Option.when(enableTagECC)(tagRead_s3.map(tag =>
+    Seq.tabulate(tagBankSplit)(i =>
+      cacheParams.tagCode.decode(tag(encTagBankBits * (i + 1) - 1, encTagBankBits * i)))))
+  val tagAll_s3 = decodedTags_s3.map(_.map(banks =>
+    Cat(VecInit(banks.map(_.uncorrected))))).getOrElse(tagRead_s3.toSeq)
+  val errorAll_s3 = decodedTags_s3.map(_.map(_.map(_.error).reduce(_ || _)))
+    .getOrElse(Seq.fill(ways)(false.B))
+  private val ownerTags_s3 = decodedTags_s3.filter(_ => cacheParams.enableTPMeta).map(_.map(banks =>
+    Cat(VecInit(banks.map(_.corrected))))).getOrElse(tagAll_s3)
+  private val uncorrectableTags_s3 = decodedTags_s3.map(_.map(_.map(_.uncorrectable).reduce(_ || _)))
+    .getOrElse(Seq.fill(ways)(false.B))
 
   val tagMatchVec = tagAll_s3.map(_ (tagBits - 1, 0) === req_s3.tag)
   val metaValidVec = metaAll_s3.map(_.state =/= MetaData.INVALID)
-  val hitVec = tagMatchVec.zip(metaValidVec).map(x => x._1 && x._2)
+  val hitVec = tagMatchVec.zip(metaValidVec).zipWithIndex.map { case ((tagMatch, valid), way) =>
+    tagMatch && valid && ordinaryWays(way)
+  }
+  private val tpMeta_s3 = req_s3.tpMeta.getOrElse(false.B)
+  private val tpMetaAllowed = cacheParams.tpMetaWayMask.U(ways.W)
+  private val tpMetaResident_s3 = VecInit(metaAll_s3.map(_.isTPMeta)).asUInt & tpMetaAllowed
+  private val badOwnerWays_s3 = VecInit(uncorrectableTags_s3).asUInt & tpMetaResident_s3
+  private val tpMetaHits_s3 = VecInit(ownerTags_s3.map(_ === req_s3.tag)).asUInt &
+    tpMetaResident_s3 & ~badOwnerWays_s3
+  private val tpMetaHit_s3 = tpMetaHits_s3.orR
+  when(reqValid_s3 && tpMeta_s3) { assert(PopCount(tpMetaHits_s3) <= 1.U) }
 
   /* ====== refill retry ====== */
   // when refill, ways that have not finished writing its refillData back to DS (in MSHR Release),
@@ -308,33 +322,50 @@ class Directory(implicit p: Parameters) extends L2Module {
       0.U(ways.W)
     )
   )).reduceTree(_ | _) |
-    Mux(refillReqValid_s3 || reqValid_s3 && io.resp.bits.hit, UIntToOH(io.resp.bits.way, ways), 0.U(ways.W))
+    Mux(refillReqValid_s3 || reqValid_s3 && io.resp.bits.hit, UIntToOH(io.resp.bits.way, ways), 0.U(ways.W)) |
+    ~ordinaryWays
 
   val occWayMask_s2 = RegEnable(occWayMask_s1, io.read.fire && io.read.bits.refill)
 
   io.retryFastFwd := occWayMask_s2.andR && refillReqValid_s2
   val freeWayMask_s3 = RegEnable(~occWayMask_s2, refillReqValid_s2)
-  val refillRetry = RegEnable(occWayMask_s2.andR, refillReqValid_s2)
+  // Retain an uncorrectable Meta line until reset because a refill cannot
+  // identify the owner to notify. Correctable owners can still be evicted.
+  private val usableRefillWays = if (cacheParams.shareTPMeta) freeWayMask_s3 & ~badOwnerWays_s3 else freeWayMask_s3
+  val refillRetry = !usableRefillWays.orR
 
   // val hitWay = OHToUInt(hitVec)
   val hitOH = hitVec.asUInt
   assert(PopCount(hitVec) <= 1.U, "Set should not have more than one hit")
   val replaceWay = WireInit(UInt(wayBits.W), 0.U)
   val replaceOH = WireInit(UInt(ways.W), 0.U)
-  val (inv, invalidWay, invOH) = invalid_way_sel(metaAll_s3)
+  val (inv, invalidWay, invOH) = invalid_way_sel(metaAll_s3, ordinaryWays)
   val chosenOH = Mux(inv, invOH, replaceOH)
   // for retry bug fixing: if the chosenway not in freewaymask, choose another way
   val finalReplOH = Mux(
-    Mux1H(chosenOH, freeWayMask_s3),
+    Mux1H(chosenOH, usableRefillWays),
     chosenOH,
-    MaskToOH(freeWayMask_s3)
+    MaskToOH(usableRefillWays)
   )
-  val hit_s3 = Cat(hitVec).orR || req_s3.cmoAll
-  val wayOH_s3 = Mux(req_s3.cmoAll, cmoWayOH_s3, Mux(hit_s3, hitOH, finalReplOH))
+  val ordinaryHit_s3 = Cat(hitVec).orR || req_s3.cmoAll
+  val hit_s3 = Mux(tpMeta_s3, tpMetaHit_s3, ordinaryHit_s3)
+  private val tpMetaEmpty = tpMetaAllowed & ~VecInit(metaValidVec).asUInt & ~tpMetaResident_s3
+  private val tpMetaOnlyResident = if (cacheParams.shareTPMeta) {
+    PopCount(tpMetaResident_s3) >= cacheParams.tpMetaSharedWays.U ||
+      (cacheParams.tpMetaPreferMetaInFullSet.B && tpMetaResident_s3.orR && !tpMetaEmpty.orR)
+  } else true.B
+  private val tpMetaPreferred = Mux(tpMetaOnlyResident, tpMetaResident_s3, tpMetaAllowed)
+  private val tpMetaReplacement = Mux((replaceOH & tpMetaPreferred).orR, replaceOH, PriorityEncoderOH(tpMetaPreferred))
+  private val tpMetaVictim = Mux(tpMetaEmpty.orR && (!cacheParams.shareTPMeta.B || !tpMetaOnlyResident),
+    PriorityEncoderOH(tpMetaEmpty), tpMetaReplacement)
+  private val tpMetaWayOH = Mux(tpMetaHit_s3, tpMetaHits_s3, tpMetaVictim)
+  val wayOH_s3 = Mux(tpMeta_s3, tpMetaWayOH,
+    Mux(req_s3.cmoAll, cmoWayOH_s3, Mux(ordinaryHit_s3, hitOH, finalReplOH)))
   val way_s3 = OHToUInt(wayOH_s3)
   val meta_s3 = Mux1H(wayOH_s3, metaAll_s3)
   val metaOnHit_s3 = Mux1H(hitOH, metaAll_s3) // only valid when hit
-  val tag_s3 = Mux1H(wayOH_s3, tagAll_s3)
+  private val ownerSelected_s3 = tpMeta_s3 && (wayOH_s3 & tpMetaResident_s3).orR
+  val tag_s3 = Mux(ownerSelected_s3, Mux1H(wayOH_s3, ownerTags_s3), Mux1H(wayOH_s3, tagAll_s3))
   val set_s3 = req_s3.set
   val replacerInfo_s3 = req_s3.replacerInfo
   val errorOnSNP_s3 = if (enableTagECC) {
@@ -344,7 +375,10 @@ class Directory(implicit p: Parameters) extends L2Module {
   }
 
   val error_s3 = if (enableTagECC) {
-    Mux1H(wayOH_s3, errorAll_s3) && reqValid_s3 && !req_s3.cmoAll && meta_s3.state =/= MetaData.INVALID
+    val liveEntry = Mux(tpMeta_s3, meta_s3.isTPMeta || meta_s3.state =/= MetaData.INVALID,
+      meta_s3.state =/= MetaData.INVALID)
+    val selectedError = Mux(ownerSelected_s3, (wayOH_s3 & badOwnerWays_s3).orR, Mux1H(wayOH_s3, errorAll_s3))
+    selectedError && reqValid_s3 && !req_s3.cmoAll && liveEntry
   } else {
     false.B
   }
@@ -393,13 +427,18 @@ class Directory(implicit p: Parameters) extends L2Module {
     replaceWay := repl.get_replace_way(repl_state_s3)
     replaceOH := UIntToOH(replaceWay, ways)
   } else {
-    replaceOH := repl.get_replace_OH(repl_state_s3)
+    val maskedState = if (cacheParams.tpMetaReservedWays > 0 &&
+      Set("drrip", "srrip").contains(cacheParams.replacement)) {
+      repl_state_s3 & FillInterleaved(repl.nBits / ways, ordinaryWays)
+    } else repl_state_s3
+    replaceOH := repl.get_replace_OH(maskedState)
     assert(PopCount(replaceOH) === 1.U, "Replacement way should be one-hot")
     replaceWay := OHToUInt(replaceOH)
   }
 
   io.replResp.valid := refillReqValid_s3
-  io.replResp.bits.tag := Mux1H(finalReplOH, tagAll_s3)
+  io.replResp.bits.tag := Mux(cacheParams.shareTPMeta.B && (finalReplOH & tpMetaResident_s3).orR,
+    Mux1H(finalReplOH, ownerTags_s3), Mux1H(finalReplOH, tagAll_s3))
   io.replResp.bits.set := req_s3.set
   io.replResp.bits.way := OHToUInt(finalReplOH)
   io.replResp.bits.meta := Mux1H(finalReplOH, metaAll_s3)
@@ -407,6 +446,11 @@ class Directory(implicit p: Parameters) extends L2Module {
   io.replResp.bits.retry := refillRetry
   io.replResp.bits.validHold := refillReqValid_hold_s3
   io.replWayOH := finalReplOH
+  if (cacheParams.tpMetaReservedWays > 0) {
+    when(io.replResp.valid && !io.replResp.bits.retry) {
+      assert((finalReplOH & ordinaryWays).orR)
+    }
+  }
 
   /* ====== Update ====== */
   // PLRU: update replacer only when A hit or refill, at stage 3
