@@ -231,21 +231,24 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
   s2_ready  := !ds_mcp2_stall && !hint_stall
 
-  val task_s2 = Wire(chiselTypeOf(task_s1))
-  task_s2.valid := RegNext(s1_fire, false.B) && !io.cancelPreview_s2
-  task_s2.bits := RegEnable(task_s1.bits, 0.U.asTypeOf(task_s1.bits), s1_fire)
+  val task_s2 = RegInit(0.U.asTypeOf(task_s1))
+  task_s2.valid := s1_fire
+  when(s1_fire) { task_s2.bits := task_s1.bits }
 
-/*  val sameSet_s2 = task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === A_task.set
-  val sameSet_s3 = RegNext(task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask) &&
-    RegEnable(task_s2.bits.set, task_s2.valid) === A_task.set
+/*  val taskValid_s2 = task_s2.valid && !io.cancelPreview_s2
+  val sameSet_s2_valid = taskValid_s2 && task_s2.bits.fromA && !task_s2.bits.mshrTask
+  val sameSet_s2 = sameSet_s2_valid && task_s2.bits.set === A_task.set
+  val sameSet_s3 = RegNext(sameSet_s2_valid) &&
+    RegEnable(task_s2.bits.set, taskValid_s2) === A_task.set
   val sameSetCnt = PopCount(VecInit(io.msInfo.map(s => s.valid && s.bits.set === A_task.set && s.bits.fromA) :+
     sameSet_s2 :+ sameSet_s3).asUInt)
   noFreeWay := sameSetCnt >= cacheParams.ways.U
  */
-  io.taskToPipe_s2 := task_s2
+  io.taskToPipe_s2.valid := task_s2.valid && !io.cancelPreview_s2
+  io.taskToPipe_s2.bits := task_s2.bits
 
   // MSHR task
-  val mshrTask_s2 = task_s2.valid && task_s2.bits.mshrTask
+  val mshrTask_s2 = task_s2.valid && !io.cancelPreview_s2 && task_s2.bits.mshrTask
   val mshrTask_s2_a_upwards = task_s2.bits.fromA &&
     (task_s2.bits.opcode === GrantData || task_s2.bits.opcode === Grant && task_s2.bits.dsWen ||
       task_s2.bits.opcode === AccessAckData || task_s2.bits.opcode === HintAck && task_s2.bits.dsWen)
@@ -275,7 +278,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     task_s2.bits.chiOpcode.get === WriteBackFull
   )
   val snpHitReleaseNeedData = !mshrTask_s2 && task_s2.bits.fromB && task_s2.bits.snpHitReleaseWithData
-  io.releaseBufRead_s2.valid := task_s2.valid && Mux(
+  io.releaseBufRead_s2.valid := task_s2.valid && !io.cancelPreview_s2 && Mux(
     mshrTask_s2,
     task_s2.bits.readProbeDataDown || mshrTask_s2_a_upwards && task_s2.bits.useProbeData,
     snpHitReleaseNeedData
@@ -293,17 +296,22 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.status_s1.tags := VecInit(Seq(C_task.tag, B_task.tag, io.ATag, mshr_task_s1.bits.tag))
  // io.status_s1.isKeyword := VecInit(Seq(C_task.isKeyword, B_task.isKeyword, io.isKeyword, mshr_task_s1.bits.isKeyword))
 
+  val statusTasks = Seq(
+    (task_s1, task_s1.valid),
+    (task_s2, task_s2.valid && !io.cancelPreview_s2)
+  )
+
   require(io.status_vec.size == 2)
-  io.status_vec.zip(Seq(task_s1, task_s2)).foreach {
-    case (status, task) =>
-      status.valid := task.valid
+  io.status_vec.zip(statusTasks).foreach {
+    case (status, (task, valid)) =>
+      status.valid := valid
       status.bits.channel := task.bits.channel
   }
 
   require(io.status_vec_toTX.size == 2)
-  io.status_vec_toTX.zip(Seq(task_s1, task_s2)).foreach {
-    case (status, task) =>
-      status.valid := task.valid
+  io.status_vec_toTX.zip(statusTasks).foreach {
+    case (status, (task, valid)) =>
+      status.valid := valid
       status.bits.channel := task.bits.channel
       status.bits.txChannel := task.bits.txChannel
       status.bits.mshrTask := task.bits.mshrTask
