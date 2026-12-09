@@ -21,6 +21,7 @@ TESTS = (
     ('storage', 'oceanus.TestTop_L2PrefetchBufferReplacement', []),
     ('updates', 'oceanus.TestTop_L2PrefetchHistoryUpdates', []),
     ('transactions', 'oceanus.TestTop_L2PrefetchHistoryTxn', []),
+    ('satisfied', 'oceanus.TestTop_L2PrefetchHistorySatisfied', []),
     ('snoop-ready', 'oceanus.TestTop_L2PrefetchHistorySnoopReady', []),
     ('quota', 'oceanus.TestTop_L2PrefetchTSHRQuota', []),
     ('top-on', 'oceanus.TestTop_L2PrefetchHistory', []),

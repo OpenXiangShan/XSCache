@@ -66,10 +66,12 @@ object TestTop_L2PrefetchHistoryTxn extends App with ChiselSim {
       Seq(d.io.execute,d.io.prefetch,d.io.satisfied,d.io.dirAccept,d.io.dataAccept,
         d.io.dirDone,d.io.dataDone,d.io.lineValid,d.io.cancel,d.io.retire).foreach(_.poke(false.B))
       d.io.blockPA.poke(100.U)
+      d.io.committedHit.poke(true.B)
     }
     def enter(): Unit = { d.io.enter.valid.poke(true.B); d.io.enter.bits.poke(100.U); d.clock.step(); idle() }
     def execute(sat: Boolean): Unit = {
       d.io.execute.poke(true.B); d.io.prefetch.poke(true.B); d.io.satisfied.poke(sat.B)
+      d.io.lineValid.poke(sat.B)
     }
     def clear(): Unit = { d.io.clear(0).valid.poke(true.B); d.io.clear(0).bits.poke(100.U) }
     def completion(): Unit = {

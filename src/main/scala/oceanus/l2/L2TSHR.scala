@@ -906,6 +906,21 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     L2PrefetchTxnID.decode(vPipeREQ.io.UpRXREQ.bits.TxnID) =/= L2PfSource.NoWhere.U
   historyTxn.io.blockPA := tshr_paddr >> 6
   historyTxn.io.satisfied := vPipeREQ.io.historySatisfied
+  // Only a real Directory read proves that this address was already installed.
+  // Local meta.hit/state can become valid before either refill write commits.
+  // Keep raw satisfaction above: a queued redundant prefetch must not restart
+  // the pending refill or erase its saved write accepts. This TSHR's refill
+  // confirms exclusively through update(1), never by promoting this proof.
+  val historyCommittedHit = RegInit(false.B)
+  when(io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId) {
+    historyCommittedHit := io.fromDir.META.hit && io.fromDir.META.state =/= L2Directory.MetaState.I
+  }
+  val historyProofDrop = meta_write_invalidates || meta_drop || tshr_buffer_drop
+  when(tshr_alloc || tshr_dealloc || historyProofDrop ||
+    io.historyClear.map(c => c.valid && c.bits === (tshr_paddr >> 6)).reduce(_ || _)) {
+    historyCommittedHit := false.B
+  }
+  historyTxn.io.committedHit := historyCommittedHit && !historyProofDrop
   historyTxn.io.dirAccept := proxyDir.io.wb_accept
   historyTxn.io.dataAccept := proxyDS.io.wb_accept
   historyTxn.io.dirDone := proxyDir.io.wb_done

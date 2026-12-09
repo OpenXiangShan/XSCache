@@ -124,7 +124,9 @@ class L2PrefetchHistoryTxn(val clearPorts: Int)(implicit val p: Parameters)
     val execute = Input(Bool())
     val prefetch = Input(Bool())
     val blockPA = Input(UInt(paWidth.W))
+    // Raw REQ satisfaction can also come from an uncommitted local refill.
     val satisfied = Input(Bool())
+    val committedHit = Input(Bool())
     val dirAccept = Input(Bool())
     val dataAccept = Input(Bool())
     val dirDone = Input(Bool())
@@ -149,7 +151,7 @@ class L2PrefetchHistoryTxn(val clearPorts: Int)(implicit val p: Parameters)
   val installed = pending && !oldKilled && dirAccepted && dataAccepted &&
     io.dirDone && io.dataDone && io.lineValid
   io.update(0).valid := io.execute && io.prefetch && io.satisfied &&
-    !queuedInvalid && !killed(io.blockPA)
+    io.committedHit && io.lineValid && !io.cancel && !queuedInvalid && !killed(io.blockPA)
   io.update(0).bits := io.blockPA
   io.update(1).valid := installed
   io.update(1).bits := activePA
