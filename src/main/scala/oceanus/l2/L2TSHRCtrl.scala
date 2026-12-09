@@ -52,6 +52,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXEVT = Flipped(Decoupled(new FlitEVT))
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
     val UpRXREQ = Flipped(Decoupled(new FlitREQ))
+    val historyClear = Output(Vec(nMSHR + 1, Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
     val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
 
     val UpTXSNP = Decoupled(new FlitSNP)
@@ -104,22 +105,32 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.consts.pfSrcID := io.consts.pfSrcID
   }
 
-  // Side storage shares the slice's PA routing and existing CHI transactions.
-  val prefetchBuffer = Option.when(paramL2.prefetchBufferEntries > 0)(
-    Module(new L2PrefetchBuffer(paramL2.prefetchBufferEntries, nMSHR)))
-  prefetchBuffer.foreach { buffer =>
-    val fills = Module(new RRArbiter(new L2PrefetchBuffer.Line, nMSHR))
-    tshrs.zipWithIndex.foreach { case (t, i) =>
-      buffer.io.lookup(i) := t.io.pfLookup.get
-      t.io.pfResult.get := buffer.io.result(i)
-      buffer.io.consume(i) := t.io.pfConsume.get
-      t.io.pfSnoopAccepted.get := io.DnRXSNP.fire
-      fills.io.in(i) <> t.io.pfFill.get
-    }
-    buffer.io.fill <> fills.io.out
-    buffer.io.rxsnp.valid := io.DnRXSNP.fire
-    buffer.io.rxsnp.bits := io.DnRXSNP.bits
+  // All per-slice request sources have already been merged here. History
+  // hits handshake upstream even while the allocator cannot accept work.
+  val prefetchBuffer = Some(Module(new L2PrefetchBuffer(paramL2.prefetchBufferEntries, 1, nMSHR)))
+  val history = prefetchBuffer.get
+  val updates = Module(new L2PrefetchHistoryUpdates(2 * nMSHR, nMSHR + 1))
+  history.io.rxsnp.valid := io.DnRXSNP.fire
+  history.io.rxsnp.bits := io.DnRXSNP.bits
+  io.historyClear := history.io.clear
+  updates.io.clear := history.io.clear
+  tshrs.zipWithIndex.foreach { case (t, i) =>
+    history.io.remove(i) := t.io.historyRemove
+    t.io.historyClear := history.io.clear
+    updates.io.in(2*i) := t.io.historyUpdate(0)
+    updates.io.in(2*i+1) := t.io.historyUpdate(1)
   }
+  history.io.fill <> updates.io.out
+  val entrancePrefetch = io.UpRXREQ.bits.SrcID === io.consts.pfSrcID &&
+    io.UpRXREQ.bits.Opcode === StashShared.U
+  history.io.lookup(0).valid := io.UpRXREQ.valid && entrancePrefetch
+  history.io.lookup(0).bits := io.UpRXREQ.bits.Addr >> 6
+  val historyFiltered = paramL2.prefetchHistoryFilterEnable.B && history.io.hit(0)
+  val admittedREQ = Wire(Decoupled(new FlitREQ))
+  admittedREQ.bits := io.UpRXREQ.bits
+  admittedREQ.valid := io.UpRXREQ.valid && !historyFiltered
+  io.UpRXREQ.ready := historyFiltered || admittedREQ.ready
+  XSPerfAccumulate("pfhistory_filtered", io.UpRXREQ.fire && historyFiltered)
 
   tshrs.foreach { case t => 
     t.io.UpRXEVT := io.UpRXEVT.bits
@@ -216,7 +227,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVT <> io.UpRXEVT
   tshrAlloc.io.fromTSHRCtrl.RXSNP <> io.DnRXSNP
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
-  tshrAlloc.io.fromTSHRCtrl.RXREQ <> io.UpRXREQ
+  tshrAlloc.io.fromTSHRCtrl.RXREQ <> admittedREQ
   tshrAlloc.io.pfSrcID.foreach(_ := io.consts.pfSrcID)
 
   tshrs.foreach { case t => 

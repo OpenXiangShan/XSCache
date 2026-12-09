@@ -557,6 +557,10 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       // This limited history costs efficiency, not correctness.
       val lastIssuedValid = RegInit(false.B)
       val lastIssuedAddr = Reg(UInt(paramL2.physicalAddrWidth.W))
+      val lastIssuedCleared = slices(i).io.historyClear.map(c =>
+        c.valid && c.bits === (lastIssuedAddr >> 6)).reduce(_ || _)
+      val lastIssuedLive = lastIssuedValid && !lastIssuedCleared
+      when(lastIssuedCleared) { lastIssuedValid := false.B }
       def sourceEnabled(source: Int): Bool = if (!config.stubMode) true.B else source match {
         case L2PfSource.BOP => vbopControlEnable
         case L2PfSource.PBOP => bopControlEnable
@@ -565,7 +569,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       }
       val candidates = pfSourcePriority.map { source =>
         val q = sourceQueues.find(_._1 == source).get._2
-        q.io.deq.valid && sourceEnabled(source) && !(lastIssuedValid && q.io.deq.bits.Addr === lastIssuedAddr)
+        q.io.deq.valid && sourceEnabled(source) && !(lastIssuedLive && q.io.deq.bits.Addr === lastIssuedAddr)
       }
       val chosen = PriorityEncoderOH(VecInit(candidates).asUInt)
       val issued = Wire(Decoupled(new FlitREQ))
@@ -581,7 +585,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       sourceQueues.foreach { case (source, queue) =>
         val idx = pfSourcePriority.indexOf(source)
         val isChosen = if (idx >= 0) chosen.asBools(idx) else false.B
-        val stale = queue.io.deq.valid && lastIssuedValid && queue.io.deq.bits.Addr === lastIssuedAddr
+        val stale = queue.io.deq.valid && lastIssuedLive && queue.io.deq.bits.Addr === lastIssuedAddr
         val sameAsChosen = queue.io.deq.valid && chosenFire && issued.bits.Addr === queue.io.deq.bits.Addr && !isChosen
         // A static issue-off configuration drains for backward-compatible
         // training-only runs; a runtime control gate holds entries so queue

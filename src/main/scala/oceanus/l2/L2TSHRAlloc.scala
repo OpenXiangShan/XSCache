@@ -354,6 +354,46 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
   postcluster.zipWithIndex.foreach { case (p, cIdx) => p.ready := alloc_any(cIdx) || reuse_any(cIdx) }
 
+  // History lookup observes ACCEPTED Invalid snoops on this same edge. The
+  // generic postcluster mux structurally includes lower-priority REQ payloads
+  // even when SNP wins, which would loop through the entrance history filter.
+  // Factor SNP ready from its own PA and the earlier clusters only. Allocation
+  // and reuse vectors, arbitration priority and reservation policy stay intact.
+  val snpCluster = config.cluster.indexWhere(_.contains(L2TSHRAllocTarget.SNP))
+  val snpPA = preclusterRXSNP.bits.paddr
+  val snpResvAllow = io.fromTSHR.indices.map { i =>
+    config.resv.find(_._1 == i).forall(_._2 == L2TSHRResvTarget.L3SNP)
+  }
+  val snpHits = io.fromTSHR.map(t => t.valid && (t.bits.paddr >> 6) === (snpPA >> 6))
+  val snpReuse = io.fromTSHR.zip(snpHits).map { case(t, hit) => hit && !t.bits.busy.SNP }.reduce(_ || _)
+  val snpAlloc = io.fromTSHR.zipWithIndex.map { case(t, i) =>
+    val conflict = (0 until snpCluster).map(c =>
+      alloc_vec(c)(i) && postcluster(c).bits.paddr =/= snpPA).reduceOption(_ || _).getOrElse(false.B)
+    !t.valid && snpResvAllow(i).B && !conflict
+  }.reduce(_ || _)
+  val snpEarlierSame = (0 until snpCluster).map(c =>
+    postcluster(c).valid && alloc_any(c) && postcluster(c).bits.paddr === snpPA)
+  val snpEarlierLegal = if (snpCluster == 0) false.B else {
+    PriorityMux(snpEarlierSame, (0 until snpCluster).map(c =>
+      io.fromTSHR.indices.map(i => alloc_vec(c)(i) && snpResvAllow(i).B).reduce(_ || _)))
+  }
+  val snpHigherValid = config.cluster(snpCluster).filter(_.priority > L2TSHRAllocTarget.SNP.priority).map {
+    case L2TSHRAllocTarget.EVT => preclusterRXEVT.valid
+    case L2TSHRAllocTarget.EVB => preclusterRXEVB.valid
+    case L2TSHRAllocTarget.REQ => preclusterRXREQ.valid
+    case _ => false.B
+  }.reduceOption(_ || _).getOrElse(false.B)
+  val snpReady = !snpHigherValid && Mux(
+    snpEarlierSame.reduceOption(_ || _).getOrElse(false.B), snpEarlierLegal,
+    snpReuse || (!snpHits.reduce(_ || _) && snpAlloc))
+  if (!config.clusterRRArb) {
+    io.fromTSHRCtrl.RXSNP.ready := snpReady
+    when(io.fromTSHRCtrl.RXSNP.valid) {
+      assert(snpReady === preclusterRXSNP.ready, "factored SNP ready changed allocation policy")
+    }
+  }
+
+
   config.cluster.zipWithIndex.foreach { case (cluster, cIdx) => {
     cluster.foreach { _ match {
       case L2TSHRAllocTarget.EVT => {

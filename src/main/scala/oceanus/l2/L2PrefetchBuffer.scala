@@ -8,121 +8,164 @@ import oceanus.chi.opcode.CHIRNFOpcodesSNP
 import org.chipsalliance.cde.config.Parameters
 import utility._
 
-object L2PrefetchBuffer {
-  class Line(implicit val p: Parameters) extends Bundle with HasL2Params {
-    val blockPA = UInt((paramL2.physicalAddrWidth - 6).W)
-    val data = UInt(512.W)
-    val unique = Bool()
-    val snoopedInvalidation = Bool()
-    val pfSource = UInt(L2PfSource.Width.W)
-    val pfDepth = UInt(2.W)
-  }
-
-  class Result(implicit p: Parameters) extends Bundle {
-    val hit = Bool()
-    val line = new Line
-  }
-}
-
-/** Clean, fully associative side storage. No eviction or response traffic.
-  * ReadClean admits only UC/SC (checked by L2TSHR), never dirty responsibility.
-  * Even a unique resident can therefore be discarded on replacement.
-  * Queries run independently of Directory hits; consumption is qualified by
-  * REQ execution. A hit transfers the complete line to its demand TSHR on that
-  * edge, so the slot can be released immediately without losing stalled data.
+/** Reuses PrefetchBuf's associative tags, invalid-first allocation and folded
+  * random replacement. Residents are only valid + blockPA; no data service.
+  * Clear is applied combinationally before lookup and allocation. An old fill
+  * matching a clear cannot recreate the row on that edge.
   */
-class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: Parameters)
-    extends Module with HasL2Params with CHIRNFOpcodesSNP {
-  require(entries > 0 && lookupPorts > 0)
+class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int, val removePorts: Int = 1)
+    (implicit val p: Parameters) extends Module with HasL2Params with CHIRNFOpcodesSNP {
+  require(entries > 0 && lookupPorts > 0 && removePorts > 0)
   require(paramL2.blockBytes == 64)
-
+  private val paWidth = paramL2.physicalAddrWidth - 6
   val io = IO(new Bundle {
-    val lookup = Flipped(Vec(lookupPorts, Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
-    val result = Output(Vec(lookupPorts, new L2PrefetchBuffer.Result))
-    val consume = Input(Vec(lookupPorts, Bool()))
-    val fill = Flipped(Decoupled(new L2PrefetchBuffer.Line))
-    // Observes the existing accepted downstream request; never intercepts it.
+    val lookup = Flipped(Vec(lookupPorts, Valid(UInt(paWidth.W))))
+    val hit = Output(Vec(lookupPorts, Bool()))
+    val fill = Flipped(Decoupled(UInt(paWidth.W)))
     val rxsnp = Flipped(Valid(new CHIBundleSNP))
+    val remove = Flipped(Vec(removePorts, Valid(UInt(paWidth.W))))
+    val clear = Output(Vec(removePorts + 1, Valid(UInt(paWidth.W))))
     val occupancy = Output(UInt(log2Ceil(entries + 1).W))
     val dropped = Output(Bool())
   })
-
   val valid = RegInit(VecInit(Seq.fill(entries)(false.B)))
-  val lines = Reg(Vec(entries, new L2PrefetchBuffer.Line))
-  // Match L2VPipeSNP's to-invalid classification, including forwarding/stash.
+  val lines = Reg(Vec(entries, UInt(paWidth.W)))
+  // Exactly the original accepted Invalid snoop classification. Downgrades
+  // have no history effect. CHI Addr omits PA[2:0], history omits PA[5:0].
   val invalidatingSnoop = io.rxsnp.valid && Seq(
     CHI_SnpUnique, CHI_SnpPreferUnique, CHI_SnpCleanInvalid, CHI_SnpMakeInvalid,
     CHI_SnpUniqueStash, CHI_SnpMakeInvalidStash, CHI_SnpUniqueFwd, CHI_SnpPreferUniqueFwd
   ).map(op => io.rxsnp.bits.Opcode.get === op.asUInt).reduce(_ || _)
-  // These snoops leave the local copy shared. Keep the prefetched data, but
-  // stop advertising unique permission after the accepted snoop.
-  val downgradingSnoop = io.rxsnp.valid && Seq(
-    CHI_SnpClean, CHI_SnpNotSharedDirty, CHI_SnpShared,
-    CHI_SnpSharedFwd, CHI_SnpCleanFwd, CHI_SnpNotSharedDirtyFwd
-  ).map(op => io.rxsnp.bits.Opcode.get === op.asUInt).reduce(_ || _)
-  // CHI SNP Addr omits PA[2:0]; storage omits PA[5:0].
-  val snoopBlockPA = io.rxsnp.bits.Addr.get >> 3
+  io.clear(0).valid := invalidatingSnoop
+  io.clear(0).bits := io.rxsnp.bits.Addr.get >> 3
+  io.clear.drop(1).zip(io.remove).foreach { case (out, in) => out := in }
+  def killed(pa: UInt): Bool = io.clear.map(c => c.valid && c.bits === pa).reduce(_ || _)
 
-  val hits = io.lookup.map { query =>
-    VecInit((0 until entries).map(i => query.valid && valid(i) && lines(i).blockPA === query.bits))
-  }
+  val remove = VecInit(lines.map(killed))
+  val live = VecInit((0 until entries).map(i => valid(i) && !remove(i)))
   for (port <- 0 until lookupPorts) {
-    val killed = invalidatingSnoop && snoopBlockPA === io.lookup(port).bits
-    io.result(port).hit := hits(port).asUInt.orR && !killed
-    val line = Mux1H(hits(port), lines)
-    io.result(port).line := line
-    // The consumer snapshots this result on the same edge as an accepted
-    // snoop. Forward its matching downgrade before the resident register update.
-    io.result(port).line.unique := line.unique &&
-      !(downgradingSnoop && snoopBlockPA === io.lookup(port).bits)
-    assert(PopCount(hits(port)) <= 1.U, "duplicate PA in prefetch buffer")
-    assert(!io.consume(port) || io.result(port).hit, "consuming a missing prefetch line")
+    val hits = VecInit((0 until entries).map(i =>
+      io.lookup(port).valid && live(i) && lines(i) === io.lookup(port).bits))
+    io.hit(port) := hits.asUInt.orR
+    assert(PopCount(hits) <= 1.U, "duplicate PA in prefetch history")
   }
-
-  val remove = VecInit((0 until entries).map { i =>
-    (invalidatingSnoop && snoopBlockPA === lines(i).blockPA) ||
-      (0 until lookupPorts).map(port => io.consume(port) && hits(port)(i)).reduce(_ || _)
-  })
-  val free = VecInit((0 until entries).map(i => !valid(i) || remove(i)))
-  val duplicate = (0 until entries).map(i => valid(i) && lines(i).blockPA === io.fill.bits.blockPA).reduce(_ || _)
-  val fillKilled = (invalidatingSnoop && snoopBlockPA === io.fill.bits.blockPA) ||
-    (0 until lookupPorts).map(port => io.consume(port) && io.lookup(port).bits === io.fill.bits.blockPA).reduce(_ || _)
-  val replaceable = VecInit((0 until entries).map(i => valid(i) && !remove(i)))
-  // Prefer the lowest free slot, including same-cycle consumption/invalidation.
-  // With no free slot, every slot is valid and not being removed. Random maps
-  // into [0, entries), including non-power-of-two sizes; no slot-0 fallback.
-  // Advance only on an installed full-buffer replacement, with a fixed seed.
+  val free = VecInit(live.map(!_))
+  val duplicate = (0 until entries).map(i => live(i) && lines(i) === io.fill.bits).reduce(_ || _)
   val hasFree = free.asUInt.orR
   val replace = WireDefault(false.B)
   val random = LFSR(16, replace, seed = Some(BigInt(1)))
   val victimRandom = if (entries == 128) {
-    // Fold all 16 bits into seven using disjoint 7/7/2-bit pieces. Mix upper
-    // folded bits down as well to break the low-bit left-shift correlation.
-    // x ^ (x >> 3) is invertible on seven bits, preserving all 128 slots.
     val folded = random(6, 0) ^ random(13, 7) ^ random(15, 14).pad(7)
     folded ^ (folded >> 3)
   } else random
-  // All residents are clean;
-  // unique permission alone carries no writeback responsibility.
-  val target = Mux(hasFree, PriorityEncoderOH(free.asUInt),
-    Random.oneHot(entries, victimRandom) & replaceable.asUInt)
-  val install = io.fill.fire && target.orR && !duplicate && !fillKilled &&
-    !io.fill.bits.snoopedInvalidation
+  val target = Mux(hasFree, PriorityEncoderOH(free.asUInt), Random.oneHot(entries, victimRandom))
+  val install = io.fill.fire && !duplicate && !killed(io.fill.bits)
   replace := install && !hasFree
-  // Full-buffer replacement completes on this edge without eviction traffic.
   io.fill.ready := true.B
   io.dropped := io.fill.fire && !install
   for (i <- 0 until entries) {
     when(remove(i)) { valid(i) := false.B }
-    when(downgradingSnoop && snoopBlockPA === lines(i).blockPA && valid(i) && !remove(i)) {
-      lines(i).unique := false.B
-    }
     when(install && target(i)) { valid(i) := true.B; lines(i) := io.fill.bits }
   }
   io.occupancy := PopCount(valid)
-  XSPerfAccumulate("pfbuf_fill", install)
-  XSPerfAccumulate("pfbuf_drop", io.dropped)
-  XSPerfAccumulate("pfbuf_consume", PopCount(io.consume))
-  XSPerfAccumulate("pfbuf_snoop_invalidate", PopCount((0 until entries).map(i =>
-    valid(i) && invalidatingSnoop && snoopBlockPA === lines(i).blockPA)))
+  XSPerfAccumulate("pfhistory_insert", install)
+  XSPerfAccumulate("pfhistory_duplicate_or_clear", io.dropped)
+  XSPerfAccumulate("pfhistory_clear", PopCount((0 until entries).map(i => valid(i) && remove(i))))
+}
+
+/** Two lossy mailboxes per confirmation source, with per-slice RR arbitration.
+  * Every queued and arriving old confirmation observes all clears. No ready
+  * returns to a TSHR; overflow drops only history and counts each lost event.
+  */
+class L2PrefetchHistoryUpdates(val sources: Int, val clearPorts: Int)
+    (implicit val p: Parameters) extends Module with HasL2Params {
+  private val paWidth = paramL2.physicalAddrWidth - 6
+  val io = IO(new Bundle {
+    val in = Flipped(Vec(sources, Valid(UInt(paWidth.W))))
+    val clear = Flipped(Vec(clearPorts, Valid(UInt(paWidth.W))))
+    val out = Decoupled(UInt(paWidth.W))
+    val overflow = Output(UInt(log2Ceil(sources + 1).W))
+  })
+  def killed(pa: UInt): Bool = io.clear.map(c => c.valid && c.bits === pa).reduce(_ || _)
+  val valid = RegInit(VecInit(Seq.fill(sources)(VecInit(Seq.fill(2)(false.B)))))
+  val addr = Reg(Vec(sources, Vec(2, UInt(paWidth.W))))
+  val arb = Module(new RRArbiter(UInt(paWidth.W), sources))
+  val overflow = Wire(Vec(sources, Bool()))
+  for (s <- 0 until sources) {
+    val live = VecInit((0 until 2).map(i => valid(s)(i) && !killed(addr(s)(i))))
+    val head = PriorityEncoder(live.asUInt)
+    arb.io.in(s).valid := live.asUInt.orR
+    arb.io.in(s).bits := addr(s)(head)
+    val free = VecInit((0 until 2).map(i => !live(i) || (arb.io.in(s).fire && head === i.U)))
+    val target = PriorityEncoderOH(free.asUInt)
+    val incoming = io.in(s).valid && !killed(io.in(s).bits)
+    overflow(s) := incoming && !free.asUInt.orR
+    for (i <- 0 until 2) {
+      valid(s)(i) := live(i) && !(arb.io.in(s).fire && head === i.U)
+      when(incoming && target(i)) { valid(s)(i) := true.B; addr(s)(i) := io.in(s).bits }
+    }
+  }
+  io.out <> arb.io.out
+  io.overflow := PopCount(overflow)
+  XSPerfAccumulate("pfhistory_update_overflow", io.overflow)
+}
+
+/** Per-transaction invalidation marks, covering both the one-entry REQ RBE
+  * and a downstream refill awaiting actual Directory AND DS completion.
+  * A mark belongs to that transaction, never permanently to an address.
+  * Admission on a clear edge is a NEW transaction (clear precedes admission).
+  */
+class L2PrefetchHistoryTxn(val clearPorts: Int)(implicit val p: Parameters)
+    extends Module with HasL2Params {
+  private val paWidth = paramL2.physicalAddrWidth - 6
+  val io = IO(new Bundle {
+    val clear = Flipped(Vec(clearPorts, Valid(UInt(paWidth.W))))
+    val enter = Flipped(Valid(UInt(paWidth.W)))
+    val execute = Input(Bool())
+    val prefetch = Input(Bool())
+    val blockPA = Input(UInt(paWidth.W))
+    val satisfied = Input(Bool())
+    val dirAccept = Input(Bool())
+    val dataAccept = Input(Bool())
+    val dirDone = Input(Bool())
+    val dataDone = Input(Bool())
+    val lineValid = Input(Bool())
+    val cancel = Input(Bool())
+    val retire = Input(Bool())
+    val update = Output(Vec(2, Valid(UInt(paWidth.W))))
+  })
+  def killed(pa: UInt): Bool = io.clear.map(c => c.valid && c.bits === pa).reduce(_ || _)
+  val queuedPA = Reg(UInt(paWidth.W))
+  val queuedInvalid = RegInit(false.B)
+  when(killed(queuedPA)) { queuedInvalid := true.B }
+  when(io.enter.valid) { queuedPA := io.enter.bits; queuedInvalid := false.B }
+
+  val pending = RegInit(false.B)
+  val activePA = Reg(UInt(paWidth.W))
+  val activeInvalid = RegInit(false.B)
+  val dirAccepted = RegInit(false.B)
+  val dataAccepted = RegInit(false.B)
+  val oldKilled = activeInvalid || killed(activePA) || io.cancel
+  val installed = pending && !oldKilled && dirAccepted && dataAccepted &&
+    io.dirDone && io.dataDone && io.lineValid
+  io.update(0).valid := io.execute && io.prefetch && io.satisfied &&
+    !queuedInvalid && !killed(io.blockPA)
+  io.update(0).bits := io.blockPA
+  io.update(1).valid := installed
+  io.update(1).bits := activePA
+  when(pending) {
+    when(io.dirAccept) { dirAccepted := true.B }
+    when(io.dataAccept) { dataAccepted := true.B }
+    when(oldKilled) { activeInvalid := true.B }
+  }
+  when(installed || io.retire) { pending := false.B }
+  // Only an unsatisfied NEW prefetch starts a new downstream transaction.
+  // A subsequent hit/demand cannot overwrite the old refill's saved address.
+  when(io.execute && io.prefetch && !io.satisfied) {
+    pending := true.B
+    activePA := io.blockPA
+    activeInvalid := queuedInvalid || killed(io.blockPA) || io.cancel
+    dirAccepted := false.B
+    dataAccepted := false.B
+  }
 }

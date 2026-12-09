@@ -82,13 +82,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val tbuf_data0_valid = Input(Bool())
     val tbuf_data2_valid = Input(Bool())
 
-    val pfResult = Input(new L2PrefetchBuffer.Result)
-    val pfRefill = Output(Bool())
-    val pfConsume = Output(Bool())
-    val pfBypass = Output(Bool())
-    val pfBypassStart = Output(Bool())
-    val pfDepth = Output(UInt(2.W))
-    val pfStoreDone = Input(Bool())
+    val historySatisfied = Output(Bool())
+    val historyRemove = Valid(UInt((paramL2.physicalAddrWidth - 6).W))
 
     val toSA = Output(new L2SnoopAgent.PathToSnoopAgent)
     val fromSA = Input(new L2SnoopAgent.PathFromSnoopAgent)
@@ -221,30 +216,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val rxreq_stashunique = rxreq_opcode.is(CCHIOpcode.StashUnique)
 
   val rxreq_demand = rxreq.SrcID =/= io.consts.pfSrcID
-  // Keep the disabled circuit construction identical to the committed path.
-  // Even constant-folded hardware guards can change emitted CSE/naming.
-  val usePrefetchBuffer = paramL2.prefetchBufferEntries > 0
-  val pfBufferEnabled = usePrefetchBuffer.B
-  val pfHit = if (usePrefetchBuffer) {
-    pfBufferEnabled && io.pfResult.hit
-  } else false.B
-  val pfRefill = if (usePrefetchBuffer) {
-    rxreq_fire && rxreq_demand && !dirResult.hit && pfHit &&
-    (rxreq_readshared || rxreq_readonce)
-  } else false.B
-  // RU/MU discard the matching PF copy through pfConsume below and obtain
-  // exclusive permission through the normal Directory/downstream path, even
-  // when the PF copy advertises unique. Never transfer its data on this edge.
-  // Keep Directory miss visible to training. Only the data source changes.
-  io.pfRefill := pfRefill
-  io.pfConsume := rxreq_fire && rxreq_demand && pfHit
-  val pfRefillDone = if (usePrefetchBuffer) RegNext(pfRefill, false.B) else false.B
-  val pfRefillUnique = if (usePrefetchBuffer) RegEnable(io.pfResult.line.unique, pfRefill) else false.B
-  val pfBypassStart = if (usePrefetchBuffer) {
-    pfBufferEnabled && rxreq_fire && rxreq_stashshared &&
-    !rxreq_demand && !dirResult.hit && !pfHit
-  } else false.B
-  io.pfBypassStart := pfBypassStart
   // Old-directory demand reads, including Type-4 ReadOnce/Get equivalents.
   val demandRead = rxreq_fire && rxreq_demand &&
     (rxreq_readshared || rxreq_readunique || rxreq_readonce || rxreq_makeunique)
@@ -291,10 +262,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     // Ordinary release/writeback is not a scan. Probe-supplied data is allowed
     // only while completing one of these read/refill requests.
     val cdpRead = rxreq_readshared || rxreq_readunique || rxreq_makeunique
-    val scanSource = Mux(pfRefill, io.pfResult.line.pfSource, dirResult.pfSource)
+    val scanSource = dirResult.pfSource
     val cdpHitSource = Seq(L2PfSource.CDP, L2PfSource.SMS, L2PfSource.BOP, L2PfSource.PBOP)
       .map(s => scanSource === s.U).reduce(_ || _)
-    val cdpHit = rxreq_demand && (dirResult.hit || pfRefill) && cdpHitSource &&
+    val cdpHit = rxreq_demand && dirResult.hit && cdpHitSource &&
       (rxreq_readshared || rxreq_readunique) && rxreq.ExpCompData
     // Scan data-bearing read refills and HintAck-equivalent Stash refills,
     // including source zero. MakeUnique returns permission without line data.
@@ -306,7 +277,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     io.cdpStart.bits.eventType := Mux(cdpHit, L2CDPEvent.Hit.U, L2CDPEvent.Refill.U)
     io.cdpStart.bits.pfSource := Mux(cdpHit, scanSource,
       Mux(requestFromPrefetch, rxreqPfSource, L2PfSource.NoWhere.U))
-    io.cdpStart.bits.pfDepth := Mux(cdpHit, Mux(pfRefill, io.pfResult.line.pfDepth, dirResult.cdpPfDepth),
+    io.cdpStart.bits.pfDepth := Mux(cdpHit, dirResult.cdpPfDepth,
       Mux(requestFromPrefetch, L2PrefetchTxnID.depth(rxreq.TxnID), 0.U))
     // VPN/filter training includes ordinary demand hits as well as misses.
     // Preserve trainEnable and reqSource for the eventual CDP input filter.
@@ -339,10 +310,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   def satisfied(opcode: CCHIOpcode, state: UInt): (Bool, Bool) =
     satisfied(rxreq_opcode.is(opcode), state)
 
-  val (rxreq_satisfied_stashshared, rxreq_unsatisfied_stashshared) = if (usePrefetchBuffer) {
-    val (sat, unsat) = satisfied(CCHIOpcode.StashShared, MetaState.S)
-    (sat || (rxreq_stashshared && !rxreq_demand && pfHit), unsat && !(!rxreq_demand && pfHit))
-  } else satisfied(CCHIOpcode.StashShared, MetaState.S)
+  val (rxreq_satisfied_stashshared, rxreq_unsatisfied_stashshared) = satisfied(CCHIOpcode.StashShared, MetaState.S)
   val (rxreq_satisfied_stashunique, rxreq_unsatisfied_stashunique) = satisfied(CCHIOpcode.StashUnique, MetaState.US)
   val (rxreq_satisfied_readonce, rxreq_unsatisfied_readonce) = satisfied(CCHIOpcode.ReadOnce, MetaState.S)
   val (rxreq_satisfied_readshared, rxreq_unsatisfied_readshared) = satisfied(CCHIOpcode.ReadShared, MetaState.S)
@@ -386,11 +354,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // -- Private payload registers and enchantment signals
   val p_rxreq = Reg(new FlitREQStripped)
-  val p_pf_bypass = RegInit(false.B)
-  when(rxreq_fire) { p_pf_bypass := pfBypassStart }
-  when(io.tshr_dealloc) { p_pf_bypass := false.B }
-  io.pfBypass := p_pf_bypass
-  io.pfDepth := L2PrefetchTxnID.depth(p_rxreq.TxnID)
   val p_rxreq_prefetch_refill = RegInit(false.B)
   val p_rxreq_opcode = p_rxreq.Opcode
   val p_rxreq_stashshared       = p_rxreq_opcode === CCHIOpcode.StashShared.U
@@ -498,11 +461,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val w_s_unlock_ack = RegInit(false.B) // Waiting to schedule peer unlocking ack
 
   val w_s_repl = RegInit(false.B) // Waiting to schedule Directory Replacer Read
-  val w_pf_store = RegInit(false.B)
-  when(pfBypassStart) { w_pf_store := true.B }
-  when(io.pfStoreDone) { w_pf_store := false.B }
   val s_repl = RegInit(false.B) // Scheduling Directory Replacer Read
-
   val w_s_evict_up_evict = RegInit(false.B) // Waiting to schedule local eviction RXREQ EvictBack
   val s_evict_up_evict = RegInit(false.B) // Scheduling local eviction RXREQ EvictBack
 
@@ -531,24 +490,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- State enchantment signals
-  val active = if (usePrefetchBuffer) {
-    w_snpresp0 || w_snpresp2 || s_snpcompack ||
-               s_dn_txreq || w_dn_pcrdgrant ||
-               w_ds_resp ||
-               w_s_rd_dn_compack || s_rd_dn_compack || w_rd_dn_data0 || w_rd_dn_data2 || w_rd_dn_comp ||
-               w_rd_up_compack ||
-               w_s_rd_up_compdata0 || s_rd_up_compdata0 || w_s_rd_up_compdata2 || s_rd_up_compdata2 ||
-               w_s_rd_up_comp || s_rd_up_comp ||
-               w_unlock_dir || w_unlock_ds || w_s_unlock_ack ||
-               w_s_repl || s_repl || w_s_evict_up_evict || s_evict_up_evict ||
-               w_evict_s_dn_txreq ||
-               w_evict_dn_comp || w_evict_dn_compdbid ||
-               w_s_evict_dn_cbwrdata0 || w_s_evict_dn_cbwrdata2 ||
-               s_evict_dn_cbwrdata0 || s_evict_dn_cbwrdata2 ||
-               s_evict_dn_compack ||
-               w_s_evict_peer_unlock_dir || w_s_evict_peer_unlock_ds ||
-               w_evict_peer_commit_dir || w_pf_store
-  } else {
+  val active = {
     w_snpresp0 || w_snpresp2 || s_snpcompack ||
                s_dn_txreq || w_dn_pcrdgrant ||
                w_ds_resp ||
@@ -659,24 +601,16 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val issue_txreq_stashshared = rxreq_unsatisfied_stashshared
   val issue_txreq_stashunique = rxreq_unsatisfied_stashunique
-  val issue_txreq_readonce = if (usePrefetchBuffer) {
-    rxreq_unsatisfied_readonce && !pfRefill
-  } else {
+  val issue_txreq_readonce = {
     rxreq_unsatisfied_readonce
   }
-  val issue_txreq_readshared = if (usePrefetchBuffer) {
-    rxreq_unsatisfied_readshared && !pfRefill
-  } else {
+  val issue_txreq_readshared = {
     rxreq_unsatisfied_readshared
   }
-  val issue_txreq_readunique = if (usePrefetchBuffer) {
-    rxreq_unsatisfied_readunique && !pfRefill
-  } else {
+  val issue_txreq_readunique = {
     rxreq_unsatisfied_readunique
   }
-  val issue_txreq_makeunique = if (usePrefetchBuffer) {
-    rxreq_unsatisfied_makeunique && !pfRefill
-  } else {
+  val issue_txreq_makeunique = {
     rxreq_unsatisfied_makeunique
   }
 
@@ -787,7 +721,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                )
 
   val txreq_opcode = ParallelMux(Seq(
-    (p_rxreq_stashshared,     Mux(p_pf_bypass, CHI_ReadClean.U, CHI_ReadNotSharedDirty.U)),
+    (p_rxreq_stashshared,     CHI_ReadNotSharedDirty.U),
     (p_rxreq_stashunique,     stashunique_txreq_opcode),
     (p_rxreq_readnosnp,       CHI_ReadNoSnp.U),
     (p_rxreq_readonce,        readonce_txreq_opcode),
@@ -997,30 +931,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val dn_rxdat_datasepresp_first = dn_rxdat_datasepresp && w_rd_dn_data0 && w_rd_dn_data2
 
   val dn_rxrsp_comp = dn_rxrsp_opcode.is(CHI_Comp)
+  val rd_comp = dn_rxrsp_comp
   val dn_rxrsp_respsepdata = dn_rxrsp_opcode.is(CHI_RespSepData)
   val dn_rxrsp_compdbidresp = dn_rxrsp_opcode.is(CHI_CompDBIDResp)
 
-  // Local PF transfer drives the same refill decisions as returned read data,
-  // without arming downstream wait/CompAck state or synthesizing RX flits.
-  val rd_data_first = if (usePrefetchBuffer) {
-    dn_rxdat_compdata_first || dn_rxdat_datasepresp_first || pfRefillDone
-  } else false.B
-  val rd_comp = if (usePrefetchBuffer) {
-    dn_rxrsp_comp || (pfRefillDone && p_rxreq_makeunique)
-  } else dn_rxrsp_comp
-
   // Unsatisfied ReadShared/ReadUnique/StashShared/StashUnique
   // expects a downstream Comp or CompData / DataSepResp + RespSepData
-  val expect_dn_rd_comp_and_data = if (usePrefetchBuffer) {
-    !pfRefill && (rxreq_unsatisfied_readshared ||
-                                   rxreq_unsatisfied_readunique ||
-                                   rxreq_unsatisfied_stashshared ||
-                                   rxreq_unsatisfied_stashunique ||
-                                   // ReadOnce (Type 4: ICache / PTW). Miss also needs the downstream
-                                   // CompData wait flags, otherwise the TSHR deallocs as soon as the
-                                   // DnTXREQ fires and the returned data is dropped.
-                                   rxreq_unsatisfied_readonce)
-  } else {
+  val expect_dn_rd_comp_and_data = {
     rxreq_unsatisfied_readshared ||
                                    rxreq_unsatisfied_readunique ||
                                    rxreq_unsatisfied_stashshared ||
@@ -1032,9 +949,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
 
   // MakeUnique expects a dataless downstream Comp only (no data beats will follow)
-  val expect_dn_rd_comp_only = if (usePrefetchBuffer) {
-    rxreq_unsatisfied_makeunique && !pfRefill
-  } else {
+  val expect_dn_rd_comp_only = {
     rxreq_unsatisfied_makeunique
   }
 
@@ -1239,10 +1154,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                  rxreq_satisfied_readshared ||
                                  rxreq_satisfied_makeunique
 
-  val expect_up_rd_compack_unsat = if (usePrefetchBuffer) {
-    (p_rxreq_readunique || p_rxreq_readshared || p_rxreq_makeunique) &&
-                                   (rd_comp || rd_data_first)
-  } else {
+  val expect_up_rd_compack_unsat = {
     (p_rxreq_readunique || p_rxreq_readshared || p_rxreq_makeunique) &&
                                    (dn_rxrsp_comp || dn_rxdat_compdata_first || dn_rxdat_datasepresp_first)
   }
@@ -1275,15 +1187,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val dn_rxdat_datasepresp_first_UD_PD = dn_rxdat_datasepresp_first && io.DnRXDAT.bits.Resp.get === CHIFieldResp.DataSepResp_UD_PD.U
   val dn_rxdat_datasepresp_first_SC = dn_rxdat_datasepresp_first && io.DnRXDAT.bits.Resp.get === CHIFieldResp.DataSepResp_SC.U
 
-  val rd_data_UC = if (usePrefetchBuffer) {
-    dn_rxdat_compdata_first_UC || dn_rxdat_datasepresp_first_UC ||
-    (pfRefillDone && (pfRefillUnique || p_rxreq_readunique || p_rxreq_makeunique))
-  } else false.B
-  val rd_data_SC = if (usePrefetchBuffer) {
-    dn_rxdat_compdata_first_SC || dn_rxdat_datasepresp_first_SC ||
-    (pfRefillDone && !pfRefillUnique && !p_rxreq_readunique && !p_rxreq_makeunique)
-  } else false.B
-
   // - MakeUnique related meta/tag updates
   val meta_wr_state_makeunique_UU_sat = active && p_rxreq_makeunique &&
                                         sa_resp_decision &&
@@ -1311,14 +1214,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // 'Resp' not checked for this, because it was already constrained by CHI specification, and only goes to UU
   // with assertions provided
-  val meta_wr_state_readunique_UU_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readunique && /*(
-                                            dn_rxdat_compdata_first_UC ||
-                                            dn_rxdat_compdata_first_UD_PD ||
-                                            dn_rxdat_datasepresp_first_UC ||
-                                            dn_rxdat_datasepresp_first_UD_PD
-                                          ) && */ (rd_data_first || rd_comp)
-  } else {
+  val meta_wr_state_readunique_UU_unsat = {
     active && p_rxreq_readunique && /*(
                                             dn_rxdat_compdata_first_UC ||
                                             dn_rxdat_compdata_first_UD_PD ||
@@ -1356,14 +1252,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                         dirResult.state === MetaState.UU &&
                                         (configReadSharedDemotionFromUU || p_rxreq_peer_present)
 
-  val meta_wr_state_readshared_UU_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readshared && (
-                                            rd_data_UC ||
-                                            dn_rxdat_compdata_first_UD_PD ||
-                                            dn_rxdat_datasepresp_first_UC ||
-                                            dn_rxdat_datasepresp_first_UD_PD
-                                          ) && !configReadSharedDemotionFromUU
-  } else {
+  val meta_wr_state_readshared_UU_unsat = {
     active && p_rxreq_readshared && (
                                             dn_rxdat_compdata_first_UC ||
                                             dn_rxdat_compdata_first_UD_PD ||
@@ -1372,14 +1261,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                           ) && !configReadSharedDemotionFromUU
   }
 
-  val meta_wr_state_readshared_US_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readshared && (
-                                            rd_data_UC ||
-                                            dn_rxdat_compdata_first_UD_PD ||
-                                            dn_rxdat_datasepresp_first_UC ||
-                                            dn_rxdat_datasepresp_first_UD_PD
-                                          ) && configReadSharedDemotionFromUU
-  } else {
+  val meta_wr_state_readshared_US_unsat = {
     active && p_rxreq_readshared && (
                                             dn_rxdat_compdata_first_UC ||
                                             dn_rxdat_compdata_first_UD_PD ||
@@ -1388,12 +1270,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                           ) && configReadSharedDemotionFromUU
   }
 
-  val meta_wr_state_readshared_S_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readshared && (
-                                            rd_data_SC ||
-                                            dn_rxdat_datasepresp_first_SC
-                                         )
-  } else {
+  val meta_wr_state_readshared_S_unsat = {
     active && p_rxreq_readshared && (
                                             dn_rxdat_compdata_first_SC ||
                                             dn_rxdat_datasepresp_first_SC
@@ -1432,14 +1309,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                       dirResult.state === MetaState.UU &&
                                       (configReadSharedDemotionFromUU || p_rxreq_peer_present)
 
-  val meta_wr_state_readonce_UU_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readonce && (
-                                          rd_data_UC ||
-                                          dn_rxdat_compdata_first_UD_PD ||
-                                          dn_rxdat_datasepresp_first_UC ||
-                                          dn_rxdat_datasepresp_first_UD_PD
-                                        ) && !configReadSharedDemotionFromUU
-  } else {
+  val meta_wr_state_readonce_UU_unsat = {
     active && p_rxreq_readonce && (
                                           dn_rxdat_compdata_first_UC ||
                                           dn_rxdat_compdata_first_UD_PD ||
@@ -1448,14 +1318,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                         ) && !configReadSharedDemotionFromUU
   }
 
-  val meta_wr_state_readonce_US_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readonce && (
-                                          rd_data_UC ||
-                                          dn_rxdat_compdata_first_UD_PD ||
-                                          dn_rxdat_datasepresp_first_UC ||
-                                          dn_rxdat_datasepresp_first_UD_PD
-                                        ) && configReadSharedDemotionFromUU
-  } else {
+  val meta_wr_state_readonce_US_unsat = {
     active && p_rxreq_readonce && (
                                           dn_rxdat_compdata_first_UC ||
                                           dn_rxdat_compdata_first_UD_PD ||
@@ -1464,12 +1327,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                         ) && configReadSharedDemotionFromUU
   }
 
-  val meta_wr_state_readonce_S_unsat = if (usePrefetchBuffer) {
-    active && p_rxreq_readonce && (
-                                         rd_data_SC ||
-                                         dn_rxdat_datasepresp_first_SC
-                                       )
-  } else {
+  val meta_wr_state_readonce_S_unsat = {
     active && p_rxreq_readonce && (
                                          dn_rxdat_compdata_first_SC ||
                                          dn_rxdat_datasepresp_first_SC
@@ -1527,26 +1385,17 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                             dn_rxdat_datasepresp_first_SC
                                           )
 
-  val meta_wr_state_stashshared_UU = if (usePrefetchBuffer) {
-    meta_wr_state_stashshared_UU_unsat && !p_pf_bypass
-  } else {
+  val meta_wr_state_stashshared_UU = {
     meta_wr_state_stashshared_UU_unsat
   }
-  val meta_wr_state_stashshared_US = if (usePrefetchBuffer) {
-    meta_wr_state_stashshared_US_unsat && !p_pf_bypass
-  } else {
+  val meta_wr_state_stashshared_US = {
     meta_wr_state_stashshared_US_unsat
   }
-  val meta_wr_state_stashshared_S = if (usePrefetchBuffer) {
-    meta_wr_state_stashshared_S_unsat && !p_pf_bypass
-  } else {
+  val meta_wr_state_stashshared_S = {
     meta_wr_state_stashshared_S_unsat
   }
 
-  val meta_wr_dirty_stashshared_set = if (usePrefetchBuffer) {
-    active && p_rxreq_stashshared && !p_pf_bypass &&
-                                      (dn_rxdat_compdata_first_UD_PD || dn_rxdat_datasepresp_first_UD_PD)
-  } else {
+  val meta_wr_dirty_stashshared_set = {
     active && p_rxreq_stashshared &&
                                       (dn_rxdat_compdata_first_UD_PD || dn_rxdat_datasepresp_first_UD_PD)
   }
@@ -1829,11 +1678,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val sched_up_rd_comp_readunique_sat = rxreq_satisfied_readunique &&
                                         rxreq_client_present && !rxreq.ExpCompData
 
-  val sched_up_rd_comp_readunique_unsat = if (usePrefetchBuffer) {
-    p_rxreq_readunique &&
-                                          p_rxreq_client_present && !p_rxreq.ExpCompData &&
-                                          (rd_comp || rd_data_first)
-  } else {
+  val sched_up_rd_comp_readunique_unsat = {
     p_rxreq_readunique &&
                                           p_rxreq_client_present && !p_rxreq.ExpCompData &&
                                           (dn_rxrsp_comp || dn_rxdat_compdata_first || dn_rxdat_datasepresp_first)
@@ -1906,13 +1751,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                  sched_up_rd_compdata_sat_readshared ||
                                  sched_up_rd_compdata_sat_readonce
 
-  val sched_up_rd_compdata_unsat_readunique = if (usePrefetchBuffer) {
-    (rxreq_unsatisfied_readunique &&
-                                               rxreq.ExpCompData) ||
-                                              (p_rxreq_readunique &&
-                                               (!p_rxreq_client_present && !p_rxreq.ExpCompData) &&
-                                               (rd_comp || rd_data_first))
-  } else {
+  val sched_up_rd_compdata_unsat_readunique = {
     (rxreq_unsatisfied_readunique &&
                                                rxreq.ExpCompData) ||
                                               (p_rxreq_readunique &&
@@ -1992,16 +1831,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // -- Interactions with replacer and eviction through loop-back REQ
   val txreq_evictback_peer = io.UpTXEVB.fire
 
-  val expect_replace = if (usePrefetchBuffer) {
-    !dirResult.hit && !pfBypassStart &&
-    !(rxreq_stashshared && !rxreq_demand && pfHit) && (
-                           rxreq_readunique ||
-                           rxreq_readshared ||
-                           rxreq_readonce ||
-                           rxreq_makeunique ||
-                           rxreq_stashshared ||
-                           rxreq_stashunique)
-  } else {
+  val expect_replace = {
     !dirResult.hit && (
                            rxreq_readunique ||
                            rxreq_readshared ||
@@ -2011,12 +1841,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                            rxreq_stashunique)
   }
 
-  val allow_replace = if (usePrefetchBuffer) {
-    w_s_repl &&
-                      (!io.tshr_meta_modified || io.dir_wb_done) &&
-                      ((rd_comp || rd_data_first) ||
-                      (!w_rd_dn_comp && (!w_rd_dn_data0 || !w_rd_dn_data2)))
-  } else {
+  val allow_replace = {
     w_s_repl &&
                       (!io.tshr_meta_modified || io.dir_wb_done) &&
                       ((dn_rxrsp_comp || dn_rxdat_compdata_first || dn_rxdat_datasepresp_first) ||
@@ -2036,15 +1861,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (rxreq_fire) {
     p_prefill := expect_replace
     p_prefill_meta := 0.U.asTypeOf(p_prefill_meta)
-    if (usePrefetchBuffer) {
-      // ReadOnce moves the line into L2 without consuming its prefetch
-      // identity. Snapshot provenance before the PF slot is released; the
-      // later first RS/RU/MU hit keeps the existing train/useful/clear policy.
-      when(pfRefill && rxreq_readonce) {
-        p_prefill_meta.pfSource := io.pfResult.line.pfSource
-        p_prefill_meta.cdpPfDepth := io.pfResult.line.pfDepth
-      }
-    }
   }
 
   // If the replacer picked an INVALID way whose stale tag aliases this very request (the line
@@ -2290,11 +2106,14 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     L2PrefetchTxnID.decode(p_rxreq.TxnID), L2PfSource.NoWhere.U)
   io.bopPerf.activeDemand := active && p_rxreq.SrcID =/= io.consts.pfSrcID &&
     (p_rxreq_readshared || p_rxreq_readunique || p_rxreq_makeunique)
-  io.bopPerf.useful := (if (usePrefetchBuffer) {
-    prefetched_hit_consume || (pfRefill && (rxreq_readshared || rxreq_readunique || rxreq_makeunique))
-  } else prefetched_hit_consume)
+  io.bopPerf.useful := prefetched_hit_consume
   // Count redundant only at REQ execution, never at allocation/queue issue.
   io.bopPerf.redundant := rxreq_fire && requestFromPrefetch && rxreq_satisfied_stashshared
+  io.historySatisfied := io.bopPerf.redundant && dirResult.hit && dirResult.state =/= MetaState.I
+  // Actual valid -> I event already used by cdpEvict; never victim selection.
+  io.historyRemove.valid := meta_wr_state_evictback_I && io.tshr_meta_write_en.state &&
+    io.tshr_meta_write_meta.state === MetaState.I && dirResult.hit && dirResult.state =/= MetaState.I
+  io.historyRemove.bits := io.tshr_paddr >> 6
   // First downstream send only; RetryAck/PCrdGrant reissues are excluded.
   io.bopPerf.issuedDownstream := io.DnTXREQ.fire && io.bopPerf.activePrefetch && !p_txreq_reissue
   // Count the victim host's actual valid -> I local meta write. Never use the
@@ -2312,7 +2131,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   } else io.cdpEvict := 0.U.asTypeOf(io.cdpEvict)
 
   io.bopPerf.source := L2PfSource.NoWhere.U
-  when (io.bopPerf.useful) { io.bopPerf.source := Mux(pfRefill, io.pfResult.line.pfSource, dirResult.pfSource) }
+  when (io.bopPerf.useful) { io.bopPerf.source := dirResult.pfSource }
   when (io.bopPerf.redundant) { io.bopPerf.source := rxreqPfSource }
   when (io.bopPerf.issuedDownstream) { io.bopPerf.source := io.bopPerf.activePrefetchSource }
   when (io.bopPerf.uselessEvict) { io.bopPerf.source := dirResult.pfSource }
