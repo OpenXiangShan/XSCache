@@ -302,11 +302,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   private val pressureMode = utility.CBusyRuntimeConfig.mode(
     s"prefetchCBusyMode${cacheParams.hartId}", if (completers.nonEmpty) 2 else 0
   )
+  private val snStopEnable = Constantin.createRecord(s"snPrefetchPressureEnable${cacheParams.hartId}", initValue = true)
+  private val hermesCBusyGateEnable = Constantin.createRecord("hermesCBusyGateEnable", initValue = true)
+  private val ddrPressureEnable = snStopEnable && hermesCBusyGateEnable.orR
   private val pressurePredictor = Module(new utility.CBusyPredictor(math.max(1, completers.size)))
   utility.CBusyRuntimeConfig.connect(pressurePredictor.io.config, "bopCbusy", cacheParams.hartId.toString)
   pressurePredictor.io.samples := io.cbusySamples
   for (lane <- 0 until 2) {
-    pressurePredictor.io.samples(lane).valid := io.cbusySamples(lane).valid && pressureMode === 2.U
+    pressurePredictor.io.samples(lane).valid := io.cbusySamples(lane).valid &&
+      (pressureMode === 2.U || ddrPressureEnable)
   }
   if (completers.isEmpty) {
     assert(pressureMode =/= 2.U, "Predictive CBusy requires explicit completer node IDs")
@@ -316,49 +320,28 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     case (id, i) if cacheParams.snNodeIds.contains(id) => pressurePredictor.io.state(i)
   })
   private val snPressure = utility.CBusyPolicy.select(pressureMode, io.snCBusy, predictedSnPressure)
-  private val snEndpoints = cacheParams.snNodeIds.distinct
-  private val snHistory = Module(new utility.SnPrefetchPressure(math.max(1, snEndpoints.size)))
-  private val snStopEnable = Constantin.createRecord(s"snPrefetchPressureEnable${cacheParams.hartId}", initValue = true)
-  private val snWindowSamples = Constantin.createRecord(s"snPrefetchWindowSamples${cacheParams.hartId}", initValue = 16)
-  private val snHighPercent = Constantin.createRecord(s"snPrefetchHighPercent${cacheParams.hartId}", initValue = 50)
-  private val snLowPercent = Constantin.createRecord(s"snPrefetchLowPercent${cacheParams.hartId}", initValue = 25)
-  private val snIdleCycles = Constantin.createRecord(s"snPrefetchIdleCycles${cacheParams.hartId}", initValue = 1024)
-  assert(snWindowSamples >= 1.U && snWindowSamples <= 65535.U)
-  assert(snLowPercent < snHighPercent && snHighPercent <= 100.U)
-  assert(snIdleCycles <= "hffffffff".U)
-  snHistory.io.windowSamples := snWindowSamples(15, 0)
-  snHistory.io.highPercent := snHighPercent(6, 0)
-  snHistory.io.lowPercent := snLowPercent(6, 0)
-  snHistory.io.idleCycles := snIdleCycles(31, 0)
-  for (lane <- 0 until 2) {
-    val sample = io.cbusySamples(lane)
-    val snMatch = snEndpoints.map(id => sample.bits.endpoint === completers.indexOf(id).U)
-    snHistory.io.samples(lane).valid := sample.valid &&
-      (if (snMatch.nonEmpty) VecInit(snMatch).asUInt.orR else false.B)
-    snHistory.io.samples(lane).bits.endpoint := (if (snMatch.nonEmpty) OHToUInt(VecInit(snMatch)) else 0.U)
-    snHistory.io.samples(lane).bits.busy := sample.bits.busy
-  }
-  private val snPrefetchBlocked = snStopEnable && snHistory.io.blocked.asUInt.orR
-  private val snRetry = Module(new utility.SnPrefetchRetry)
-  private val snRetryCycles = Constantin.createRecord(s"snPrefetchRetryCycles${cacheParams.hartId}", initValue = 1024)
-  assert(snRetryCycles >= 1.U && snRetryCycles <= "hffffffff".U)
-  snRetry.io.interval := snRetryCycles(31, 0)
-  snRetry.io.blocked := snPrefetchBlocked
+  private val predictedHnPressure = utility.CBusyPolicy.max(completers.zipWithIndex.collect {
+    case (id, i) if cacheParams.hnNodeIds.contains(id) => pressurePredictor.io.state(i)
+  })
+  private val ddrPressure = Module(new utility.DdrPrefetchPressure(
+    math.max(1, completers.size), cacheParams.snNodeIds.distinct.map(completers.indexOf)
+  ))
+  ddrPressure.io.samples := io.cbusySamples
+  ddrPressure.io.hnLevel := predictedHnPressure
+  private val snPrefetchBlocked = ddrPressureEnable && ddrPressure.io.blocked
   l2ToL1PfCtrl.snPrefetchBlocked := snPrefetchBlocked
-  l2ToL1PfCtrl.snPrefetchRetry := snRetry.io.generateAllowed && snRetry.io.source =/= 2.U
-  l2ToL1PfCtrl.snPrefetchRetryStream := snRetry.io.source === 1.U
-  l2ToL1PfCtrl.snPrefetchRetryEpoch := snRetry.io.epoch
+  // High SN samples or HN level three must never be bypassed by a retry token.
+  l2ToL1PfCtrl.snPrefetchRetry := false.B
+  l2ToL1PfCtrl.snPrefetchRetryStream := false.B
+  l2ToL1PfCtrl.snPrefetchRetryEpoch := false.B
   private val snBlockedPrev = RegNext(snPrefetchBlocked, false.B)
-  XSPerfAccumulate("sn_prefetch_high_samples", PopCount(snHistory.io.samples.map(s =>
-    s.valid && (s.bits.busy(2) || s.bits.busy(1, 0) >= 2.U))))
-  XSPerfAccumulate("sn_prefetch_low_samples", PopCount(snHistory.io.samples.map(s =>
-    s.valid && !s.bits.busy(2) && s.bits.busy(1, 0) < 2.U)))
+  XSPerfAccumulate("sn_prefetch_high_samples", ddrPressure.io.highSamples)
+  XSPerfAccumulate("sn_prefetch_low_samples", ddrPressure.io.lowSamples)
   XSPerfAccumulate("sn_prefetch_blocked_cycles", snPrefetchBlocked)
   XSPerfAccumulate("sn_prefetch_stop_events", snPrefetchBlocked && !snBlockedPrev)
   XSPerfAccumulate("sn_prefetch_resume_events", !snPrefetchBlocked && snBlockedPrev)
-  XSPerfAccumulate("sn_prefetch_windows", PopCount(snHistory.io.windowDone))
-  XSPerfAccumulate("sn_prefetch_retry_sent", snPrefetchBlocked && snRetry.io.sent)
-  XSPerfAccumulate("sn_prefetch_retry_generated", snPrefetchBlocked && snRetry.io.generated)
+  XSPerfAccumulate("ddr_prefetch_sn_high_cycles", ddrPressureEnable && ddrPressure.io.snBlocked)
+  XSPerfAccumulate("ddr_prefetch_hn_high_cycles", ddrPressureEnable && ddrPressure.io.hnBlocked)
   val bankFarOff = RegInit(VecInit(Seq.fill(banks)(false.B)))
   val snFarOff = RegInit(false.B)
   for (i <- 0 until banks) {
@@ -367,7 +350,11 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     bankFarOff(i) := pressure >= 2.U
   }
   snFarOff := snPressure >= 2.U
-  val pftFarOff = VecInit(bankFarOff.map(_ || snFarOff))
+  private val ordinaryCBusyGateEnable = Constantin.createRecord(
+    s"l2PrefetchCBusyGateEnable${cacheParams.hartId}", initValue = false
+  )
+  private val stashFarOff = VecInit(bankFarOff.map(_ || snFarOff))
+  val pftFarOff = VecInit(stashFarOff.map(off => ordinaryCBusyGateEnable && off))
   l2ToL1PfCtrl.streamDegree := streamDegree
   l2ToL1PfCtrl.strideDegree := strideDegree
   l2ToL1PfCtrl.bertiDegree := bertiDegree
@@ -422,7 +409,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   val l2Hard = l2HardCnt >= 2.U
   stashPrefetcher.io.recv := io.l3_recv
-  stashPrefetcher.io.allow := VecInit(pftFarOff.map(off =>
+  stashPrefetcher.io.allow := VecInit(stashFarOff.map(off =>
     (!stashCBusyGateEnable || !off) && (!stashTxreqGateEnable || !l2Hard)))
   XSPerfAccumulate("pftq_l2hard", l2Hard)
   io.stash_txreq <> stashPrefetcher.io.txreq
@@ -507,12 +494,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     s"hermesL2Enable${cacheParams.hartId}", initValue = 0
   )
   val hermesDemandQ = Module(new Queue(new PrefetchReq, entries = 4))
-  val hermesDemandAttempt = Module(new utility.SnPrefetchAttempt)
-  hermesDemandAttempt.io.blocked := snPrefetchBlocked
-  hermesDemandAttempt.io.grant := snRetry.io.generateAllowed && snRetry.io.source === 2.U
-  hermesDemandAttempt.io.epoch := snRetry.io.epoch
-  hermesDemandAttempt.io.accepted := hermesDemandQ.io.enq.fire
-  val hermesDemandMiss = hermesL2Enable.orR && hermesDemandAttempt.io.allow && train.valid &&
+  // Demand observation copies remain trainable while speculative DDR is stopped.
+  val hermesDemandMiss = hermesL2Enable.orR && train.valid &&
     MemReqSource.isCPUReq(train.bits.reqsource) && !train.bits.hit
   hermesDemandQ.io.enq.valid := hermesDemandMiss
   hermesDemandQ.io.enq.bits := 0.U.asTypeOf(new PrefetchReq)
@@ -641,10 +624,6 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val reqsBits = reqs.map(_.map(_.bits).getOrElse(0.U.asTypeOf(new PrefetchReq)))
   val hermesReqsBits = Wire(Vec(SRC_NUM, new PrefetchReq))
   hermesReqsBits := VecInit(reqsBits)
-  val hermesIssueAttempt = Module(new utility.SnPrefetchAttempt)
-  hermesIssueAttempt.io.blocked := snPrefetchBlocked
-  hermesIssueAttempt.io.grant := snRetry.io.sendAllowed && hermesDemandQ.io.deq.valid
-  hermesIssueAttempt.io.epoch := snRetry.io.epoch
   val hermesL2 = Module(new HermesL2Filter(SRC_NUM))
   hermesL2.io.enable := hermesL2Enable.orR
   val demandHermesCandidate = VecInit(reqsValid.zip(hermesReqsBits).map { case (valid, req) =>
@@ -657,14 +636,11 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   hermesL2.io.candidateBypass := VecInit(hermesReqsBits.map(_.hermesBypass))
   hermesL2.io.feedback := pfFeedbackVec
   for (i <- 0 until SRC_NUM) {
-    val retryDemand = (i == rcv_idx).B && receiverArb.io.chosen === 1.U
-    hermesReqsBits(i).hermes := hermesL2.io.hermes(i) &&
-      (!snPrefetchBlocked || (hermesIssueAttempt.io.allow && retryDemand))
+    hermesReqsBits(i).hermes := hermesL2.io.hermes(i) && !snPrefetchBlocked
   }
   val hermesReqQ = Module(new Queue(new PrefetchReq, entries = 8))
   val hermesReqGate = Module(new DecoupledBusyGate(new PrefetchReq))
-  val hermesCBusyGateEnable = Constantin.createRecord("hermesCBusyGateEnable", initValue = true)
-  hermesReqGate.io.busy := hermesCBusyGateEnable.orR && snPrefetchBlocked && !snRetry.io.sendAllowed
+  hermesReqGate.io.busy := snPrefetchBlocked
   val hermesReqVec = VecInit(reqsValid.zip(hermesReqsBits).map { case (valid, req) => valid && req.hermes })
   val hermesReqOH = PriorityEncoderOH(hermesReqVec.asUInt)
   val hermesArb = Module(new RRArbiter(new PrefetchReq, 2))
@@ -682,17 +658,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   hermesReqQ.io.enq <> hermesArb.io.out
   hermesReqGate.io.in <> hermesReqQ.io.deq
   io.hermesReq <> hermesReqGate.io.out
-  hermesIssueAttempt.io.accepted := hermesArb.io.in(1).fire
-  snRetry.io.pending := hermesReqQ.io.deq.valid || hermesDemandQ.io.deq.valid ||
-    io.l1Hermes.valid || pfCtrlFromCore.snPrefetchRetryPending
-  snRetry.io.generated := pfCtrlFromCore.snPrefetchRetryGenerated ||
-    (snPrefetchBlocked && hermesDemandQ.io.enq.fire)
-  snRetry.io.presented := io.hermesReq.valid
-  snRetry.io.sent := io.hermesReq.fire
   val hermesCandidateFire = VecInit((0 until SRC_NUM).map { j =>
     hermesReqOH(j) && hermesArb.io.in(1).fire
   })
-  hermesL2.io.candidateFire := hermesCandidateFire
   XSPerfAccumulate("hermes_l2_candidate_fire", PopCount(hermesCandidateFire))
   XSPerfAccumulate("hermes_l1_req_received", io.l1Hermes.fire)
   XSPerfAccumulate("hermes_l2_req_enqueued", hermesArb.io.in(1).fire)
@@ -764,6 +732,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
 
   val reqsFire = reqs.map(_.map(_.fire).getOrElse(false.B))
+  // Consumed negative predictions need outcome metadata even without DDR issue.
+  hermesL2.io.candidateFire := VecInit(reqsFire)
 
   // Per-engine lifecycle at the prefetch arbitration boundary. `dropProxy`
   // means the engine presented a request but lost this cycle's selection; the
