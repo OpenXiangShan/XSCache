@@ -79,7 +79,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* transfer SinkA Put data to the allocated MSHR */
     val sinkAPutResp_s3 = Flipped(ValidIO(new DSBlock))
     val putBufWrite = ValidIO(new MSHRBufWrite)
-    val putRelease = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W))
+    val putRelease = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W))
     val putBufResp_s3 = Flipped(ValidIO(new DSBlock))
 
     /* get ReleaseBuffer and RefillBuffer read result */
@@ -180,7 +180,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val req_acquire_s3            = sinkA_req_s3 && (req_s3.opcode === AcquireBlock || req_s3.opcode === AcquirePerm)
   val req_acquireBlock_s3       = sinkA_req_s3 && req_s3.opcode === AcquireBlock
   val req_prefetch_s3           = sinkA_req_s3 && req_s3.opcode === Hint
-  val req_put_s3                = cacheParams.enableStreamStore.B && sinkA_req_s3 && req_s3.opcode === PutFullData
+  val req_put_s3                = cacheParams.enableStoreOffload.B && sinkA_req_s3 && req_s3.opcode === PutFullData
   val req_get_s3                = sinkA_req_s3 && req_s3.opcode === Get
   val req_cbo_clean_s3          = sinkA_req_s3 && req_s3.opcode === CBOClean
   val req_cbo_flush_s3          = sinkA_req_s3 && req_s3.opcode === CBOFlush && !cmoHitInvalid
@@ -243,9 +243,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val dataError_s3              = meta_s3.dataErr
   val l2Error_s3                = io.dirResp_s3.error
 
-  val mshr_put_s3 = cacheParams.enableStreamStore.B && mshr_req_s3 && req_s3.putCommit
+  val mshr_put_s3 = cacheParams.enableStoreOffload.B && mshr_req_s3 && req_s3.putCommit
   // TL AccessAck shares its numeric opcode with the unused TL field on CHI tasks.
-  val mshr_putAckOnly_s3 = cacheParams.enableStreamStore.B && mshr_req_s3 && req_s3.fromA &&
+  val mshr_putAckOnly_s3 = cacheParams.enableStoreOffload.B && mshr_req_s3 && req_s3.fromA &&
     !req_s3.txChannel.orR && req_s3.opcode === AccessAck && !req_s3.putCommit
   val mshr_refill_s3 = mshr_put_s3 || mshr_accessackdata_s3 || mshr_hintack_s3 || mshr_grant_s3 // needs refill to L2 DS
   val replResp_valid_hold = io.replResp.bits.validHold
@@ -255,10 +255,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
-  // TODO: handle STREAM Put input, directory and data errors.
+  // TODO: handle Store Offload Put input, directory and data errors.
   when(task_s3.valid && req_put_s3) {
     assert(!req_s3.corrupt && !tagError_s3 && !dataError_s3,
-      "STREAM Put directory/data error handling is not implemented")
+      "Store Offload Put directory/data error handling is not implemented")
   }
 
   val putToLLC_s3 = req_put_s3 && req_s3.preferLLC && !dirResult_s3.hit
@@ -1130,11 +1130,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   arb(txrsp, io.toTXRSP, Some("toTXRSP"))
   arb(txdat, io.toTXDAT, Some("toTXDAT"))
 
-  // TODO: recover STREAM Put transactions when a target/victim DS read fails.
-  when(cacheParams.enableStreamStore.B && task_s5.valid && ren_s5 &&
+  // TODO: recover Store Offload Put transactions when a target/victim DS read fails.
+  when(cacheParams.enableStoreOffload.B && task_s5.valid && ren_s5 &&
     (task_s5.bits.putCommit || task_s5.bits.usePutData ||
       !task_s5.bits.mshrTask && task_s5.bits.fromA && task_s5.bits.opcode === PutFullData)) {
-    assert(!io.toDS.error_s5, "STREAM Put DataStorage error handling is not implemented")
+    assert(!io.toDS.error_s5, "Store Offload Put DataStorage error handling is not implemented")
   }
 
   io.error.valid := task_s5.valid
