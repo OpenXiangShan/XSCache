@@ -112,6 +112,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val repl_lock_way = Output(UInt(wayBits.W))
     val repl_lock_conflict = Input(Bool())
     val repl_lock_release = Output(Bool())
+    val dir_repl_lock_release = Input(Bool())
 
     val dir_wb_locked = Output(Bool())
     val dir_wb_cancel = Output(Bool())
@@ -1335,12 +1336,17 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val hit_lock_response = w_hit_lock_release && hit_lock_allocating_response
 
+  // Raw acceptance commits metadata, but only an acceptance carrying the
+  // requested replacement-lock release may retire s_hit_lock_release.
+  val dir_wb_accept_qualified = io.dir_wb_accept &&
+    (!s_hit_lock_release || io.dir_repl_lock_release)
+
   when (hit_lock_response) {
     w_hit_lock_release := false.B
     s_hit_lock_release := true.B
   }
 
-  when (io.dir_wb_accept && s_hit_lock_release) {
+  when (dir_wb_accept_qualified && s_hit_lock_release) {
     w_hit_lock_release := false.B
     s_hit_lock_release := false.B
   }
