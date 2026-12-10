@@ -869,6 +869,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       mp_grant.indices := merge_task.indices
       mp_grant.sdbpSource := merge_task.sdbpSource
     }
+    mp_grant.mergedHint.valid := mergeA && merge_task.sdbpSource === SDBPSource.Demand &&
+      req_prefetch && req.pcValid && req.sdbpSource =/= SDBPSource.Other && req.sdbpSource =/= SDBPSource.Demand
+    mp_grant.mergedHint.bits.indices := req.indices
+    mp_grant.mergedHint.bits.source := req.sdbpSource
 
     mp_grant
   }

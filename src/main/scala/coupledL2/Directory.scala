@@ -142,7 +142,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     val replWayOH = Output(UInt(cacheParams.ways.W))
     val cmoHitInvalid = Output(Bool())
     val retryFastFwd = Output(Bool())
-    val sdbpCommit = Flipped(Valid(new SDBPCommit(cacheParams.sets, cacheParams.ways)))
+    val sdbpCommit = Flipped(Valid(new SDBPCommit(cacheParams.sets, cacheParams.ways, cacheParams.sdbp)))
     val l1ICopy = Input(UInt(cacheParams.ways.W))
     val candidateTags = Output(Vec(cacheParams.ways, UInt(tagBits.W)))
     val candidateSet = Output(UInt(setBits.W))
@@ -193,6 +193,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     assert(!predictor.io.samplerWrite || !io.read.ready,
       "Sampler write is not covered by Directory read exclusion")
     XSPerfAccumulate("sdbp_live_training", predictor.io.liveTraining)
+    XSPerfAccumulate("sdbp_merge_hint_live_training", predictor.io.mergedHintLiveTraining)
     XSPerfAccumulate("sdbp_dead_training", predictor.io.deadTraining)
     XSPerfAccumulate("sdbp_sampler_write", predictor.io.samplerWrite)
   }

@@ -131,6 +131,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   // for merged MSHR tasks(Acquire & late Prefetch)
   val mergeA = Bool()
   val aMergeTask = new MergeTaskBundle()
+  val mergedHint = Valid(new SDBPPredictorAccess(cacheParams.sdbp.predictorEntries))
 
   // Used for get data from ReleaseBuf when snoop hit with same PA 
   val snpHitRelease = Bool()

@@ -6,12 +6,10 @@ import chisel3._
 import chisel3.util._
 
 class SCArrayIO(params: SDBPParams) extends Bundle {
-  val query = Flipped(Valid(new Bundle {
-    val indices = Vec(3, UInt(log2Ceil(params.predictorEntries).W))
-    val source = SDBPSource()
-  }))
+  val query = Flipped(Valid(new SDBPPredictorAccess(params.predictorEntries)))
   val response = Valid(Vec(3, UInt(2.W)))
   val training = Flipped(Valid(new SDBPTraining(params.predictorEntries)))
+  val mergedHintLive = Flipped(Valid(new SDBPPredictorAccess(params.predictorEntries)))
 }
 
 /** Register predictor. An s1 query snapshots counters before that cycle's s3 training. */
@@ -28,13 +26,21 @@ class SCArray(params: SDBPParams) extends Module {
     })
     io.response.bits(table) := RegEnable(snapshot, io.query.valid)
     for ((source, bank) <- sources.zip(counters)) {
-      when(io.training.valid && io.training.bits.source === source) {
-        val index = io.training.bits.indices(table)
-        // Read the old signature's current counter independently of the prediction snapshot.
-        bank(table)(index) := SDBPHash.train(bank(table)(index), io.training.bits.dead, table)
+      val train = io.training.valid && io.training.bits.source === source
+      val index = io.training.bits.indices(table)
+      val trained = SDBPHash.train(bank(table)(index), io.training.bits.dead, table)
+      when(train) {
+        bank(table)(index) := trained
+      }
+      when(io.mergedHintLive.valid && io.mergedHintLive.bits.source === source) {
+        val hintIndex = io.mergedHintLive.bits.indices(table)
+        // On a collision, apply the sampler update before the merged Hint's live feedback.
+        val previous = Mux(train && index === hintIndex, trained, bank(table)(hintIndex))
+        bank(table)(hintIndex) := SDBPHash.train(previous, false.B, table)
       }
     }
   }
   assert(!io.query.valid || sources.map(_ === io.query.bits.source).reduce(_ || _))
   assert(!io.training.valid || sources.map(_ === io.training.bits.source).reduce(_ || _))
+  assert(!io.mergedHintLive.valid || sources.map(_ === io.mergedHintLive.bits.source).reduce(_ || _))
 }

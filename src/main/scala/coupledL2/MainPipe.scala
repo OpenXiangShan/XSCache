@@ -99,7 +99,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     /* write dir, including reset dir */
     val metaWReq = ValidIO(new MetaWrite)
     val tagWReq = ValidIO(new TagWrite)
-    val sdbpCommit = Valid(new SDBPCommit(cacheParams.sets, cacheParams.ways))
+    val sdbpCommit = Valid(new SDBPCommit(cacheParams.sets, cacheParams.ways, cacheParams.sdbp))
 
     /* read DS and write data into ReleaseBuf when the task needs to replace */
     val releaseBufWrite = ValidIO(new MSHRBufWrite())
@@ -617,6 +617,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.sdbpCommit.bits.way := Mux(io.tagWReq.valid, OHToUInt(io.tagWReq.bits.wayOH), dirResult_s3.way)
   io.sdbpCommit.bits.refill := io.tagWReq.valid
   io.sdbpCommit.bits.hintHit := req_prefetch_s3 && dirResult_s3.hit
+  io.sdbpCommit.bits.mergedHint.valid := io.sdbpCommit.valid && io.tagWReq.valid && req_s3.mergedHint.valid
+  io.sdbpCommit.bits.mergedHint.bits := req_s3.mergedHint.bits
 
   sink_resp_s3_b_metaWen := metaW_valid_s3_b
   sink_resp_s3_b_meta := metaW_s3_b

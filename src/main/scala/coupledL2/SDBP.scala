@@ -88,10 +88,13 @@ object SDBPSource extends ChiselEnum {
   }
 }
 
-class SDBPTraining(entries: Int) extends Bundle {
+class SDBPPredictorAccess(entries: Int) extends Bundle {
   val indices = Vec(3, UInt(log2Ceil(entries).W))
-  val dead = Bool()
   val source = SDBPSource()
+}
+
+class SDBPTraining(entries: Int) extends SDBPPredictorAccess(entries) {
+  val dead = Bool()
 }
 
 class SDBPSamplerEntry extends Bundle {
@@ -187,18 +190,19 @@ class SDBPRead(localSets: Int, params: SDBPParams) extends Bundle {
   val indices = Vec(3, UInt(log2Ceil(params.predictorEntries).W))
 }
 
-class SDBPCommit(localSets: Int, l2Ways: Int) extends Bundle {
+class SDBPCommit(localSets: Int, l2Ways: Int, params: SDBPParams) extends Bundle {
   val set = UInt(log2Ceil(localSets).W)
   val way = UInt(log2Ceil(l2Ways).W)
   val refill = Bool()
   val hintHit = Bool()
+  val mergedHint = Valid(new SDBPPredictorAccess(params.predictorEntries))
 }
 
 /** s3 commits are produced by MainPipe only for real tag hits/installations. */
 class SDBP(localSets: Int, l2Ways: Int, params: SDBPParams) extends Module {
   val io = IO(new Bundle {
     val read = Flipped(Valid(new SDBPRead(localSets, params)))
-    val commit = Flipped(Valid(new SDBPCommit(localSets, l2Ways)))
+    val commit = Flipped(Valid(new SDBPCommit(localSets, l2Ways, params)))
     val deadWrite = Valid(new Bundle {
       val set = UInt(log2Ceil(localSets).W)
       val way = UInt(log2Ceil(l2Ways).W)
@@ -206,6 +210,7 @@ class SDBP(localSets: Int, l2Ways: Int, params: SDBPParams) extends Module {
     })
     val samplerWrite = Output(Bool())
     val liveTraining = Output(Bool())
+    val mergedHintLiveTraining = Output(Bool())
     val deadTraining = Output(Bool())
   })
   val sampler = Module(new SDBPSampler(localSets, l2Ways, params))
@@ -233,6 +238,10 @@ class SDBP(localSets: Int, l2Ways: Int, params: SDBPParams) extends Module {
   sampler.io.commit.bits.dead := dead
   sampler.io.commit.bits.hintHit := io.commit.bits.hintHit
   predictor.io.training := sampler.io.training
+  val mergedHint = io.commit.bits.mergedHint
+  predictor.io.mergedHintLive.valid := io.commit.valid && io.commit.bits.refill && mergedHint.valid &&
+    SDBPHash.sampled(io.commit.bits.set, localSets, params.samplerSets)
+  predictor.io.mergedHintLive.bits := mergedHint.bits
   io.deadWrite.valid := io.commit.valid &&
     (io.commit.bits.refill || predictionValid_s3 || metadata_s3.source === SDBPSource.Demand)
   io.deadWrite.bits.set := io.commit.bits.set
@@ -240,6 +249,7 @@ class SDBP(localSets: Int, l2Ways: Int, params: SDBPParams) extends Module {
   io.deadWrite.bits.dead := dead
   io.samplerWrite := sampler.io.writeEnable
   io.liveTraining := sampler.io.training.valid && !sampler.io.training.bits.dead
+  io.mergedHintLiveTraining := predictor.io.mergedHintLive.valid
   io.deadTraining := sampler.io.training.valid && sampler.io.training.bits.dead
   assert(!io.commit.valid || read_s3, "SDBP commit without matching s1 lookup")
   when(io.commit.valid) { assert(io.commit.bits.set === metadata_s3.set) }
