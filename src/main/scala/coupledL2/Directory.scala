@@ -130,13 +130,13 @@ class PrefetchDbEntry(implicit p: Parameters) extends L2Bundle {
 }
 
 
-private[coupledL2] class SetBankDrripPolicy extends Bundle {
+class SetBankDrripPolicy extends Bundle {
   val useBrrip = Input(Bool())
   val leaderMiss = ValidIO(Bool())
 }
 
 class Directory(implicit p: Parameters) extends L2Module {
-  private[coupledL2] val drrip = Option.when(setBankId.isDefined && cacheParams.replacement == "drrip")(
+  val drrip = Option.when(setBankId.isDefined && cacheParams.replacement == "drrip")(
     IO(new SetBankDrripPolicy))
 
   val io = IO(new Bundle() {
