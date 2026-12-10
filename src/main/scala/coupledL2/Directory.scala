@@ -166,7 +166,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val sets = cacheParams.sets
   val ways = cacheParams.ways
   val setBankCount = if (setBankId.isDefined) 1 else p(L2ParamKey).dirSetSplit
-  private val setBankBits = log2Ceil(setBankCount)
+  val setBankBits = log2Ceil(setBankCount)
   val readRow = arrayRow(io.read.bits.set)
   val tagWriteRow = arrayRow(io.tagWReq.bits.set)
   val metaWriteRow = arrayRow(io.metaWReq.bits.set)
