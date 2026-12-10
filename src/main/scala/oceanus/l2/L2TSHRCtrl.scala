@@ -138,6 +138,20 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     }
   }
 
+  private def outputPipeline[T <: Bundle](
+    input: DecoupledIO[T], output: DecoupledIO[T], mode: String, name: String
+  ): Unit = {
+    if (mode == "direct") {
+      output <> input
+    } else {
+      val entries = if (mode == "skid_half") 1 else 2
+      val queue = Module(new Queue(chiselTypeOf(input.bits), entries = entries, pipe = false, flow = false))
+      queue.suggestName(name)
+      queue.io.enq <> input
+      output <> queue.io.deq
+    }
+  }
+
   val dnRxSnpEntry = entryPipeline(
     io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
   val upRxReqEntry = entryPipeline(
@@ -305,14 +319,20 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
   }
   withReset(resetBranch("dn_txreq_reset")) {
-    fastArb(tshrs.map(_.io.DnTXREQ), io.DnTXREQ, Some("TSHRsToDnTXREQ"))
+    val arbOutput = Wire(Decoupled(new CHIBundleREQ))
+    fastArb(tshrs.map(_.io.DnTXREQ), arbOutput, Some("TSHRsToDnTXREQ"))
+    outputPipeline(arbOutput, io.DnTXREQ, paramL2.dnTxReqOutputMode, "dn_txreq_output_queue")
   }
   withReset(resetBranch("dn_txrsp_reset")) {
-    hierarchicalFastArb(tshrs.map(_.io.DnTXRSP), io.DnTXRSP, Some("TSHRsToDnTXRSP"),
+    val arbOutput = Wire(Decoupled(new CHIBundleRSP))
+    hierarchicalFastArb(tshrs.map(_.io.DnTXRSP), arbOutput, Some("TSHRsToDnTXRSP"),
       groupSize = 8, rotateOnBlock = false)
+    outputPipeline(arbOutput, io.DnTXRSP, paramL2.dnTxRspOutputMode, "dn_txrsp_output_queue")
   }
   withReset(resetBranch("dn_txdat_reset")) {
-    fastArb(tshrs.map(_.io.DnTXDAT), io.DnTXDAT, Some("TSHRsToDnTXDAT"))
+    val arbOutput = Wire(Decoupled(new CHIBundleDAT))
+    fastArb(tshrs.map(_.io.DnTXDAT), arbOutput, Some("TSHRsToDnTXDAT"))
+    outputPipeline(arbOutput, io.DnTXDAT, paramL2.dnTxDatOutputMode, "dn_txdat_output_queue")
   }
   // ----------------------------------------------------------------
 

@@ -60,6 +60,14 @@ import utility.Code
   * retains the queue ready path for full-queue replacement; SKID cuts it and
   * can absorb two entries before applying backpressure.
   *
+  * dnTxReqOutputMode, dnTxRspOutputMode and dnTxDatOutputMode independently
+  * select DIRECT, one-entry SKID_HALF, or two-entry SKID routing after each
+  * downstream TX arbiter. All default to SKID. Both SKID modes add one initial
+  * downstream issue cycle without flow-through and cut external ready from the
+  * arbiter and TSHR handshake consumers. SKID_HALF cannot replace a full entry
+  * on dequeue and therefore introduces an output bubble after a full drain;
+  * SKID supports one transfer per cycle after its initial fill.
+  *
   * bypassResetGen defaults false: L2Top uses utility.ResetGen for asynchronous
   * assertion and synchronous release. The reset tree uses registered
   * asynchronous branches with bounded-fanout trunks. Enabling bypass preserves
@@ -95,6 +103,9 @@ case class L2Params(
     dnRxSnpInputMode: String = "skid",
     upRxReqInputMode: String = "skid",
     upRxEvtInputMode: String = "skid",
+    dnTxReqOutputMode: String = "skid",
+    dnTxRspOutputMode: String = "skid",
+    dnTxDatOutputMode: String = "skid",
     bypassResetGen: Boolean = false,
     resetInputPipelineStages: Int = 1,
     resetTreeTshrGroupSize: Int = 1,
@@ -111,6 +122,9 @@ case class L2Params(
     Seq(dnRxSnpInputMode, upRxReqInputMode, upRxEvtInputMode).foreach(mode =>
       require(Seq("direct", "pipe", "skid").contains(mode),
         s"Entry input mode must be direct, pipe, or skid: $mode"))
+    Seq(dnTxReqOutputMode, dnTxRspOutputMode, dnTxDatOutputMode).foreach(mode =>
+      require(Seq("direct", "skid_half", "skid").contains(mode),
+        s"Downstream TX output mode must be direct, skid_half, or skid: $mode"))
     require(Seq("dirrel-high", "rr", "dirrel-low").contains(dirRelArbitration),
       s"DirRel arbitration must be dirrel-high, rr, or dirrel-low: $dirRelArbitration")
     require(!dirRelSingleCycle || (drripUseSRAM && !originUseSRAM),
