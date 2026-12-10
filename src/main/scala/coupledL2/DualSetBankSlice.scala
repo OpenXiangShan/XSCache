@@ -6,7 +6,7 @@ import freechips.rocketchip.tilelink.TLMessages.{Grant, GrantData}
 import org.chipsalliance.cde.config.Parameters
 import utility.RRArbiterInit
 
-private[coupledL2] object SetBankArbiter {
+object SetBankArbiter {
   def apply[T <: Data](inputs: Seq[DecoupledIO[T]], output: DecoupledIO[T], last: Seq[Bool]): Bool = {
     require(inputs.length == last.length && inputs.length > 1)
     val arb = Module(new RRArbiterInit(chiselTypeOf(output.bits), inputs.length))
@@ -31,7 +31,7 @@ private[coupledL2] object SetBankArbiter {
   }
 }
 
-private[coupledL2] class DualSetBankSlice(implicit p: Parameters) extends CHISlice {
+class DualSetBankSlice(implicit p: Parameters) extends CHISlice {
   require(cacheParams.enableDualSetBankPipe && setBankId.isEmpty)
   require(mshrsAll <= idsAll)
   require(log2Ceil(mshrsAll) <= TXNID_WIDTH - bankBits - 2,

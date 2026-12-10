@@ -4,7 +4,7 @@ import chisel3._
 import chisel3.util._
 import utility.MaskToOH
 
-private[coupledL2] class SharedMSHRAllocator(entries: Int) extends Module {
+class SharedMSHRAllocator(entries: Int) extends Module {
   require(entries >= 6)
 
   val io = IO(new Bundle {

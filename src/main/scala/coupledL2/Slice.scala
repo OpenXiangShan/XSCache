@@ -30,7 +30,7 @@ import xscache.chi.{DecoupledPortIO, HasCHIMsgParameters}
 
 class OuterBundle(implicit p: Parameters) extends DecoupledPortIO with BaseOuterBundle
 
-private[coupledL2] class SetBankObservation(implicit p: Parameters) extends L2Bundle {
+class SetBankObservation(implicit p: Parameters) extends L2Bundle {
   val dirResult = Valid(new DirResult)
   val pfSent = Valid(UInt(MemReqSource.reqSourceBits.W))
   val pfStatInMSHR = new PfStatInMSHRBundle
@@ -40,7 +40,7 @@ private[coupledL2] class SetBankObservation(implicit p: Parameters) extends L2Bu
   val pfMonitorStat = prefetchOpt.map(_ => new PrefetchStatDelta)
 }
 
-private[coupledL2] class MSHRBufferPipeIO(implicit p: Parameters) extends L2Bundle {
+class MSHRBufferPipeIO(implicit p: Parameters) extends L2Bundle {
   val refillRead = ValidIO(new MSHRBufRead)
   val refillResp = Flipped(new MSHRBufResp)
   val refillWrite = ValidIO(new MSHRBufWrite)
@@ -58,16 +58,16 @@ abstract class CHISlice(implicit p: Parameters) extends BaseSlice[OuterBundle] w
   val io_cdp_triggers = Option.when(hasCDP)(IO(Vec(if (setBankId.isDefined) 1 else setBankPipeCount,
     ValidIO(new CDPDetectTask(dataBits = blockBits)))))
   val txDatLast = Option.when(cacheParams.enableDualSetBankPipe)(IO(Output(Bool())))
-  private[coupledL2] val extraObservation = Option.when(
+  val extraObservation = Option.when(
     cacheParams.enableDualSetBankPipe && setBankId.isEmpty && prefetchOrTopDownOpt.nonEmpty
   )(IO(Output(new SetBankObservation)))
 }
 
 class Slice()(implicit p: Parameters) extends CHISlice {
   requireLocalSetBank()
-  private[coupledL2] val flushIdle = Option.when(localSetBankFlush)(IO(Output(Bool())))
-  private[coupledL2] val sharedMSHR = Option.when(setBankId.isDefined)(IO(Flipped(new MSHRPipeIO(setBankPipeCount))))
-  private[coupledL2] val sharedBuffers = Option.when(setBankId.isDefined)(IO(new MSHRBufferPipeIO))
+  val flushIdle = Option.when(localSetBankFlush)(IO(Output(Bool())))
+  val sharedMSHR = Option.when(setBankId.isDefined)(IO(Flipped(new MSHRPipeIO(setBankPipeCount))))
+  val sharedBuffers = Option.when(setBankId.isDefined)(IO(new MSHRBufferPipeIO))
 
   /* Upwards TileLink-related modules */
   val sinkA = Module(new SinkA)
@@ -82,7 +82,7 @@ class Slice()(implicit p: Parameters) extends CHISlice {
 
   /* Data path and control path */
   val directory = Module(new Directory())
-  private[coupledL2] val drrip = directory.drrip.map { port =>
+  val drrip = directory.drrip.map { port =>
     val policy = IO(chiselTypeOf(port))
     policy <> port
     policy

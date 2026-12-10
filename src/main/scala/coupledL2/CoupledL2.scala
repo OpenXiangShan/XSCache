@@ -130,24 +130,24 @@ trait HasCoupledL2Parameters {
   def edgeIn = p(EdgeInKey)
   def edgeOut = p(EdgeOutKey)
   def bankBits = p(BankBitsKey)
-  private[coupledL2] def setBankId = p(SetBankIdKey)
-  private[coupledL2] def setBankPipeCount = if (cacheParams.enableDualSetBankPipe) 2 else 1
-  private[coupledL2] def pipelineCount = (1 << bankBits) * setBankPipeCount
-  private[coupledL2] def localSetBankFlush = setBankId.isDefined && cacheParams.enableL2Flush
+  def setBankId = p(SetBankIdKey)
+  def setBankPipeCount = if (cacheParams.enableDualSetBankPipe) 2 else 1
+  def pipelineCount = (1 << bankBits) * setBankPipeCount
+  def localSetBankFlush = setBankId.isDefined && cacheParams.enableL2Flush
   def mshrsAll = cacheParams.mshrs
-  private[coupledL2] def pipeQueueEntries = if (setBankId.isDefined) mshrsAll / setBankPipeCount else mshrsAll
-  private[coupledL2] def localArraySets = if (setBankId.isDefined) cacheParams.sets / 2 else cacheParams.sets
-  private[coupledL2] def setPipeBank(set: UInt): Bool =
+  def pipeQueueEntries = if (setBankId.isDefined) mshrsAll / setBankPipeCount else mshrsAll
+  def localArraySets = if (setBankId.isDefined) cacheParams.sets / 2 else cacheParams.sets
+  def setPipeBank(set: UInt): Bool =
     if (cacheParams.enableDualSetBankPipe) set(0) else false.B
-  private[coupledL2] def requireLocalSetBank(): Unit = setBankId.foreach { bank =>
+  def requireLocalSetBank(): Unit = setBankId.foreach { bank =>
     require(cacheParams.enableDualSetBankPipe && (bank == 0 || bank == 1),
       "A local set bank requires dual set-bank pipes and bank index 0 or 1")
   }
-  private[coupledL2] def ownsSet(set: UInt): Bool =
+  def ownsSet(set: UInt): Bool =
     setBankId.map(bank => setPipeBank(set) === (bank == 1).B).getOrElse(true.B)
-  private[coupledL2] def arrayRow(set: UInt): UInt =
+  def arrayRow(set: UInt): UInt =
     if (setBankId.isEmpty) set else if (setBits == 1) 0.U(1.W) else set(setBits - 1, 1)
-  private[coupledL2] def fullSet(row: UInt): UInt = setBankId match {
+  def fullSet(row: UInt): UInt = setBankId match {
     case None => row
     case Some(bank) => if (setBits == 1) bank.U(1.W) else Cat(row(setBits - 2, 0), bank.U(1.W))
   }

@@ -186,4 +186,4 @@ case object L2NBanksKey extends Field[Int]
 
 case object SliceIdKey extends Field[Int]
 
-private[coupledL2] case object SetBankIdKey extends Field[Option[Int]](None)
+case object SetBankIdKey extends Field[Option[Int]](None)

@@ -29,7 +29,7 @@ import xscache.coupledL2._
 import xscache.coupledL2.utils._
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes}
 
-private[coupledL2] class MSHRPipeIO(laneCount: Int)(implicit p: Parameters) extends L2Bundle {
+class MSHRPipeIO(laneCount: Int)(implicit p: Parameters) extends L2Bundle {
   val toReqArb = Output(new BlockInfo)
   val pipeStatusVec = Option.when(laneCount == 1)(Flipped(Vec(2, ValidIO(new PipeStatus))))
   val reserveS1 = Option.when(laneCount == 2)(Input(Bool()))
@@ -53,7 +53,7 @@ private[coupledL2] class MSHRPipeIO(laneCount: Int)(implicit p: Parameters) exte
   val busContention = prefetchOpt.map(_ => ValidIO(new BusContentionBundle))
 }
 
-private[coupledL2] class MSHRCtl(laneCount: Int = 1)(implicit p: Parameters)
+class MSHRCtl(laneCount: Int = 1)(implicit p: Parameters)
   extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
   require(laneCount == 1 || laneCount == 2 && setBankPipeCount == 2)
   val io = IO(new Bundle() {
