@@ -1338,7 +1338,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // Raw acceptance commits metadata, but only an acceptance carrying the
   // requested replacement-lock release may retire s_hit_lock_release.
-  val dir_wb_accept_qualified = io.dir_wb_accept &&
+  val dir_wb_accept_lock_release = io.dir_wb_accept &&
     (!s_hit_lock_release || io.dir_repl_lock_release)
 
   when (hit_lock_response) {
@@ -1346,7 +1346,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     s_hit_lock_release := true.B
   }
 
-  when (dir_wb_accept_qualified && s_hit_lock_release) {
+  when (dir_wb_accept_lock_release && s_hit_lock_release) {
     w_hit_lock_release := false.B
     s_hit_lock_release := false.B
   }
