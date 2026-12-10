@@ -23,6 +23,7 @@ import utility._
 import org.chipsalliance.cde.config.Parameters
 import utility.mbist.MbistPipeline
 import xscache.coupledL2._
+import xscache.coupledL2.prefetch.compoundBop.{CompoundBOP, CompoundBOPParameters}
 import xscache.coupledL2.utils._
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes, MPAM, MemAttr, OrderEncodings, SAM}
 
@@ -271,6 +272,19 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val tlbReqArb = Module(new Arbiter(new L2TlbReq, 2))
   tlbReqArb.io.in(0) <> bop_tlb_req.req
   tlbReqArb.io.in(1) <> cdp_tlb_req.req
+  if (hasCompoundBOP) {
+    val tlbLocked = RegInit(false.B)
+    val tlbOwner = Reg(UInt(1.W))
+    tlbReqArb.io.in(0).valid := bop_tlb_req.req.valid && (!tlbLocked || tlbOwner === 0.U)
+    tlbReqArb.io.in(1).valid := cdp_tlb_req.req.valid && (!tlbLocked || tlbOwner === 1.U)
+    bop_tlb_req.req.ready := tlbReqArb.io.in(0).ready && (!tlbLocked || tlbOwner === 0.U)
+    cdp_tlb_req.req.ready := tlbReqArb.io.in(1).ready && (!tlbLocked || tlbOwner === 1.U)
+    when(tlbReqArb.io.out.valid && !tlbReqArb.io.out.ready) {
+      tlbLocked := true.B
+      tlbOwner := tlbReqArb.io.chosen
+    }
+    when(tlbReqArb.io.out.fire) { tlbLocked := false.B }
+  }
   tlbReqArb.io.out <> io.tlb_req.req
   io.tlb_req.req_kill := false.B
 
@@ -350,6 +364,10 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     })))
   ) else None
 
+  val compoundBop = prefetchers.collectFirst { case cp: CompoundBOPParameters =>
+    Module(new CompoundBOP(cp))
+  }
+
   val tp = if (hasTPPrefetcher) Some(Module(new TemporalPrefetch())) else None
   // define Next-Line Prefetcher
   val nl = if (hasNLPrefetcher) Some(Module(new NextLinePrefetch())) else None
@@ -397,6 +415,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     pbop.get.io.train <> pbop_train_buf.io.deq
     pbop.get.io.resp <> resp
     pbop.get.io.resp.valid := resp.valid && resp.bits.isPBOP
+  }
+  if (hasCompoundBOP) {
+    if (!hasNLPrefetcher && !hasTPPrefetcher) { resp.ready := true.B }
+    val cbop = compoundBop.get
+    cbop.io.train.valid := train.valid && train.bits.is_other_train.getOrElse(true.B)
+    cbop.io.train.bits := train.bits
+    cbop.io.enable := VecInit(vbop_en, pbop_en)
+    cbop.io.fdbkDegree := vbopDegree
+    cbop.io.tlb_req <> bop_tlb_req
   }
   if (hasReceiver) {
     pfRcv.get.io.enable := pfRcv_en
@@ -454,7 +481,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     cdp.get.io.tlbReq <> cdp_tlb_req
 
   }
-  private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "MbistPipeL2Prefetcher", cacheParams.hasMbist && (hasBOP || hasTPPrefetcher || hasCDP))
+  private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "MbistPipeL2Prefetcher", cacheParams.hasMbist && (hasBOP || hasCompoundBOP || hasTPPrefetcher || hasCDP))
 
   // =================== Connection of all Prefetchers =====================
   /* prefetchers -> pftQueue -> pipe -> Slices.SinkA */
@@ -463,7 +490,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val reqs = Seq(
     if (hasReceiver) Some(pfRcv.get.io.req) else None,
     if (hasNLPrefetcher) Some(nl.get.io.req) else None,
-    if (hasBOP) Some(vbop.get.io.req) else None,
+    if (hasCompoundBOP) Some(compoundBop.get.io.req) else if (hasBOP) Some(vbop.get.io.req) else None,
     if (hasBOP) Some(pbop.get.io.req) else None,
     if (hasTPPrefetcher) Some(tp.get.io.req) else None,
     if (hasCDP) Some(cdp.get.io.pftReq) else None

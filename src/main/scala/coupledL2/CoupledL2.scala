@@ -32,6 +32,7 @@ import org.chipsalliance.cde.config.{Field, Parameters}
 import scala.math.max
 import scala.util.Try
 import xscache.coupledL2.prefetch._
+import xscache.coupledL2.prefetch.compoundBop.CompoundBOPParameters
 import xscache.coupledL2.prefetch.{TPmetaReq, TPmetaResp}
 import utility.mbist.{MbistInterface, MbistPipeline}
 import utility.sram.{SramBroadcastBundle, SramHelper}
@@ -110,6 +111,10 @@ trait HasCoupledL2Parameters {
   def prefetchers = cacheParams.prefetch
   def prefetchOpt = if(prefetchers.nonEmpty) Some(true) else None
   def hasBOP = prefetchers.exists(_.isInstanceOf[BOPParameters])
+  def hasCompoundBOP = prefetchers.exists(_.isInstanceOf[CompoundBOPParameters])
+  require(!(hasBOP && hasCompoundBOP), "BOPParameters and CompoundBOPParameters must be mutually exclusive")
+  require(prefetchers.count(_.isInstanceOf[CompoundBOPParameters]) <= 1,
+    "at most one CompoundBOPParameters may be configured")
   def hasCDP = prefetchers.exists(_.isInstanceOf[CDPParameters])
   def hasReceiver = prefetchers.exists(_.isInstanceOf[PrefetchReceiverParams])
   def hasTPPrefetcher = prefetchers.exists(_.isInstanceOf[TPParameters])
