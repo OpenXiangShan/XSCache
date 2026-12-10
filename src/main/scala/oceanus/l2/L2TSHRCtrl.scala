@@ -82,7 +82,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "dn_rx_input_pipeline", "evbRotateLen")
+      case "control_reset" => Seq("evb_queue", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRotateLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -174,17 +174,42 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     io.DnRXDAT.bits
   }
 
-  tshrs.foreach { case t => 
+  val upRxRspValid = if (paramL2.enableUpRxInputPipeline) {
+    withReset(controlReset) {
+      RegNext(io.UpRXRSP.valid, false.B)
+    }
+  } else {
+    io.UpRXRSP.valid
+  }
+  val upRxRspBits = if (paramL2.enableUpRxInputPipeline) {
+    RegEnable(io.UpRXRSP.bits, io.UpRXRSP.valid)
+  } else {
+    io.UpRXRSP.bits
+  }
+  val upRxDatValid = if (paramL2.enableUpRxInputPipeline) {
+    withReset(controlReset) {
+      RegNext(io.UpRXDAT.valid, false.B)
+    }
+  } else {
+    io.UpRXDAT.valid
+  }
+  val upRxDatBits = if (paramL2.enableUpRxInputPipeline) {
+    RegEnable(io.UpRXDAT.bits, io.UpRXDAT.valid)
+  } else {
+    io.UpRXDAT.bits
+  }
+
+  tshrs.foreach { case t =>
     t.io.UpRXEVT := io.UpRXEVT.bits
     t.io.DnRXSNP := io.DnRXSNP.bits
     t.io.UpRXEVB := EVB.bits
     t.io.UpRXREQ := io.UpRXREQ.bits
 
-    t.io.UpRXRSP.valid := io.UpRXRSP.valid && getTSHRIdFromUpTxnID(io.UpRXRSP.bits.TxnID) === t.tshrId.U 
-    t.io.UpRXRSP.bits := io.UpRXRSP.bits
+    t.io.UpRXRSP.valid := upRxRspValid && getTSHRIdFromUpTxnID(upRxRspBits.TxnID) === t.tshrId.U
+    t.io.UpRXRSP.bits := upRxRspBits
 
-    t.io.UpRXDAT.valid := io.UpRXDAT.valid && getTSHRIdFromUpTxnID(io.UpRXDAT.bits.TxnID) === t.tshrId.U
-    t.io.UpRXDAT.bits := io.UpRXDAT.bits
+    t.io.UpRXDAT.valid := upRxDatValid && getTSHRIdFromUpTxnID(upRxDatBits.TxnID) === t.tshrId.U
+    t.io.UpRXDAT.bits := upRxDatBits
 
     t.io.DnRXRSP.valid := dnRxRspValid && getTSHRIdFromDnTxnID(dnRxRspBits.TxnID.get) === t.tshrId.U
     t.io.DnRXRSP.bits := dnRxRspBits
@@ -193,8 +218,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.DnRXDAT.bits := dnRxDatBits
   }
 
-  assert(!io.UpRXRSP.valid || (PopCount(tshrs.map(_.io.UpRXRSP.valid)) =/= 0.U), "UpRXRSP valid but no TSHR selected, flit lost")
-  assert(!io.UpRXDAT.valid || (PopCount(tshrs.map(_.io.UpRXDAT.valid)) =/= 0.U), "UpRXDAT valid but no TSHR selected, flit lost")
+  assert(!upRxRspValid || (PopCount(tshrs.map(_.io.UpRXRSP.valid)) =/= 0.U), "UpRXRSP valid but no TSHR selected, flit lost")
+  assert(!upRxDatValid || (PopCount(tshrs.map(_.io.UpRXDAT.valid)) =/= 0.U), "UpRXDAT valid but no TSHR selected, flit lost")
   assert(!dnRxRspValid || (PopCount(tshrs.map(_.io.DnRXRSP.valid)) =/= 0.U), "DnRXRSP valid but no TSHR selected, flit lost")
   assert(!dnRxDatValid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
   // ----------------------------------------------------------------
