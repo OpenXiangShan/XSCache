@@ -53,6 +53,13 @@ import utility.Code
   * response processing, without adding a request-entry or DirRd stage.
   * Disabling it restores direct upstream response routing.
   *
+  * dnRxSnpInputMode, upRxReqInputMode and upRxEvtInputMode independently
+  * select direct, one-entry piped, or two-entry non-piped SKID routing before
+  * the corresponding TSHR allocator input. All default to SKID. PIPE and SKID
+  * add one initial admission cycle without combinational flow-through. PIPE
+  * retains the queue ready path for full-queue replacement; SKID cuts it and
+  * can absorb two entries before applying backpressure.
+  *
   * bypassResetGen defaults false: L2Top uses utility.ResetGen for asynchronous
   * assertion and synchronous release. The reset tree uses registered
   * asynchronous branches with bounded-fanout trunks. Enabling bypass preserves
@@ -85,6 +92,9 @@ case class L2Params(
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
     enableUpRxInputPipeline: Boolean = true,
+    dnRxSnpInputMode: String = "skid",
+    upRxReqInputMode: String = "skid",
+    upRxEvtInputMode: String = "skid",
     bypassResetGen: Boolean = false,
     resetInputPipelineStages: Int = 1,
     resetTreeTshrGroupSize: Int = 1,
@@ -98,6 +108,9 @@ case class L2Params(
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
     require(resetTreeTrunkCount >= 0, "Reset-tree trunk count must be non-negative")
+    Seq(dnRxSnpInputMode, upRxReqInputMode, upRxEvtInputMode).foreach(mode =>
+      require(Seq("direct", "pipe", "skid").contains(mode),
+        s"Entry input mode must be direct, pipe, or skid: $mode"))
     require(Seq("dirrel-high", "rr", "dirrel-low").contains(dirRelArbitration),
       s"DirRel arbitration must be dirrel-high, rr, or dirrel-low: $dirRelArbitration")
     require(!dirRelSingleCycle || (drripUseSRAM && !originUseSRAM),
