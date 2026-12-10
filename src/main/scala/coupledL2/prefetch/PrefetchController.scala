@@ -157,7 +157,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   private val PHT_ENTRIES = 256
   private val PHT_TAG_BITS = 6
   private val PHT_INDEX_BITS = log2Ceil(PHT_ENTRIES)
-  private val PHT_OFFSET_BITS = offsetBits + log2Ceil(banks)
+  val PHT_OFFSET_BITS = offsetBits + log2Ceil(banks)
   private def phtTagSrcWidth = fullAddressBits - PHT_OFFSET_BITS - PHT_INDEX_BITS
   private def phtTagPadWidth = ((phtTagSrcWidth + PHT_TAG_BITS - 1) / PHT_TAG_BITS) * PHT_TAG_BITS
   private def phtIndexOf(addr: UInt): UInt = {

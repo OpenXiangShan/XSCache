@@ -165,11 +165,11 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   val sets = cacheParams.sets
   val ways = cacheParams.ways
-  private val setBankCount = if (setBankId.isDefined) 1 else p(L2ParamKey).dirSetSplit
+  val setBankCount = if (setBankId.isDefined) 1 else p(L2ParamKey).dirSetSplit
   private val setBankBits = log2Ceil(setBankCount)
-  private val readRow = arrayRow(io.read.bits.set)
-  private val tagWriteRow = arrayRow(io.tagWReq.bits.set)
-  private val metaWriteRow = arrayRow(io.metaWReq.bits.set)
+  val readRow = arrayRow(io.read.bits.set)
+  val tagWriteRow = arrayRow(io.tagWReq.bits.set)
+  val metaWriteRow = arrayRow(io.metaWReq.bits.set)
   require(isPow2(setBankCount), "directory set-bank split must be a power of two")
   require(localArraySets % setBankCount == 0, "sets must be divisible by directory set-bank split")
   if (setBankId.isDefined) {

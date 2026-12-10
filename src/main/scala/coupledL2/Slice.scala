@@ -91,9 +91,9 @@ class Slice()(implicit p: Parameters) extends CHISlice {
   val reqArb = Module(new RequestArb())
   val mainPipe = Module(new MainPipe())
   val reqBuf = Module(new RequestBuffer())
-  private val localMSHR = Option.when(setBankId.isEmpty)(Module(new MSHRCtl()))
-  private val mshr = sharedMSHR.getOrElse(localMSHR.get.io.lanes.head)
-  private val buffers = sharedBuffers.getOrElse(Wire(new MSHRBufferPipeIO))
+  val localMSHR = Option.when(setBankId.isEmpty)(Module(new MSHRCtl()))
+  val mshr = sharedMSHR.getOrElse(localMSHR.get.io.lanes.head)
+  val buffers = sharedBuffers.getOrElse(Wire(new MSHRBufferPipeIO))
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "L2Slice", p(L2ParamKey).hasMbist)
   sinkC.io.msInfo := mshr.msInfo
 

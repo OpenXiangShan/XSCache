@@ -179,7 +179,7 @@ class MSHRCtl(laneCount: Int = 1)(implicit p: Parameters)
       io.pCrd(i) <> m.io.pCrd
   }
 
-  private def arbitrate[T <: Bundle](inputs: Seq[DecoupledIO[T]], outputs: Seq[DecoupledIO[T]], name: String): Unit = {
+  def arbitrate[T <: Bundle](inputs: Seq[DecoupledIO[T]], outputs: Seq[DecoupledIO[T]], name: String): Unit = {
     val arbiters = outputs.zipWithIndex.map { case (output, lane) =>
       val requests = inputs.zipWithIndex.map { case (input, slot) =>
         val request = Wire(chiselTypeOf(input))
