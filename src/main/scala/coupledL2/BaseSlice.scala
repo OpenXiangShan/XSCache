@@ -44,8 +44,8 @@ abstract class BaseSliceIO[T_OUT <: BaseOuterBundle](implicit p: Parameters) ext
   val l2Flush = Option.when(cacheParams.enableL2Flush) (Input(Bool()))
   val l2FlushDone = Option.when(cacheParams.enableL2Flush) (Output(Bool()))
   // statistics
-  val msStatus = topDownOpt.map(_ => Vec(mshrsAll, ValidIO(new MSHRStatus)))
-  val msAlloc = topDownOpt.map(_ => Vec(mshrsAll, ValidIO(new MSHRAllocStatus)))
+  val msStatus = Option.when(setBankId.isEmpty && topDownOpt.nonEmpty)(Vec(mshrsAll, ValidIO(new MSHRStatus)))
+  val msAlloc = Option.when(setBankId.isEmpty && topDownOpt.nonEmpty)(Vec(mshrsAll, ValidIO(new MSHRAllocStatus)))
 }
 
 abstract class BaseSlice[T_OUT <: BaseOuterBundle](implicit p: Parameters) extends L2Module with HasPerfEvents {

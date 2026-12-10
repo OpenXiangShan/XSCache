@@ -95,7 +95,7 @@ trait HasCoupledL2Parameters {
   def enableTagSRAMSplit = encTagBankBits % (tagSRAMSplit / tagBankSplit) == 0
   def eccTagBankBits = encTagBankBits - tagBankBits
   def enableDataECC = cacheParams.enableDataECC
-  def dataSetSplit = cacheParams.dataSetSplit
+  def dataSetSplit = if (setBankId.isDefined) 1 else cacheParams.dataSetSplit
   def dataSetBankBits = log2Ceil(dataSetSplit)
   def dataBankSplit = 4
   def dataSRAMSplit = 4
@@ -130,6 +130,27 @@ trait HasCoupledL2Parameters {
   def edgeIn = p(EdgeInKey)
   def edgeOut = p(EdgeOutKey)
   def bankBits = p(BankBitsKey)
+  def setBankId = p(SetBankIdKey)
+  def setBankPipeCount = if (cacheParams.enableDualSetBankPipe) 2 else 1
+  def pipelineCount = (1 << bankBits) * setBankPipeCount
+  def localSetBankFlush = setBankId.isDefined && cacheParams.enableL2Flush
+  def mshrsAll = cacheParams.mshrs
+  def pipeQueueEntries = if (setBankId.isDefined) mshrsAll / setBankPipeCount else mshrsAll
+  def localArraySets = if (setBankId.isDefined) cacheParams.sets / 2 else cacheParams.sets
+  def setPipeBank(set: UInt): Bool =
+    if (cacheParams.enableDualSetBankPipe) set(0) else false.B
+  def requireLocalSetBank(): Unit = setBankId.foreach { bank =>
+    require(cacheParams.enableDualSetBankPipe && (bank == 0 || bank == 1),
+      "A local set bank requires dual set-bank pipes and bank index 0 or 1")
+  }
+  def ownsSet(set: UInt): Bool =
+    setBankId.map(bank => setPipeBank(set) === (bank == 1).B).getOrElse(true.B)
+  def arrayRow(set: UInt): UInt =
+    if (setBankId.isEmpty) set else if (setBits == 1) 0.U(1.W) else set(setBits - 1, 1)
+  def fullSet(row: UInt): UInt = setBankId match {
+    case None => row
+    case Some(bank) => if (setBits == 1) bank.U(1.W) else Cat(row(setBits - 2, 0), bank.U(1.W))
+  }
 
   def allProbeClients = edgeIn.client.clients
     .filter(c => c.supports.probe && c.visibility.nonEmpty)
@@ -169,15 +190,14 @@ trait HasCoupledL2Parameters {
 
   def hartIdLen: Int = p(MaxHartIdBits)
 
-  def mshrsAll = cacheParams.mshrs
   def idsAll = 256// ids of L2 //TODO: Paramterize like this: max(mshrsAll * 2, sourceIdAll * 2)
   def mshrBits = log2Up(idsAll)
   // id of 0XXXX refers to mshrId
   // id of 1XXXX refers to reqs that do not enter mshr
   // require(isPow2(idsAll))
 
-  def grantBufSize = mshrsAll
-  def grantBufInflightSize = mshrsAll //TODO: lack or excessive? !! WARNING
+  def grantBufSize = pipeQueueEntries
+  def grantBufInflightSize = grantBufSize //TODO: lack or excessive? !! WARNING
 
   // width params with bank idx (used in prefetcher / ctrl unit)
   def fullAddressBits = edgeIn.bundle.addressBits
@@ -653,13 +673,15 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       case (((in, edgeIn), (out, edgeOut)), i) =>
         require(in.params.dataBits == out.params.dataBits)
         val rst_L2 = reset
-        val slice = withReset(rst_L2) {
-          Module(new Slice()(p.alterPartial {
+        val slice: CHISlice = withReset(rst_L2) {
+          val sliceParams = p.alterPartial {
             case EdgeInKey => edgeIn
             case EdgeOutKey => edgeOut
             case BankBitsKey => bankBits
             case SliceIdKey => i
-          }))
+          }
+          if (cacheParams.enableDualSetBankPipe) Module(new DualSetBankSlice()(sliceParams))
+          else Module(new Slice()(sliceParams))
         }
         slice.io.in <> in
         if (enableHintGuidedGrant) {
@@ -675,13 +697,22 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
           releaseSourceD(i) := sliceCanFire && !slice.io.in.d.valid
 
-          in.d.valid := slice.io.in.d.valid && (sliceCanFire || allCanFire)
-          slice.io.in.d.ready := in.d.ready && (sliceCanFire || allCanFire)
+          val packetHeld = if (cacheParams.enableDualSetBankPipe) {
+            val held = RegInit(false.B)
+            val last = edgeIn.last(in.d)
+            when(in.d.valid) { held := !in.d.fire || !last }
+            held
+          } else false.B
+          val allowD = sliceCanFire || allCanFire || packetHeld
+          in.d.valid := slice.io.in.d.valid && allowD
+          slice.io.in.d.ready := in.d.ready && allowD
         }
         in.b.bits.address := restoreAddress(slice.io.in.b.bits.address, i)
         slice.io.sliceId := i.U
 
-        slice.io.error.ready := enableECC.asBool // TODO: fix the datapath as optional
+        if (!cacheParams.enableDualSetBankPipe || !enableECC) {
+          slice.io.error.ready := enableECC.asBool
+        }
 
         slice.io.l2Flush.foreach(_ := io.l2Flush.getOrElse(false.B))
 
@@ -724,9 +755,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
             s.tlb_req.resp.ready := true.B
         }
 
-        if (hasCDP) {
-          prefetcher.get.cdpio.cdp_trigger.get(i) <> slice.io_cdp_triggers.get
-        }
+        slice.io_cdp_triggers.foreach(_.zipWithIndex.foreach { case (trigger, pipe) =>
+          prefetcher.get.cdpio.cdp_trigger.get(i * setBankPipeCount + pipe) := trigger
+        })
 
         slice
     }
@@ -766,7 +797,12 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     fastArb(slices.map(_.io.out.tx.rsp), txrsp, Some("txrsp"))
 
     val txdat = Wire(DecoupledIO(new CHIDAT))
-    fastArb(slices.map(_.io.out.tx.dat) :+ mmio.io.tx.dat, txdat, Some("txdat"))
+    val txdatInputs = slices.map(_.io.out.tx.dat) :+ mmio.io.tx.dat
+    if (cacheParams.enableDualSetBankPipe) {
+      SetBankArbiter(txdatInputs, txdat, slices.map(_.txDatLast.get) :+ true.B)
+    } else {
+      fastArb(txdatInputs, txdat, Some("txdat"))
+    }
 
     val rxsnp = Wire(DecoupledIO(new CHISNP))
     val rxsnpSliceID = if (banks <= 1) 0.U else (rxsnp.bits.addr >> (offsetBits - 3))(bankBits - 1, 0)
@@ -918,7 +954,20 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     generatePerfEvent()
 
     // ECC error
-    if (enableECC) {
+    if (enableECC && cacheParams.enableDualSetBankPipe) {
+      val report = Wire(DecoupledIO(new L2CacheErrorInfo()(l2ECCParams)))
+      val reports = slices.zipWithIndex.map { case (slice, index) =>
+        val restored = Wire(DecoupledIO(new L2CacheErrorInfo()(l2ECCParams)))
+        restored <> slice.io.error
+        restored.bits.address := restoreAddress(slice.io.error.bits.address, index)
+        restored
+      }
+      if (banks == 1) report <> reports.head
+      else SetBankArbiter.singleBeat(reports, report)
+      report.ready := true.B
+      io.error.valid := report.fire && report.bits.valid
+      io.error.address := report.bits.address
+    } else if (enableECC) {
       val l2ECCArb = Module(new Arbiter(new L2CacheErrorInfo()(l2ECCParams), slices.size))
       val slices_l2ECC = slices.zipWithIndex.map {
         case (s, i) =>
@@ -983,12 +1032,22 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     }
     // ==================== Prefetch replenish (after slice initilize)===================
     prefetcher.foreach{ p =>
-      for ((f, s) <- p.pfFeedbackVec zip slices) {
+      for ((s, index) <- slices.zipWithIndex) {
+        val firstPipe = index * setBankPipeCount
+        val f = p.pfFeedbackVec(firstPipe)
         f.replaceRecord := s.io.replaceRecord.get
         f.dataRefill := s.io.dataRefill.get
         f.dirResult := s.io.dirResult.get
         f.pfStatInMSHR := s.io.pfStatInMSHR.get
         f.busContention := s.io.busContention.get
+        s.extraObservation.foreach { extra =>
+          val next = p.pfFeedbackVec(firstPipe + 1)
+          next.replaceRecord := extra.replaceRecord.get
+          next.dataRefill := extra.dataRefill.get
+          next.dirResult := extra.dirResult
+          next.pfStatInMSHR := extra.pfStatInMSHR
+          next.busContention := extra.busContention.get
+        }
       }
     }
 
@@ -1005,7 +1064,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     })))
     pfMonitor.foreach { m =>
       for ((s, i) <- slices.zipWithIndex) {
-        m.io.sliceStat(i) := s.io.pfMonitorStat.get
+        val firstPipe = i * setBankPipeCount
+        m.io.sliceStat(firstPipe) := s.io.pfMonitorStat.get
+        s.extraObservation.foreach(extra => m.io.sliceStat(firstPipe + 1) := extra.pfMonitorStat.get)
       }
       if (hasCDP) {
         prefetcher.foreach(_.cdpio.pfStat.get := m.io.stat)
@@ -1016,9 +1077,15 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         for ((s, i) <- slices.zipWithIndex) {
           t.io.msStatus(i) := s.io.msStatus.get
           t.io.msAlloc(i) := s.io.msAlloc.get
-          t.io.dirResult(i) := s.io.dirResult.get
-          t.io.pfStatInMSHR(i) := s.io.pfStatInMSHR.get
-          t.io.pfSent(i) := s.io.pfSent.get
+          val firstPipe = i * setBankPipeCount
+          t.io.dirResult(firstPipe) := s.io.dirResult.get
+          t.io.pfStatInMSHR(firstPipe) := s.io.pfStatInMSHR.get
+          t.io.pfSent(firstPipe) := s.io.pfSent.get
+          s.extraObservation.foreach { extra =>
+            t.io.dirResult(firstPipe + 1) := extra.dirResult
+            t.io.pfStatInMSHR(firstPipe + 1) := extra.pfStatInMSHR
+            t.io.pfSent(firstPipe + 1) := extra.pfSent
+          }
         }
         t.io.debugTopDown <> io.debugTopDown
       case None => io.debugTopDown.l2MissMatch := false.B

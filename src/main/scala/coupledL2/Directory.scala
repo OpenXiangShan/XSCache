@@ -130,7 +130,14 @@ class PrefetchDbEntry(implicit p: Parameters) extends L2Bundle {
 }
 
 
+class SetBankDrripPolicy extends Bundle {
+  val useBrrip = Input(Bool())
+  val leaderMiss = ValidIO(Bool())
+}
+
 class Directory(implicit p: Parameters) extends L2Module {
+  val drrip = Option.when(setBankId.isDefined && cacheParams.replacement == "drrip")(
+    IO(new SetBankDrripPolicy))
 
   val io = IO(new Bundle() {
     val read = Flipped(DecoupledIO(new DirRead))
@@ -158,10 +165,18 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   val sets = cacheParams.sets
   val ways = cacheParams.ways
-  private val setBankCount = p(L2ParamKey).dirSetSplit
-  private val setBankBits = log2Ceil(setBankCount)
+  val setBankCount = if (setBankId.isDefined) 1 else p(L2ParamKey).dirSetSplit
+  val setBankBits = log2Ceil(setBankCount)
+  val readRow = arrayRow(io.read.bits.set)
+  val tagWriteRow = arrayRow(io.tagWReq.bits.set)
+  val metaWriteRow = arrayRow(io.metaWReq.bits.set)
   require(isPow2(setBankCount), "directory set-bank split must be a power of two")
-  require(sets % setBankCount == 0, "sets must be divisible by directory set-bank split")
+  require(localArraySets % setBankCount == 0, "sets must be divisible by directory set-bank split")
+  if (setBankId.isDefined) {
+    assert(!io.read.valid || ownsSet(io.read.bits.set), "Directory read sent to the wrong set bank")
+    assert(!io.tagWReq.valid || ownsSet(io.tagWReq.bits.set), "Tag write sent to the wrong set bank")
+    assert(!io.metaWReq.valid || ownsSet(io.metaWReq.bits.set), "Meta write sent to the wrong set bank")
+  }
 
   val tagWen  = io.tagWReq.valid
   val metaWen = io.metaWReq.valid
@@ -173,7 +188,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val tagArray = if (enableTagECC) {
     Module(new SplittedSRAM(
       gen = UInt((tagBankSplit * encTagBankBits).W),
-      set = sets,
+      set = localArraySets,
       way = ways,
       setSplit = setBankCount,
       waySplit = 2,
@@ -190,7 +205,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   } else {
     Module(new SplittedSRAM(
       gen = UInt(tagBits.W),
-      set = sets,
+      set = localArraySets,
       way = ways,
       setSplit = setBankCount,
       waySplit = 2,
@@ -203,7 +218,7 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   val metaArray = Module(new SplittedSRAM(
     gen = new MetaEntry,
-    set = sets,
+    set = localArraySets,
     way = ways,
     setSplit = setBankCount,
     singlePort = true,
@@ -220,7 +235,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val replacer_sram_opt = if(random_repl) None else
     Some(Module(new SplittedSRAM(
       gen = UInt(repl.nBits.W),
-      set = sets,
+      set = localArraySets,
       way = 1,
       setSplit = setBankCount,
       singlePort = true,
@@ -254,23 +269,23 @@ class Directory(implicit p: Parameters) extends L2Module {
   } else {
     io.tagWReq.bits.wtag
   }
-  val tagRead = tagArray.io.r(io.read.fire, io.read.bits.set).resp.data
+  val tagRead = tagArray.io.r(io.read.fire, readRow).resp.data
   when (io.tagWReq.valid) {
     assert(PopCount(io.tagWReq.bits.wayOH) === 1.U, "Tag write should be one-hot")
   }
   tagArray.io.w(
     tagWen,
     tagWrite,
-    io.tagWReq.bits.set,
+    tagWriteRow,
     io.tagWReq.bits.wayOH
   )
 
   // Meta R/W
-  metaRead := metaArray.io.r(io.read.fire, io.read.bits.set).resp.data
+  metaRead := metaArray.io.r(io.read.fire, readRow).resp.data
   metaArray.io.w(
     metaWen,
     io.metaWReq.bits.wmeta,
-    io.metaWReq.bits.set,
+    metaWriteRow,
     io.metaWReq.bits.wayOH
   )
 
@@ -384,7 +399,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     }
     0.U
   } else {
-    val repl_sram_r = replacer_sram_opt.get.io.r(io.read.fire, io.read.bits.set).resp.data(0)
+    val repl_sram_r = replacer_sram_opt.get.io.r(io.read.fire, readRow).resp.data(0)
     val repl_state = RegEnable(repl_sram_r, 0.U(repl.nBits.W), reqValid_s2)
     repl_state
   }
@@ -428,7 +443,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val origin_bit_opt = if(random_repl) None else
     Some(Module(new SplittedSRAM(
       gen = Bool(),
-      set = sets,
+      set = localArraySets,
       way = ways,
       setSplit = setBankCount,
       singlePort = true,
@@ -437,10 +452,10 @@ class Directory(implicit p: Parameters) extends L2Module {
       hasMbist = mbist,
       hasSramCtl = hasSramCtl
     )))
-  val origin_bits_r = origin_bit_opt.get.io.r(io.read.fire, io.read.bits.set).resp.data
+  val origin_bits_r = origin_bit_opt.get.io.r(io.read.fire, readRow).resp.data
   val origin_bits_hold = Wire(Vec(ways, Bool()))
   origin_bits_hold := RegEnable(origin_bits_r, reqValid_s2)
-  origin_bit_opt.get.io.w(replacerWen, hit_s3, set_s3, wayOH_s3)
+  origin_bit_opt.get.io.w(replacerWen, hit_s3, arrayRow(set_s3), wayOH_s3)
   val rrip_req_type = WireInit(0.U(4.W))
   // [3]: 0-firstuse, 1-reuse;
   // [2]: 0-acquire, 1-release;
@@ -458,39 +473,43 @@ class Directory(implicit p: Parameters) extends L2Module {
     val next_state_s3 = repl.get_next_state(repl_state_s3, wayOH_s3, hit_s3, inv, rrip_req_type)
     val repl_init = Wire(Vec(ways, UInt(2.W)))
     repl_init.foreach(_ := 2.U(2.W))
-    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, set_s3, 1.U)
+    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, arrayRow(set_s3), 1.U)
 
   } else if(cacheParams.replacement == "drrip"){
     // Set Dueling
-    val PSEL = RegInit(512.U(10.W)) //32-monitor sets, 10-bits psel
     // track monitor sets' hit rate for each policy
     // basic SDMs complement-selection policy: srrip--set_idx[group-:]==set_idx[group_offset-:]; brrip--set_idx[group-:]==!set_idx[group_offset-:]
     val setBits = log2Ceil(sets)
     val half_setBits = setBits >> 1
     val match_a = set_s3(setBits-1,half_setBits)===set_s3(setBits-half_setBits-1,0)
     val match_b = set_s3(setBits-1,half_setBits)===(~set_s3(setBits-half_setBits-1,0))
-    when(updateRefill && match_a && !hit_s3 && (PSEL=/=1023.U)){  //SDMs_srrip miss
-      PSEL := PSEL + 1.U
-    } .elsewhen(updateRefill && match_b && !hit_s3 && (PSEL=/=0.U)){ //SDMs_brrip miss
-      PSEL := PSEL - 1.U
+    val useBrrip = drrip match {
+      case Some(policy) =>
+        policy.leaderMiss.valid := updateRefill && !hit_s3 && (match_a || match_b)
+        policy.leaderMiss.bits := match_a
+        policy.useBrrip
+      case None =>
+        val psel = RegInit(512.U(10.W))
+        when(updateRefill && !hit_s3) {
+          when(match_a && !psel.andR) { psel := psel + 1.U }
+            .elsewhen(match_b && psel.orR) { psel := psel - 1.U }
+        }
+        psel(9)
     }
     // decide use which policy by policy selection counter, for insertion
     /* if set -> SDMs: use fix policy
        else if PSEL(MSB)==0: use srrip
        else if PSEL(MSB)==1: use brrip */
-    val repl_type = WireInit(false.B)
-    repl_type := Mux(match_a, false.B,
-                    Mux(match_b, true.B,
-                      Mux(PSEL(9)===0.U, false.B, true.B)))    // false.B - srrip, true.B - brrip
+    val repl_type = Mux(match_a, false.B, Mux(match_b, true.B, useBrrip))
 
     val next_state_s3 = repl.get_next_state(repl_state_s3, wayOH_s3, hit_s3, inv, repl_type, rrip_req_type)
 
     val repl_init = Wire(Vec(ways, UInt(2.W)))
     repl_init.foreach(_ := 2.U(2.W))
-    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, set_s3, 1.U)
+    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, arrayRow(set_s3), 1.U)
   } else {
     val next_state_s3 = repl.get_next_state(repl_state_s3, way_s3)
-    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, set_s3, 1.U)
+    replacer_sram_opt.get.io.w(replacerWen, next_state_s3, arrayRow(set_s3), 1.U)
   }
 
   io.cmoHitInvalid := Mux1H(cmoWayOH_s3, metaAll_s3).state === MetaData.INVALID

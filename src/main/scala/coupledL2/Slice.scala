@@ -22,22 +22,52 @@ import chisel3.util._
 import utility.mbist.MbistPipeline
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
-import xscache.coupledL2.prefetch.{PrefetchIO, CDPDetectTask, CDPParameters, PfSource}
+import xscache.coupledL2.prefetch.{
+  BusContentionBundle, CDPDetectTask, DemandRefillBundle, PfSource, PrefetchStatDelta, ReplaceBundle
+}
 import utility.MemReqSource
 import xscache.chi.{DecoupledPortIO, HasCHIMsgParameters}
 
 class OuterBundle(implicit p: Parameters) extends DecoupledPortIO with BaseOuterBundle
 
-class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
-  with HasCoupledL2Parameters
-  with HasCHIMsgParameters {
+class SetBankObservation(implicit p: Parameters) extends L2Bundle {
+  val dirResult = Valid(new DirResult)
+  val pfSent = Valid(UInt(MemReqSource.reqSourceBits.W))
+  val pfStatInMSHR = new PfStatInMSHRBundle
+  val replaceRecord = prefetchOpt.map(_ => Valid(new ReplaceBundle))
+  val dataRefill = prefetchOpt.map(_ => Valid(new DemandRefillBundle))
+  val busContention = prefetchOpt.map(_ => Valid(new BusContentionBundle))
+  val pfMonitorStat = prefetchOpt.map(_ => new PrefetchStatDelta)
+}
 
+class MSHRBufferPipeIO(implicit p: Parameters) extends L2Bundle {
+  val refillRead = ValidIO(new MSHRBufRead)
+  val refillResp = Flipped(new MSHRBufResp)
+  val refillWrite = ValidIO(new MSHRBufWrite)
+  val releaseRead = ValidIO(new MSHRBufRead)
+  val releaseResp = Flipped(new MSHRBufResp)
+  val releaseWrites = Vec(3, ValidIO(new MSHRBufWrite))
+}
+
+abstract class CHISlice(implicit p: Parameters) extends BaseSlice[OuterBundle] with HasCHIMsgParameters {
   val io = IO(new BaseSliceIO[OuterBundle] {
     override val out: OuterBundle = new OuterBundle
   })
-  val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
+  val io_pCrd = IO(Vec(if (setBankId.isDefined) 0 else mshrsAll, new PCrdQueryBundle))
 
-  val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
+  val io_cdp_triggers = Option.when(hasCDP)(IO(Vec(if (setBankId.isDefined) 1 else setBankPipeCount,
+    ValidIO(new CDPDetectTask(dataBits = blockBits)))))
+  val txDatLast = Option.when(cacheParams.enableDualSetBankPipe)(IO(Output(Bool())))
+  val extraObservation = Option.when(
+    cacheParams.enableDualSetBankPipe && setBankId.isEmpty && prefetchOrTopDownOpt.nonEmpty
+  )(IO(Output(new SetBankObservation)))
+}
+
+class Slice()(implicit p: Parameters) extends CHISlice {
+  requireLocalSetBank()
+  val flushIdle = Option.when(localSetBankFlush)(IO(Output(Bool())))
+  val sharedMSHR = Option.when(setBankId.isDefined)(IO(Flipped(new MSHRPipeIO(setBankPipeCount))))
+  val sharedBuffers = Option.when(setBankId.isDefined)(IO(new MSHRBufferPipeIO))
 
   /* Upwards TileLink-related modules */
   val sinkA = Module(new SinkA)
@@ -49,21 +79,23 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val txdat = Module(new TXDAT())
   val txrsp = Module(new TXRSP())
   val rxsnp = Module(new RXSNP())
-  val rxdat = Module(new RXDAT())
-  val rxrsp = Module(new RXRSP())
 
   /* Data path and control path */
   val directory = Module(new Directory())
+  val drrip = directory.drrip.map { port =>
+    val policy = IO(chiselTypeOf(port))
+    policy <> port
+    policy
+  }
   val dataStorage = Module(new DataStorage())
-  val refillBuf = Module(new MSHRBuffer(wPorts = 2))
-  val releaseBuf = Module(new MSHRBuffer(wPorts = 3))
-
   val reqArb = Module(new RequestArb())
   val mainPipe = Module(new MainPipe())
   val reqBuf = Module(new RequestBuffer())
-  val mshrCtl = Module(new MSHRCtl())
+  val localMSHR = Option.when(setBankId.isEmpty)(Module(new MSHRCtl()))
+  val mshr = sharedMSHR.getOrElse(localMSHR.get.io.lanes.head)
+  val buffers = sharedBuffers.getOrElse(Wire(new MSHRBufferPipeIO))
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "L2Slice", p(L2ParamKey).hasMbist)
-  sinkC.io.msInfo := mshrCtl.io.msInfo
+  sinkC.io.msInfo := mshr.msInfo
 
   grantBuf.io.d_task <> mainPipe.io.toSourceD
   grantBuf.io.fromReqArb.status_s1 := reqArb.io.status_s1
@@ -71,23 +103,24 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
 
   val status_vec_toTX = reqArb.io.status_vec_toTX ++ mainPipe.io.status_vec_toTX
   txreq.io.pipeReq <> mainPipe.io.toTXREQ
-  txreq.io.mshrReq <> mshrCtl.io.toTXREQ
-  txreq.io.pipeStatusVec := status_vec_toTX
+  txreq.io.mshrReq <> mshr.toTXREQ
+  txreq.io.pipeReqPending_s1 := reqArb.io.txReqPending_s1
+  txreq.io.pipeStatusVec := status_vec_toTX.tail
   txreq.io.sliceId := io.sliceId
 
   txdat.io.in <> mainPipe.io.toTXDAT
   txdat.io.pipeStatusVec := status_vec_toTX
 
   txrsp.io.pipeRsp <> mainPipe.io.toTXRSP
-  txrsp.io.mshrRsp <> mshrCtl.io.toTXRSP
+  txrsp.io.mshrRsp <> mshr.toTXRSP
   txrsp.io.pipeStatusVec := status_vec_toTX
 
-  rxsnp.io.msInfo := mshrCtl.io.msInfo
+  rxsnp.io.msInfo := mshr.msInfo
 
   directory.io.read <> reqArb.io.dirRead_s1
   directory.io.metaWReq := mainPipe.io.metaWReq
   directory.io.tagWReq := mainPipe.io.tagWReq
-  directory.io.msInfo := mshrCtl.io.msInfo
+  directory.io.msInfo := mshr.msInfo
 
   dataStorage.io.en := mainPipe.io.toDS.en_s3
   dataStorage.io.req := mainPipe.io.toDS.req_s3
@@ -98,20 +131,19 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.sinkA <> reqBuf.io.out
   reqArb.io.sinkB <> rxsnp.io.task
   reqArb.io.sinkC <> sinkC.io.task
-  reqArb.io.mshrTask <> mshrCtl.io.mshrTask
-  reqArb.io.fromMSHRCtl := mshrCtl.io.toReqArb
+  reqArb.io.mshrTask <> mshr.mshrTask
+  reqArb.io.fromMSHRCtl := mshr.toReqArb
   reqArb.io.fromMainPipe := mainPipe.io.toReqArb
   reqArb.io.fromGrantBuffer := grantBuf.io.toReqArb
   reqArb.io.fromTXDAT := txdat.io.toReqArb
   reqArb.io.fromTXRSP := txrsp.io.toReqArb
   reqArb.io.fromTXREQ := txreq.io.toReqArb
-  reqArb.io.msInfo := mshrCtl.io.msInfo
+  reqArb.io.msInfo := mshr.msInfo
 
   reqBuf.io.in <> sinkA.io.task
-  reqBuf.io.mshrInfo := mshrCtl.io.msInfo
+  reqBuf.io.mshrInfo := mshr.msInfo
   reqBuf.io.mainPipeBlock := mainPipe.io.toReqBuf
-  reqBuf.io.pipeStatusVec(0) := reqArb.io.status_vec(1) // s2 status
-  reqBuf.io.pipeStatusVec(1) := mainPipe.io.status_vec_toD(0) // s3 status
+  reqBuf.io.pfThrottleByMSHR := mshr.pfThrottle
   reqBuf.io.s1Entrance := reqArb.io.s1Entrance
   reqBuf.io.taskFromArb_s2 := reqArb.io.taskToPipe_s2
 
@@ -129,53 +161,74 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mainPipe.io.dirReplWayOH_s3 := directory.io.replWayOH
   mainPipe.io.cmoHitInvalid := directory.io.cmoHitInvalid
   mainPipe.io.retryFastFwd_s2 := directory.io.retryFastFwd
-  mainPipe.io.fromMSHRCtl <> mshrCtl.io.toMainPipe
-  mainPipe.io.refillBufResp_s3.valid := RegNext(refillBuf.io.r.valid, false.B)
-  mainPipe.io.refillBufResp_s3.bits := refillBuf.io.resp.data
-  mainPipe.io.releaseBufResp_s3.valid := RegNext(releaseBuf.io.r.valid, false.B)
-  mainPipe.io.releaseBufResp_s3.bits := releaseBuf.io.resp.data
+  mainPipe.io.fromMSHRCtl.mshr_alloc_ptr := mshr.allocPtr
+  mainPipe.io.refillBufResp_s3.valid := RegNext(buffers.refillRead.valid, false.B)
+  mainPipe.io.refillBufResp_s3.bits := buffers.refillResp.data
+  mainPipe.io.releaseBufResp_s3.valid := RegNext(buffers.releaseRead.valid, false.B)
+  mainPipe.io.releaseBufResp_s3.bits := buffers.releaseResp.data
   mainPipe.io.toDS.rdata_s5 := dataStorage.io.rdata
   mainPipe.io.toDS.error_s5 := dataStorage.io.error
   // mainPipe.io.grantBufferHint := grantBuf.io.l1Hint
   // mainPipe.io.globalCounter := grantBuf.io.globalCounter
 
-  mshrCtl.io.fromReqArb.status_s1 := reqArb.io.status_s1
-  mshrCtl.io.fromMainPipe <> mainPipe.io.toMSHRCtl
-  mshrCtl.io.fromMainPipe.mshr_alloc_s3 := mainPipe.io.toMSHRCtl.mshr_alloc_s3
-  mshrCtl.io.grantStatus := grantBuf.io.grantStatus
-  mshrCtl.io.resps.sinkC := sinkC.io.resp
-  mshrCtl.io.resps.rxrsp := rxrsp.io.in
-  mshrCtl.io.resps.rxdat := rxdat.io.in
-  mshrCtl.io.nestedwb := mainPipe.io.nestedwb
-  mshrCtl.io.replResp := directory.io.replResp
-  mshrCtl.io.aMergeTask := reqBuf.io.aMergeTask
-  // TODO: This is ugly
-  mshrCtl.io.pipeStatusVec(0) := (reqArb.io.status_vec)(1) // s2 status
-  mshrCtl.io.pipeStatusVec(1) := mainPipe.io.status_vec_toD(0) // s3 status
+  mshr.alloc := mainPipe.io.toMSHRCtl.mshr_alloc_s3
+  mshr.grantStatus := grantBuf.io.grantStatus
+  mshr.sinkC := sinkC.io.resp
+  mshr.nestedwb := mainPipe.io.nestedwb
+  mshr.replResp := directory.io.replResp
+  mshr.aMergeTask := reqBuf.io.aMergeTask
+  mshr.pipeStatusVec.foreach { status =>
+    status(0) := reqArb.io.status_vec(1)
+    status(1) := mainPipe.io.status_vec_toD(0)
+  }
+  mshr.reserveS1.foreach(_ := reqArb.io.sinkA.fire || reqArb.io.sinkB.fire)
+  mshr.heldMSHR.foreach(_ := reqArb.io.heldMSHR.get)
 
   /* Read and write release buffer */
-  releaseBuf.io.r := reqArb.io.releaseBufRead_s2
+  buffers.releaseRead := reqArb.io.releaseBufRead_s2
   val nestedWriteReleaseBuf,
     sinkCWriteReleaseBuf,
     mpWriteReleaseBuf = Wire(Valid(new MSHRBufWrite()))
-  nestedWriteReleaseBuf.valid := mshrCtl.io.nestedwbDataId.valid
+  nestedWriteReleaseBuf.valid := mshr.nestedwbDataId.valid
   nestedWriteReleaseBuf.bits.data := mainPipe.io.nestedwbData
-  nestedWriteReleaseBuf.bits.id := mshrCtl.io.nestedwbDataId.bits
+  nestedWriteReleaseBuf.bits.id := mshr.nestedwbDataId.bits
   nestedWriteReleaseBuf.bits.beatMask := Fill(beatSize, true.B)
   sinkCWriteReleaseBuf match { case x =>
     x := sinkC.io.releaseBufWrite
-    x.bits.id := mshrCtl.io.releaseBufWriteId
+    x.bits.id := mshr.releaseBufWriteId
   }
   mpWriteReleaseBuf := mainPipe.io.releaseBufWrite
-  releaseBuf.io.w <> VecInit(Seq(
+  buffers.releaseWrites := VecInit(Seq(
     nestedWriteReleaseBuf,
     sinkCWriteReleaseBuf,
     mpWriteReleaseBuf
   ))
 
   /* Read and write refill buffer */
-  refillBuf.io.r := reqArb.io.refillBufRead_s2
-  refillBuf.io.w <> VecInit(Seq(rxdat.io.refillBufWrite, sinkC.io.refillBufWrite))
+  buffers.refillRead := reqArb.io.refillBufRead_s2
+  buffers.refillWrite := sinkC.io.refillBufWrite
+
+  localMSHR match {
+    case Some(controller) =>
+      val rxdat = Module(new RXDAT)
+      val rxrsp = Module(new RXRSP)
+      rxdat.io.out <> io.out.rx.dat
+      rxrsp.io.out <> io.out.rx.rsp
+      controller.io.resps.rxdat := rxdat.io.in
+      controller.io.resps.rxrsp := rxrsp.io.in
+      io_pCrd <> controller.io.pCrd
+      val refillBuf = Module(new MSHRBuffer(wPorts = 2))
+      val releaseBuf = Module(new MSHRBuffer(wPorts = 3))
+      refillBuf.io.r.head := buffers.refillRead
+      refillBuf.io.w := VecInit(Seq(rxdat.io.refillBufWrite, buffers.refillWrite))
+      buffers.refillResp := refillBuf.io.resp.head
+      releaseBuf.io.r.head := buffers.releaseRead
+      releaseBuf.io.w := buffers.releaseWrites
+      buffers.releaseResp := releaseBuf.io.resp.head
+    case None =>
+      io.out.rx.dat.ready := false.B
+      io.out.rx.rsp.ready := false.B
+  }
 
   io.prefetch.foreach { p =>
     p.train <> mainPipe.io.prefetchTrain.get
@@ -225,8 +278,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   prefetchOpt.foreach {
     _ =>
       io.replaceRecord.get := mainPipe.io.replaceRecord.get
-      io.dataRefill.get := mshrCtl.io.dataRefill.get
-      io.busContention.get := mshrCtl.io.busContention.get
+      io.dataRefill.get := mshr.dataRefill.get
+      io.busContention.get := mshr.busContention.get
   }
   prefetchOrTopDownOpt.foreach {
     _ =>
@@ -236,18 +289,14 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
       io.pfSent.get.valid := io.prefetch.fold(false.B)(_.req.fire)
       io.pfSent.get.bits := io.prefetch.fold(MemReqSource.NoWhere.id.U)(p => p.req.bits.pfSource)
   }
-  topDownOpt.foreach (
-    _ => {
-      io.msStatus.get := mshrCtl.io.msStatus.get
-      io.msAlloc.get := mshrCtl.io.msAlloc.get
-    }
-  )
-  io.l2Miss := mshrCtl.io.l2Miss
+  io.msStatus.foreach(_ := localMSHR.get.io.msStatus.get)
+  io.msAlloc.foreach(_ := localMSHR.get.io.msAlloc.get)
+  io.l2Miss := localMSHR.fold(false.B)(_.io.l2Miss)
 
   /* Connect upwards channels */
   val inBuf = cacheParams.innerBuf
   sinkA.io.a <> inBuf.a(io.in.a)
-  io.in.b <> inBuf.b(mshrCtl.io.toSourceB)
+  io.in.b <> inBuf.b(mshr.toSourceB)
   sinkC.io.c <> inBuf.c(io.in.c)
   io.in.d <> inBuf.d(grantBuf.io.d)
   grantBuf.io.e <> inBuf.e(io.in.e)
@@ -258,26 +307,30 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   io.out.tx.req <> txreq.io.out
   io.out.tx.dat <> txdat.io.out
   io.out.tx.rsp <> txrsp.io.out
+  txDatLast.foreach(_ := txdat.io.last.get)
   rxsnp.io.rxsnp <> io.out.rx.snp
-  rxdat.io.out <> io.out.rx.dat
-  rxrsp.io.out <> io.out.rx.rsp
-
-  io_pCrd <> mshrCtl.io.pCrd
 
   /* Connect l2 flush All channel */ 
   sinkA.io.cmoAll.foreach {cmoAll => cmoAll.cmoLineDone := mainPipe.io.cmoLineDone.getOrElse(false.B)}
-  sinkA.io.cmoAll.foreach {cmoAll => cmoAll.mshrValid := VecInit(mshrCtl.io.msInfo.map(m => m.valid)).reduce(_|_)}
+  sinkA.io.cmoAll.foreach {cmoAll => cmoAll.mshrValid := VecInit(mshr.msInfo.map(m => m.valid)).reduce(_|_)}
   sinkA.io.cmoAll.foreach {cmoAll => cmoAll.l2Flush := io.l2Flush.getOrElse(false.B)}
   mainPipe.io.cmoAllBlock.foreach {_ := sinkA.io.cmoAll.map(_.cmoAllBlock).getOrElse(false.B)}
 
   io.l2FlushDone.foreach {_ := RegNext(sinkA.io.cmoAll.map(_.l2FlushDone).getOrElse(false.B))}
+  flushIdle.foreach { idle =>
+    idle := !reqBuf.io.flushPending.get && !sinkA.io.a.valid && !sinkC.io.c.valid && !sinkC.io.task.valid &&
+      !rxsnp.io.pending.get && !status_vec_toTX.map(_.valid).reduce(_ || _) &&
+      !mshr.msInfo.map(_.valid).reduce(_ || _) && !grantBuf.io.grantStatus.map(_.valid).reduce(_ || _) &&
+      !grantBuf.io.d.valid && !mshr.toSourceB.valid && !txreq.io.out.valid && !txrsp.io.out.valid &&
+      !txdat.io.pending.get
+  }
 
   /* CDP Prefetcher Detect Trigger */
   if (hasCDP) {
-    io_cdp_triggers.get <> mainPipe.io.cdp_trigger.get
+    io_cdp_triggers.get.head := mainPipe.io.cdp_trigger.get
   }
 
   /* ===== Hardware Performance Monitor ===== */
-  val perfEvents = Seq(mshrCtl, mainPipe).flatMap(_.getPerfEvents)
+  val perfEvents = localMSHR.toSeq.flatMap(_.getPerfEvents) ++ mainPipe.getPerfEvents
   generatePerfEvent()
 }
