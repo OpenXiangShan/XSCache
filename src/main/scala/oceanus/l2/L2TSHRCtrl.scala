@@ -82,7 +82,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRotateLen")
+      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRotateLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -121,8 +121,31 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     resetTree.branch(s"tshr_${i}_evt_reset", resetBranchDepth, Seq(s"L2TSHR_$i.vPipeEVT"))
   }
 
-  // EVB_Q is the only request-entry pipeline. pipe=true permits simultaneous
-  // enqueue/dequeue; flow=false prevents combinational bypass when empty.
+  private def entryPipeline[T <: Bundle](
+    input: DecoupledIO[T], mode: String, name: String
+  ): DecoupledIO[T] = {
+    if (mode == "direct") {
+      input
+    } else {
+      val pipe = mode == "pipe"
+      val entries = if (pipe) 1 else 2
+      val queue = withReset(controlReset) {
+        Module(new Queue(chiselTypeOf(input.bits), entries = entries, pipe = pipe, flow = false))
+      }
+      queue.suggestName(name)
+      queue.io.enq <> input
+      queue.io.deq
+    }
+  }
+
+  val dnRxSnpEntry = entryPipeline(
+    io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
+  val upRxReqEntry = entryPipeline(
+    io.UpRXREQ, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
+  val upRxEvtEntry = entryPipeline(
+    io.UpRXEVT, paramL2.upRxEvtInputMode, "up_rxevt_entry_queue")
+
+  // PIPE permits full-queue replacement; SKID cuts the queue ready path.
   val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val evb_queue = withReset(controlReset) {
@@ -200,10 +223,10 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
 
   tshrs.foreach { case t =>
-    t.io.UpRXEVT := io.UpRXEVT.bits
-    t.io.DnRXSNP := io.DnRXSNP.bits
+    t.io.UpRXEVT := upRxEvtEntry.bits
+    t.io.DnRXSNP := dnRxSnpEntry.bits
     t.io.UpRXEVB := EVB.bits
-    t.io.UpRXREQ := io.UpRXREQ.bits
+    t.io.UpRXREQ := upRxReqEntry.bits
 
     t.io.UpRXRSP.valid := upRxRspValid && getTSHRIdFromUpTxnID(upRxRspBits.TxnID) === t.tshrId.U
     t.io.UpRXRSP.bits := upRxRspBits
@@ -235,10 +258,10 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     )))
   }
 
-  tshrAlloc.io.fromTSHRCtrl.RXEVT <> io.UpRXEVT
-  tshrAlloc.io.fromTSHRCtrl.RXSNP <> io.DnRXSNP
+  tshrAlloc.io.fromTSHRCtrl.RXEVT <> upRxEvtEntry
+  tshrAlloc.io.fromTSHRCtrl.RXSNP <> dnRxSnpEntry
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
-  tshrAlloc.io.fromTSHRCtrl.RXREQ <> io.UpRXREQ
+  tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
   tshrs.foreach { case t => 
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
