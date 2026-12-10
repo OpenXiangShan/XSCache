@@ -48,6 +48,11 @@ import utility.Code
   * controller input. This elaboration-time option defaults on; disabling it
   * restores the direct input routing.
   *
+  * enableUpRxInputPipeline registers upstream RXRSP/RXDAT together before
+  * TSHR selection and response processing. It adds one cycle to upstream
+  * response processing, without adding a request-entry or DirRd stage.
+  * Disabling it restores direct upstream response routing.
+  *
   * bypassResetGen defaults false: L2Top uses utility.ResetGen for asynchronous
   * assertion and synchronous release. The reset tree uses registered
   * asynchronous branches with bounded-fanout trunks. Enabling bypass preserves
@@ -79,6 +84,7 @@ case class L2Params(
     dirRelSingleCycle: Boolean = true,
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
+    enableUpRxInputPipeline: Boolean = true,
     bypassResetGen: Boolean = false,
     resetInputPipelineStages: Int = 1,
     resetTreeTshrGroupSize: Int = 1,
