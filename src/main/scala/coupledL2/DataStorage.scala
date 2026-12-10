@@ -72,7 +72,7 @@ class DataStorage(implicit p: Parameters) extends L2Module {
     val wdata = Input(new DSBlock)
   })
 
-  val bankedBlocks = localArraySets * cacheParams.ways / dataSetSplit
+  private val bankedBlocks = localArraySets * cacheParams.ways / dataSetSplit
   private val currentReqFire = io.en && io.req.valid
   if (setBankId.isDefined) {
     assert(!currentReqFire || ownsSet(io.req.bits.set), "DataStorage request sent to the wrong set bank")
