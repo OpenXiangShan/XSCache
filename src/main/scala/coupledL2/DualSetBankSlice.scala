@@ -76,7 +76,7 @@ class DualSetBankSlice(implicit p: Parameters) extends CHISlice {
     policies.foreach(_.useBrrip := psel(9))
   }
 
-  private def dispatch[T <: Data](source: DecoupledIO[T], targets: Seq[DecoupledIO[T]],
+  def dispatch[T <: Data](source: DecoupledIO[T], targets: Seq[DecoupledIO[T]],
     bank: Bool, enable: Bool = true.B): Unit = {
     for ((target, index) <- targets.zipWithIndex) {
       target.bits := source.bits
@@ -199,8 +199,8 @@ class DualSetBankSlice(implicit p: Parameters) extends CHISlice {
   io.msAlloc.foreach(_ := mshrCtl.io.msAlloc.get)
   io.l2Miss := mshrCtl.io.l2Miss
 
-  private val bank0Events = lanes.head.getPerfEvents
-  private val bank1Events = lanes(1).getPerfEvents
+  val bank0Events = lanes.head.getPerfEvents
+  val bank1Events = lanes(1).getPerfEvents
   require(bank0Events.map(_._1) == bank1Events.map(_._1))
   val perfEvents = mshrCtl.getPerfEvents ++ bank0Events.zip(bank1Events).map {
     case ((name, count0), (_, count1)) => name -> (count0 + count1)
