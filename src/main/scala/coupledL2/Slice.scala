@@ -57,7 +57,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val dataStorage = Module(new DataStorage())
   val refillBuf = Module(new MSHRBuffer(wPorts = 2))
   val releaseBuf = Module(new MSHRBuffer(wPorts = 3))
-  val putBuf = Option.when(cacheParams.enableStreamStore)(Module(new MSHRBuffer(wPorts = 1)))
+  val putBuf = Option.when(cacheParams.enableStoreOffload)(Module(new MSHRBuffer(wPorts = 1)))
 
   val reqArb = Module(new RequestArb())
   val mainPipe = Module(new MainPipe())
