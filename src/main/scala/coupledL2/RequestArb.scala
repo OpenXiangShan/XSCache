@@ -54,7 +54,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     val hint_s1QueueFull = Input(Bool())
 
     /* send mshrBuf read request */
-    val sinkAPutRead_s2 = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W))
+    val sinkAPutRead_s2 = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W))
     val putBufRead_s2 = ValidIO(new MSHRBufRead)
     val refillBufRead_s2 = ValidIO(new MSHRBufRead)
     val releaseBufRead_s2 = ValidIO(new MSHRBufRead)
@@ -221,7 +221,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     mshr_task_s1.bits.opcode === Grant ||
     mshr_task_s1.bits.opcode === GrantData ||
     mshr_task_s1.bits.opcode === AccessAckData ||
-    cacheParams.enableStreamStore.B && !mshr_task_s1.bits.txChannel.orR &&
+    cacheParams.enableStoreOffload.B && !mshr_task_s1.bits.txChannel.orR &&
       mshr_task_s1.bits.opcode === AccessAck && !mshr_task_s1.bits.putCommit ||
     mshr_task_s1.bits.opcode === CBOAck ||
     mshr_task_s1.bits.mergeA && (
@@ -264,10 +264,10 @@ class RequestArb(implicit p: Parameters) extends L2Module
     )
   )
   // Read the receive slot for the initial Put to write DS or transfer data to putBuf in S3.
-  io.sinkAPutRead_s2.valid := cacheParams.enableStreamStore.B && task_s2.valid &&
+  io.sinkAPutRead_s2.valid := cacheParams.enableStoreOffload.B && task_s2.valid &&
     !task_s2.bits.mshrTask && task_s2.bits.fromA && task_s2.bits.opcode === PutFullData
   io.sinkAPutRead_s2.bits := task_s2.bits.putBufIdx
-  io.putBufRead_s2.valid := cacheParams.enableStreamStore.B && mshrTask_s2 && task_s2.bits.usePutData
+  io.putBufRead_s2.valid := cacheParams.enableStoreOffload.B && mshrTask_s2 && task_s2.bits.usePutData
   io.putBufRead_s2.bits.id := task_s2.bits.mshrId
   io.refillBufRead_s2.valid := mshrTask_s2 && !task_s2.bits.usePutData && (
     releaseRefillData ||

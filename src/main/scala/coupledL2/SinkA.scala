@@ -33,14 +33,14 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
     // Read and release the receive slot when MainPipe writes DS or captures data for putBuf.
-    val putRead = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
+    val putRead = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W)))
     val putResp = ValidIO(new DSBlock)
-    val putRelease = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)))
+    val putRelease = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W)))
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
   })
   assert(!(io.a.valid && io.a.bits.opcode === PutPartialData), "cached PutPartialData is unsupported")
-  if (!cacheParams.enableStreamStore) {
-    assert(!(io.a.valid && io.a.bits.opcode === PutFullData), "STREAM Put is disabled")
+  if (!cacheParams.enableStoreOffload) {
+    assert(!(io.a.valid && io.a.bits.opcode === PutFullData), "Store Offload Put is disabled")
   }
   io.putResp := 0.U.asTypeOf(io.putResp)
   val putBusy = WireDefault(false.B)
@@ -68,8 +68,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.off := parseAddress(a.address)._3 // offset
     task.alias.foreach(_ := a.user.lift(AliasKey).getOrElse(0.U))
     task.opcode := Mux(cmoAllValid, CBOFlush, a.opcode)
-    task.preferLLC := cacheParams.enableStreamStore.B && task.opcode === PutFullData &&
-      a.user.lift(StreamPreferLLCKey).getOrElse(false.B)
+    task.preferLLC := cacheParams.enableStoreOffload.B && task.opcode === PutFullData &&
+      a.user.lift(StoreOffloadPreferLLCKey).getOrElse(false.B)
     task.param := a.param
     task.size := a.size
     task.sourceId := a.source
@@ -142,8 +142,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task
   }
 
-  if (cacheParams.enableStreamStore) {
-    val puts = Module(new StreamPutBuffer)
+  if (cacheParams.enableStoreOffload) {
+    val puts = Module(new PutBuffer)
     val isPut = io.a.bits.opcode === PutFullData
     puts.io.a.valid := io.a.valid && isPut && !cmoAllBlock
     puts.io.a.bits := io.a.bits

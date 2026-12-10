@@ -359,14 +359,14 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       supportsGet = access,
       supportsPutFull = access,
       supportsPutPartial = access,
-      mayDenyPut = cacheParams.enableStreamStore,
+      mayDenyPut = cacheParams.enableStoreOffload,
       supportsHint = access,
       fifoId = None
     )),
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStreamStore)(StreamPreferLLCKey),
+    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStoreOffload)(StoreOffloadPreferLLCKey),
     endSinkId = idsAll * (1 << bankBits)
   )
   val managerNode = TLManagerNode(Seq(managerParameters))
@@ -388,14 +388,14 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
           putPartial = if (m.supportsAcquireT) access else TransferSizes.none,
           hint = access
         ),
-        mayDenyPut = m.mayDenyPut || cacheParams.enableStreamStore,
+        mayDenyPut = m.mayDenyPut || cacheParams.enableStoreOffload,
         fifoId = None
       )
     },
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStreamStore)(StreamPreferLLCKey),
+    requestKeys = cacheParams.reqKey ++ Option.when(cacheParams.enableStoreOffload)(StoreOffloadPreferLLCKey),
     endSinkId = idsAll
   )
 

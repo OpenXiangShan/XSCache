@@ -160,7 +160,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val meta_pft = meta.prefetch.getOrElse(false.B)
   val meta_no_client = !meta.clients.orR
 
-  val req_put = cacheParams.enableStreamStore.B && req.fromA && req.opcode === PutFullData
+  val req_put = cacheParams.enableStoreOffload.B && req.fromA && req.opcode === PutFullData
   val req_put_llc = req_put && req.preferLLC
   val req_put_l2 = req_put && !req.preferLLC
   val req_needT = needT(req.opcode, req.param)
@@ -1110,10 +1110,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val rxdat = io.resps.rxdat
   // Probe core response
   when (c_resp.valid) {
-    // TODO: recover STREAM Put target/victim state after a failed Probe.
+    // TODO: recover Store Offload Put target/victim state after a failed Probe.
     when(req_valid && req_put) {
       assert(!c_resp.bits.denied && !c_resp.bits.corrupt,
-        "STREAM Put Probe error handling is not implemented")
+        "Store Offload Put Probe error handling is not implemented")
     }
 
     when (c_resp.bits.opcode === ProbeAck || c_resp.bits.opcode === ProbeAckData) {
@@ -1166,10 +1166,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   // RXDAT
   val rxdatLastValid = WireInit(false.B)
   when (rxdat.valid) {
-    // TODO: handle CHI data errors associated with a STREAM Put.
+    // TODO: handle CHI data errors associated with a Store Offload Put.
     when(req_valid && req_put) {
       assert(rxdat.bits.respErr.getOrElse(OK) === OK && !rxdat.bits.corrupt,
-        "STREAM Put CHI data error handling is not implemented")
+        "Store Offload Put CHI data error handling is not implemented")
     }
 
     val nderr = rxdat.bits.respErr.getOrElse(OK) === NDERR
@@ -1220,10 +1220,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   // RXRSP
   when (rxrsp.valid) {
-    // TODO: handle STREAM Put permission and victim writeback response errors.
+    // TODO: handle Store Offload Put permission and victim writeback response errors.
     when(req_valid && req_put) {
       assert(rxrsp.bits.respErr.getOrElse(OK) === OK,
-        "STREAM Put CHI response error handling is not implemented")
+        "Store Offload Put CHI response error handling is not implemented")
     }
 
     val nderr = rxrsp.bits.respErr.getOrElse(OK) === NDERR
@@ -1314,10 +1314,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     backoffTimer := 0.U
   }
   when (io.replResp.valid && !replResp.retry) {
-    // TODO: handle a STREAM Put replacement victim with recorded ECC errors.
+    // TODO: handle a Store Offload Put replacement victim with recorded ECC errors.
     when(req_valid && req_put) {
       assert(!replResp.meta.tagErr && !replResp.meta.dataErr,
-        "STREAM Put replacement error handling is not implemented")
+        "Store Offload Put replacement error handling is not implemented")
     }
 
     state.w_replResp := true.B

@@ -67,7 +67,7 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   def isMergeGrantData(t: TaskBundle): Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === GrantData
   def isMergeGrant(t: TaskBundle):     Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === Grant
   def isAccessAckData(t: TaskBundle):  Bool = t.fromA && t.opcode === AccessAckData
-  def isAccessAck(t: TaskBundle): Bool = cacheParams.enableStreamStore.B && t.fromA &&
+  def isAccessAck(t: TaskBundle): Bool = cacheParams.enableStoreOffload.B && t.fromA &&
     !t.txChannel.orR && t.opcode === AccessAck
   def isCBOAck(t: TaskBundle):         Bool = t.fromA && t.opcode === CBOAck
 
