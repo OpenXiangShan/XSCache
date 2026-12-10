@@ -862,9 +862,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   assert(!(snoop_active_ds_q && proxyDS.io.toDS.DSBufWb),
     "DS write arbitration enabled while registered snoop activity is pending")
 
-  // A non-release acceptance must not retire a deferred hit-lock release.
-  vPipeREQ.io.dir_wb_accept := proxyDir.io.wb_accept &&
-    (!vPipeREQ.io.repl_lock_release || proxyDir.io.toDir.REPL_LOCK_RELEASE)
+  vPipeREQ.io.dir_wb_accept := proxyDir.io.wb_accept
+  vPipeREQ.io.dir_repl_lock_release := proxyDir.io.toDir.REPL_LOCK_RELEASE
   vPipeREQ.io.dir_wb_done := proxyDir.io.wb_done
 
   proxyDir.io.wb_cancel := vPipeREQ.io.dir_wb_cancel
