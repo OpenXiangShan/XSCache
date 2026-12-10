@@ -59,8 +59,8 @@ case class MemPageTypeNCField() extends BundleField[Bool](MemPageTypeNC, Output(
 case object VaddrKey extends ControlKey[UInt]("vaddr")
 case class VaddrField(width: Int) extends BundleField[UInt](VaddrKey, Output(UInt(width.W)), _ := 0.U(width.W))
 
-case object StreamPreferLLCKey extends ControlKey[Bool]("streamPreferLLC")
-case class StreamPreferLLCField() extends BundleField[Bool](StreamPreferLLCKey, Output(Bool()), _ := false.B)
+case object StoreOffloadPreferLLCKey extends ControlKey[Bool]("storeOffloadPreferLLC")
+case class StoreOffloadPreferLLCField() extends BundleField[Bool](StoreOffloadPreferLLCKey, Output(Bool()), _ := false.B)
 
 // Pass load_miss_acquire_keyword of upper level cache (L1)
 case object IsKeywordKey extends ControlKey[Bool]("isKeyword")
@@ -81,8 +81,8 @@ case class L2Param(
   replacement: String = "drrip",
   mshrs: Int = 16,
   releaseData: Int = 3,
-  enableStreamStore: Boolean = false,
-  streamPutEntries: Int = 2,
+  enableStoreOffload: Boolean = false,
+  storeOffloadPutEntries: Int = 2,
   /* 0 for dirty alone
    * 1 for dirty and accessed
    * 2 for all except prefetch & !accessed
@@ -158,7 +158,7 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
-  require(streamPutEntries > 0)
+  require(storeOffloadPutEntries > 0)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

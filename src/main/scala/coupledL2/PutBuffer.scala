@@ -24,8 +24,8 @@ import org.chipsalliance.cde.config.Parameters
 import utility.XSPerfAccumulate
 
 /** Full-line A receive slots, held until MainPipe writes DS or captures data for putBuf. */
-class StreamPutBuffer(implicit p: Parameters) extends L2Module {
-  private val entries = cacheParams.streamPutEntries
+class PutBuffer(implicit p: Parameters) extends L2Module {
+  private val entries = cacheParams.storeOffloadPutEntries
   private val idxBits = math.max(1, log2Ceil(entries))
   val io = IO(new Bundle {
     val a = Flipped(Decoupled(new TLBundleA(edgeIn.bundle)))
@@ -57,8 +57,8 @@ class StreamPutBuffer(implicit p: Parameters) extends L2Module {
     assert(io.a.bits.size === offsetBits.U)
     assert(io.a.bits.address(offsetBits - 1, 0) === 0.U)
     assert(io.a.bits.mask.andR)
-    // TODO: support corrupt STREAM Put input and its error response.
-    assert(!io.a.bits.corrupt, "STREAM Put input error handling is not implemented")
+    // TODO: support corrupt Store Offload Put input and its error response.
+    assert(!io.a.bits.corrupt, "Store Offload Put input error handling is not implemented")
     data(slot)(Mux(receiving, beat, 0.U)) := io.a.bits.data
     when(!receiving) {
       allocated(slot) := true.B
@@ -94,7 +94,7 @@ class StreamPutBuffer(implicit p: Parameters) extends L2Module {
     assert(!complete(releaseIdx) && (!receiving || recvIdx =/= io.release.bits))
     allocated(releaseIdx) := false.B
   }
-  XSPerfAccumulate("stream_put_beats", io.a.fire)
-  XSPerfAccumulate("stream_put_full", io.a.valid && !io.a.ready)
-  XSPerfAccumulate("stream_put_tasks", io.task.fire)
+  XSPerfAccumulate("store_offload_put_beats", io.a.fire)
+  XSPerfAccumulate("store_offload_put_full", io.a.valid && !io.a.ready)
+  XSPerfAccumulate("store_offload_put_tasks", io.task.fire)
 }

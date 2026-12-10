@@ -73,7 +73,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val sourceId = UInt(sourceIdBits.W)     // tilelink sourceID
 
   // SinkA receive slot; data write DS directly or pass through MainPipe to putBuf[mshrId] in S5.
-  val putBufIdx = UInt(math.max(1, log2Ceil(cacheParams.streamPutEntries)).W)
+  val putBufIdx = UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W)
   val putCommit = Bool()
   val usePutData = Bool()
   val preferLLC = Bool() // Incoming Put hint; resolved to the bypass decision at MSHR allocation.
