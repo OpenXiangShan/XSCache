@@ -54,6 +54,9 @@ trait HasCoupledL2Parameters {
   def beatSize = blockBytes / beatBytes
 
   def wayBits = log2Ceil(cacheParams.ways)
+  def fdpInsertPositionBits = log2Ceil(cacheParams.ways + 1)
+  def fdpMidPosition = (cacheParams.ways / 2).max(1)
+  def fdpMruMinusTwoPosition = (cacheParams.ways - 2).max(1)
   def setBits = log2Ceil(cacheParams.sets)
   def offsetBits = log2Ceil(blockBytes)
   def beatBits = offsetBits - log2Ceil(beatBytes)
@@ -989,22 +992,23 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       val intervalEnd = nextEvictions >= intervalEvictions.U
       evictions := Mux(intervalEnd, 0.U, nextEvictions)
 
-      val midPosition = (cacheParams.ways / 2).max(1).U(wayBits.W)
-      val quarterPosition = (cacheParams.ways / 4).max(1).U(wayBits.W)
+      val mruPosition = cacheParams.ways.U(fdpInsertPositionBits.W)
+      val mruMinusTwoPosition = fdpMruMinusTwoPosition.U(fdpInsertPositionBits.W)
+      val midPosition = fdpMidPosition.U(fdpInsertPositionBits.W)
       def pollutionFeedback(missCount: UInt, pollutionCount: UInt): (UInt, UInt, UInt, UInt) = {
         val misses = RegInit(0.U(40.W))
         val polluted = RegInit(0.U(40.W))
         val previousMisses = RegInit(0.U(48.W))
         val previousPolluted = RegInit(0.U(48.W))
-        val position = RegInit(midPosition)
+        val position = RegInit(mruPosition)
         val nextMisses = misses + missCount
         val nextPolluted = polluted + pollutionCount
         // Eight fractional bits preserve small counts across the half-weight update.
         val averageMisses = (previousMisses +& (nextMisses << 8)) >> 1
         val averagePolluted = (previousPolluted +& (nextPolluted << 8)) >> 1
         // Pollution thresholds are 25% and 0.5%. Compare without division.
-        val nextPosition = Mux((averagePolluted << 2) > averageMisses, 1.U,
-          Mux(averagePolluted * 200.U > averageMisses, quarterPosition, midPosition))
+        val nextPosition = Mux((averagePolluted << 2) > averageMisses, midPosition,
+          Mux(averagePolluted * 200.U > averageMisses, mruMinusTwoPosition, mruPosition))
         val hasSample = intervalEnd && nextMisses =/= 0.U
         misses := Mux(intervalEnd, 0.U, nextMisses)
         polluted := Mux(intervalEnd, 0.U, nextPolluted)
@@ -1045,8 +1049,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
             val sampledPollutionMisses = UInt(40.W)
             val taggedDemandMisses = UInt(40.W)
             val taggedPollutionMisses = UInt(40.W)
-            val samplerInsertPosition = UInt(wayBits.W)
-            val taggedInsertPosition = UInt(wayBits.W)
+            val samplerInsertPosition = UInt(fdpInsertPositionBits.W)
+            val taggedInsertPosition = UInt(fdpInsertPositionBits.W)
           })
           window.sampledDemandMisses := sampledMisses
           window.sampledPollutionMisses := sampledPollution

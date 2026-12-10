@@ -194,7 +194,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     val replWayOH = Output(UInt(cacheParams.ways.W))
     val cmoHitInvalid = Output(Bool())
     val retryFastFwd = Output(Bool())
-    val fdpInsertPosition = Option.when(cacheParams.enableFdpInsertion)(Input(UInt(wayBits.W)))
+    val fdpInsertPosition = Option.when(cacheParams.enableFdpInsertion)(Input(UInt(fdpInsertPositionBits.W)))
     val fdpEvents = Option.when(cacheParams.enableFdpInsertion)(Output(new FdpInsertionEvents))
   })
 
@@ -373,13 +373,17 @@ class Directory(implicit p: Parameters) extends L2Module {
   val replaceOH = WireInit(UInt(ways.W), 0.U)
   val (inv, invalidWay, invOH) = invalid_way_sel(metaAll_s3)
   val chosenOH = Mux(inv, invOH, replaceOH)
-  // for retry bug fixing: if the chosenway not in freewaymask, choose another way
-  val finalReplOH = Mux(
-    Mux1H(chosenOH, freeWayMask_s3),
-    chosenOH,
-    MaskToOH(freeWayMask_s3)
-  )
   val hit_s3 = Cat(hitVec).orR || req_s3.cmoAll
+  val chosenWayFree = (chosenOH & freeWayMask_s3).orR
+  val fallbackArb = Module(new RRArbiter(Bool(), ways, true))
+  for (way <- 0 until ways) {
+    fallbackArb.io.in(way).valid := freeWayMask_s3(way)
+    fallbackArb.io.in(way).bits := false.B
+  }
+  // Advance the round-robin pointer only when a refill uses the fallback.
+  fallbackArb.io.out.ready := refillReqValid_s3 && !hit_s3 && !chosenWayFree
+  val fallbackOH = Mux(fallbackArb.io.out.valid, UIntToOH(fallbackArb.io.chosen, ways), 0.U(ways.W))
+  val finalReplOH = Mux(chosenWayFree, chosenOH, fallbackOH)
   val wayOH_s3 = Mux(req_s3.cmoAll, cmoWayOH_s3, Mux(hit_s3, hitOH, finalReplOH))
   val way_s3 = OHToUInt(wayOH_s3)
   val meta_s3 = Mux1H(wayOH_s3, metaAll_s3)
@@ -584,7 +588,7 @@ class Directory(implicit p: Parameters) extends L2Module {
       lru.get_insert_state(repl_state_s3, way_s3, io.fdpInsertPosition.get),
       lru.get_next_state(repl_state_s3, way_s3))
     replacer_sram_opt.get.io.w(replacerWen, nextState, set_s3, 1.U)
-    Seq(1, (ways / 4).max(1), (ways / 2).max(1)).distinct.foreach { position =>
+    Seq(fdpMidPosition, fdpMruMinusTwoPosition, ways).distinct.foreach { position =>
       XSPerfAccumulate(s"fdp_prefetch_insert_position_$position", prefetchFill && io.fdpInsertPosition.get === position.U)
     }
   } else {
