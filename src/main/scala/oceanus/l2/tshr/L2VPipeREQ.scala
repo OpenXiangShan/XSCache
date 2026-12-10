@@ -852,7 +852,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   io.DnTXREQ.valid := s_dn_txreq
   io.DnTXREQ.bits.QoS.get := 14.U // Default at 14, (**DOT NOT use 15**, maybe better policy in future)
-  io.DnTXREQ.bits.TgtID.get := 0.U // Support E-SAM only currently
+  io.DnTXREQ.bits.TgtID.get := Mux(txreq_pcrdreturn, p_retryack_srcid, 0.U) // E-SAM except credit return
   io.DnTXREQ.bits.SrcID.get := io.consts.nodeId
   io.DnTXREQ.bits.TxnID.get := Mux(txreq_pcrdreturn, 0.U, dnTxnID)
   io.DnTXREQ.bits.ReturnNID_StashNID_SLCRepHint.get := 0.U // Not providing SLCRepHint/StashNID, default to 0
@@ -862,6 +862,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.DnTXREQ.bits.Size.get := Mux(txreq_pcrdreturn, 0.U, txreq_size)
   assert(!(io.DnTXREQ.fire && io.DnTXREQ.bits.Opcode.get =/= CHI_PCrdReturn.U && io.DnTXREQ.bits.Size.get === 0.U),
     "TSHR @ %m REQ vPipe issuing non-PCrdReturn TXREQ with Size=0")
+  assert(!(io.DnTXREQ.fire && txreq_pcrdreturn && io.DnTXREQ.bits.TgtID.get =/= p_retryack_srcid),
+    "TSHR @ %m REQ vPipe issued PCrdReturn to a non-credit-provider target")
   io.DnTXREQ.bits.Addr.get := Mux(txreq_pcrdreturn, 0.U, io.tshr_paddr)
   io.DnTXREQ.bits.NS.get := 0.U // TODO: confirm default NS value or NS mechanism
   io.DnTXREQ.bits.LikelyShared.get := Mux(txreq_pcrdreturn, 0.U, txreq_likelyshared)
