@@ -99,7 +99,6 @@ class CompressingQueue[T <: Data](gen: T, supportEject: Boolean = false) extends
     val enq = Flipped(Decoupled(gen))
     val deq = Decoupled(gen)
     val eject = if (supportEject) Some(Input(Bool())) else None
-    val buffered = if (supportEject) Some(Output(Vec(2, Valid(gen)))) else None
   })
 
   val head = Reg(gen)
@@ -112,13 +111,6 @@ class CompressingQueue[T <: Data](gen: T, supportEject: Boolean = false) extends
   io.enq.ready := !tailValid
   io.deq.valid := headValid
   io.deq.bits := head
-
-  io.buffered.foreach { buffered =>
-    buffered(0).valid := headValid
-    buffered(0).bits := head
-    buffered(1).valid := tailValid
-    buffered(1).bits := tail
-  }
 
   val dropHead = io.deq.fire || io.eject.getOrElse(false.B)
   when (dropHead) {

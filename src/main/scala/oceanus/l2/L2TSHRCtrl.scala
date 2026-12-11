@@ -82,7 +82,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRetry", "evbBlockedLen")
+      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -176,15 +176,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val evbEject = evb_queue.io.deq.valid && !evb_queue.io.deq.ready && !evb_queue.io.enq.ready
   evb_queue.io.eject.get := evbEject
 
-  // Buffered source IDs suppress duplicate admission without per-TSHR queued state.
-  val evbBuffered = evb_queue.io.buffered.get.map { entry =>
-    Mux(entry.valid, UIntToOH(entry.bits.TshrId, paramL2.mshrSize), 0.U(paramL2.mshrSize.W))
-  }.reduce(_ | _)
-  val evbRetry = withReset(controlReset) {
+  // Register ejection notification for one cycle to isolate retry backpressure.
+  val evb_retry = withReset(controlReset) {
     RegInit(0.U(paramL2.mshrSize.W))
   }
-  evbRetry := Mux(evbEject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
-  val evbBlocked = evbBuffered | evbRetry
+  evb_retry := Mux(evbEject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
 
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
@@ -305,22 +301,16 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- TX channel connections
   // Admission advances only on enqueue. A rejected head in a full queue is
   // ejected so an independently deliverable EVB can expose the dependency escape.
-  val evbArbInputs = tshrs.zipWithIndex.map { case (t, i) =>
-    val producer = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
-    val allow = !evbBlocked(i)
-    producer.valid := t.io.UpTXEVB.valid && allow
-    producer.bits := t.io.UpTXEVB.bits
-    t.io.UpTXEVB.ready := producer.ready && allow
-    t.io.evbCommit := EVB.fire && EVB.bits.TshrId === i.U
-    producer
+  tshrs.foreach { t =>
+    t.io.evb_retry := evb_retry(t.tshrId)
   }
   withReset(resetBranch("up_txevb_reset")) {
-    hierarchicalFastArb(evbArbInputs, arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = false)
+    hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = false)
   }
 
   XSPerfAccumulate("TSHRsToUpTXEVB_blocked", EVB.valid && !EVB.ready)
   XSPerfAccumulate("TSHRsToUpTXEVB_eject", evbEject)
-  XSPerfAccumulate("TSHRsToUpTXEVB_retry", evbRetry.orR)
+  XSPerfAccumulate("TSHRsToUpTXEVB_retry", evb_retry.orR)
   val evbBlockedLen = withReset(controlReset) {
     RegInit(0.U(32.W))
   }
