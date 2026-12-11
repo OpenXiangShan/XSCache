@@ -52,6 +52,12 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXEVT = Flipped(Decoupled(new FlitEVT))
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
     val UpRXREQ = Flipped(Decoupled(new FlitREQ))
+    // Scheme-A sideband: the top-level prefetch-only path probes history
+    // before joining the demand/REQ arbiter.  The original UpRXREQ remains
+    // the mixed allocator input for compatibility.
+    val prefetchLookup = Flipped(Valid(UInt((paramL2.physicalAddrWidth - 6).W)))
+    val prefetchHistoryHit = Output(Bool())
+    val prefetchHistoryConsumed = Input(Bool())
     val historyClear = Output(Vec(nMSHR + 1, Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
     val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
 
@@ -105,8 +111,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.consts.pfSrcID := io.consts.pfSrcID
   }
 
-  // All per-slice request sources have already been merged here. History
-  // hits handshake upstream even while the allocator cannot accept work.
+  // History stays local to the slice; only the dedicated internal prefetch
+  // candidate probes it. Accepted Invalid snoops still clear before lookup.
   val prefetchBuffer = Some(Module(new L2PrefetchBuffer(paramL2.prefetchBufferEntries, 1, nMSHR)))
   val history = prefetchBuffer.get
   val updates = Module(new L2PrefetchHistoryUpdates(2 * nMSHR, nMSHR + 1))
@@ -121,16 +127,12 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     updates.io.in(2*i+1) := t.io.historyUpdate(1)
   }
   history.io.fill <> updates.io.out
-  val entrancePrefetch = io.UpRXREQ.bits.SrcID === io.consts.pfSrcID &&
-    io.UpRXREQ.bits.Opcode === StashShared.U
-  history.io.lookup(0).valid := io.UpRXREQ.valid && entrancePrefetch
-  history.io.lookup(0).bits := io.UpRXREQ.bits.Addr >> 6
-  val historyFiltered = paramL2.prefetchHistoryFilterEnable.B && history.io.hit(0)
+  history.io.lookup(0) := io.prefetchLookup
+  io.prefetchHistoryHit := history.io.hit(0)
+  // No address filter exists on the mixed REQ/allocator path.
   val admittedREQ = Wire(Decoupled(new FlitREQ))
-  admittedREQ.bits := io.UpRXREQ.bits
-  admittedREQ.valid := io.UpRXREQ.valid && !historyFiltered
-  io.UpRXREQ.ready := historyFiltered || admittedREQ.ready
-  XSPerfAccumulate("pfhistory_filtered", io.UpRXREQ.fire && historyFiltered)
+  admittedREQ <> io.UpRXREQ
+  XSPerfAccumulate("pfhistory_filtered", io.prefetchHistoryConsumed)
 
   tshrs.foreach { case t => 
     t.io.UpRXEVT := io.UpRXEVT.bits

@@ -361,13 +361,21 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }
   } else Nil
   val recvReqFire = pfRecvReqs.map(_.fire).reduceOption(_ || _).getOrElse(false.B)
-  // Producer-to-slice boundary, alongside the existing downstream-read counts.
-  // This corresponds to coupledL2 TopDownMonitor's l2prefetchSent boundary (slice admission).
+  // All internal sources share this history boundary; no buffering is added.
+  val pfAdmissions = slices.map { s =>
+    val gate = Module(new L2PrefetchAdmission)
+    s.io.prefetchLookup := gate.io.lookup
+    gate.io.hit := s.io.prefetchHistoryHit
+    s.io.prefetchHistoryConsumed := gate.io.filtered
+    gate
+  }
+  // Compatibility: sent_to_slice retains the old processed-request boundary
+  // Q (including history consumption). pfhistory_entered_allocator is E.
   for ((name, source) <- Seq("vbop" -> L2PfSource.BOP, "pbop" -> L2PfSource.PBOP,
     "sms" -> L2PfSource.SMS, "stream" -> L2PfSource.Stream, "stride" -> L2PfSource.Stride,
     "berti" -> L2PfSource.Berti, "cdp" -> L2PfSource.CDP, "tp" -> L2PfSource.TP, "nl" -> L2PfSource.NL)) {
-    val sent = slices.map { s =>
-      val req = s.io.UpRXREQ
+    val sent = pfAdmissions.map { gate =>
+      val req = gate.io.in
       req.fire && req.bits.SrcID === config.pfSrcID.U && L2PrefetchTxnID.decode(req.bits.TxnID) === source.U
     }
     XSPerfAccumulate(s"pfB_${name}_sent_to_slice", PopCount(sent))
@@ -705,10 +713,17 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       q.io.deq.ready := out.ready && recvControlEnable && prefetchIssueAllowed
       out
     }.toSeq
-    val reqInputs = slice_io_UpRXREQ_remote +: (pfRecvReqs.lift(i).toSeq ++ fallback ++ pfQueues.lift(i).toSeq)
-    arb(reqInputs, slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    val gate = pfAdmissions(i)
+    val pfInputs = pfRecvReqs.lift(i).toSeq ++ fallback ++ pfQueues.lift(i).toSeq
+    if (pfInputs.nonEmpty) arb(pfInputs, gate.io.in, Some(s"PrefetchREQ_$i"))
+    else { gate.io.in.valid := false.B; gate.io.in.bits := 0.U.asTypeOf(gate.io.in.bits) }
+    // Preserve external > direct Recv > fallback > source-queue priority.
+    arb(Seq(slice_io_UpRXREQ_remote, gate.io.out), slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    XSPerfAccumulate(s"pfhistory_slice${i}_processed", gate.io.in.fire)
+    XSPerfAccumulate(s"pfhistory_slice${i}_entered_allocator", gate.io.out.fire)
+    assert(gate.io.in.fire === (gate.io.filtered || gate.io.out.fire))
     slice.io.UpRXREQTrain.foreach { context =>
-      // fire includes both routing arbiters and the allocator acceptance.
+      // Only actual external allocator acceptance supplies training context.
       // Internal Recv/BOP and Type-4 inputs have no training VA/context.
       val candidates = io.pfTrain.get.zipWithIndex.map { case (train, j) =>
         val compact = Wire(new L2PrefetchTrainContext)

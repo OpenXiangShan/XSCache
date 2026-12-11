@@ -18,14 +18,18 @@ class PrefetchHistoryTop(cfg: L2Configuration)(implicit p: Parameters) extends T
   val filtered = IO(Output(Bool()))
   val admitted = IO(Output(Bool()))
   val recvFire = IO(Output(Bool()))
+  val mixedFire = IO(Output(Bool()))
+  val mixedPrefetch = IO(Output(Bool()))
   val fallbackEnq = IO(Output(Bool()))
   val queueFire = IO(Output(Bool()))
   val queuePA = IO(Output(UInt(48.W)))
   val removes = IO(Output(Vec(nMSHR + 1, Valid(UInt(42.W)))))
   val confirmations = IO(Output(Vec(nMSHR, Vec(2, Valid(UInt(42.W))))))
   occupancy := bore(slice.prefetchBuffer.get.io.occupancy)
-  filtered := (bore(slice.io.UpRXREQ.valid) && bore(slice.io.UpRXREQ.ready)) && bore(slice.historyFiltered)
+  filtered := bore(slice.io.prefetchHistoryConsumed)
   admitted := (bore(slice.admittedREQ.valid) && bore(slice.admittedREQ.ready))
+  mixedFire := bore(slice.io.UpRXREQ.valid) && bore(slice.io.UpRXREQ.ready)
+  mixedPrefetch := bore(slice.io.UpRXREQ.bits.SrcID) === cfg.pfSrcID.U
   recvFire := (bore(module.pfRecvReqs.head.valid) && bore(module.pfRecvReqs.head.ready))
   fallbackEnq := module.pfObservationQueues.map { case (_, _, q) => bore(q.io.enq.valid) }.reduce(_ || _)
   queueFire := (bore(module.pfQueues.head.valid) && bore(module.pfQueues.head.ready))
@@ -145,6 +149,19 @@ object TestTop_L2PrefetchHistory extends App with ChiselSim {
     assert(admits-before==(if(filtering)0 else 1) && drops==(if(filtering)1 else 0))
     val beforeDemand=admits;demand(a)
     assert(admits==beforeDemand+1 && reads.count(_==a)==1 && n(d.occupancy)==1)
+    // Same real Top cycle: an external demand with a history-matching PA
+    // reaches the allocator while an internal history hit independently drains.
+    if(filtering) {
+      val id=startDemand(a)
+      val r=d.io.pfRecv.get
+      r.addr.poke(a.U);r.pf_source.poke(MemReqSource.Prefetch2L2Stream.id.U)
+      r.addr_valid.poke(true.B)
+      assert(b(d.filtered) && b(d.recvFire) && b(d.mixedFire) && !b(d.mixedPrefetch),
+        "demand admission and history consumption must happen on the same edge")
+      assert(b(d.io.t4p.head.UpREQ.ready))
+      tick();r.addr_valid.poke(false.B);up.clearUpReq();drain()
+      assert(returned(BigInt(id))==2)
+    }
     snoop(a,0x02);recv(a);drain()
     assert(reads.count(_==a)==1 && n(d.occupancy)==1,"downgrade must retain history")
     snoop(a,0x0a);assert(n(d.occupancy)==0)
