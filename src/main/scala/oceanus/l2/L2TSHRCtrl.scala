@@ -173,14 +173,14 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   evb_queue.io.enq <> arbEVB
   EVB <> evb_queue.io.deq
 
-  val evbEject = evb_queue.io.deq.valid && !evb_queue.io.deq.ready && !evb_queue.io.enq.ready
-  evb_queue.io.eject.get := evbEject
+  val evb_eject = evb_queue.io.deq.valid && !evb_queue.io.deq.ready && !evb_queue.io.enq.ready
+  evb_queue.io.eject.get := evb_eject
 
   // Register ejection notification for one cycle to isolate retry backpressure.
   val evb_retry = withReset(controlReset) {
     RegInit(0.U(paramL2.mshrSize.W))
   }
-  evb_retry := Mux(evbEject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
+  evb_retry := Mux(evb_eject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
 
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
@@ -309,7 +309,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
 
   XSPerfAccumulate("TSHRsToUpTXEVB_blocked", EVB.valid && !EVB.ready)
-  XSPerfAccumulate("TSHRsToUpTXEVB_eject", evbEject)
+  XSPerfAccumulate("TSHRsToUpTXEVB_eject", evb_eject)
   XSPerfAccumulate("TSHRsToUpTXEVB_retry", evb_retry.orR)
   val evbBlockedLen = withReset(controlReset) {
     RegInit(0.U(32.W))
