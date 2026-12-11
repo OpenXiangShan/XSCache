@@ -32,17 +32,15 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
-    // Read and release the receive slot when MainPipe writes DS or captures data for putBuf.
+    // Read the receive slot in S2 and return the full line in S3.
     val putRead = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W)))
-    val putResp = ValidIO(new DSBlock)
-    val putRelease = Flipped(ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W)))
+    val putResp = Output(new DSBlock)
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
   })
   assert(!(io.a.valid && io.a.bits.opcode === PutPartialData), "cached PutPartialData is unsupported")
   if (!cacheParams.enableStoreOffload) {
     assert(!(io.a.valid && io.a.bits.opcode === PutFullData), "Store Offload Put is disabled")
   }
-  io.putResp := 0.U.asTypeOf(io.putResp)
   val putBusy = WireDefault(false.B)
 
   // flush L2 all control defines
@@ -143,29 +141,29 @@ class SinkA(implicit p: Parameters) extends L2Module {
   }
 
   if (cacheParams.enableStoreOffload) {
-    val puts = Module(new PutBuffer)
+    val dataBuf = Module(new PutBuffer)
     val isPut = io.a.bits.opcode === PutFullData
-    puts.io.a.valid := io.a.valid && isPut && !cmoAllBlock
-    puts.io.a.bits := io.a.bits
-    puts.io.header := fromTLAtoTaskBundle(io.a.bits)
-    puts.io.read := io.putRead
-    puts.io.release := io.putRelease
-    io.putResp := puts.io.resp
-    putBusy := puts.io.busy || puts.io.a.fire
+    dataBuf.io.a.valid := io.a.valid && isPut && !cmoAllBlock
+    dataBuf.io.a.bits := io.a.bits
+    dataBuf.io.header := fromTLAtoTaskBundle(io.a.bits)
+    dataBuf.io.read := io.putRead
+    io.putResp := dataBuf.io.resp
+    putBusy := dataBuf.io.busy || dataBuf.io.a.fire
 
     // Serve regular A requests first, then buffered Puts, then local prefetches.
     val tasks = Module(new Arbiter(new TaskBundle, 2 + prefetchOpt.size))
     tasks.io.in(0).valid := (io.a.valid && !isPut && !cmoAllBlock) || cmoAllValid
     tasks.io.in(0).bits := fromTLAtoTaskBundle(io.a.bits)
-    tasks.io.in(1) <> puts.io.task
+    tasks.io.in(1) <> dataBuf.io.task
     io.prefetchReq.foreach { req =>
       tasks.io.in(2).valid := req.valid && !cmoAllBlock
       tasks.io.in(2).bits := fromPrefetchReqtoTaskBundle(req.bits)
       req.ready := tasks.io.in(2).ready && !cmoAllBlock
     }
     io.task <> tasks.io.out
-    io.a.ready := !cmoAllBlock && Mux(isPut, puts.io.a.ready, tasks.io.in(0).ready)
+    io.a.ready := !cmoAllBlock && Mux(isPut, dataBuf.io.a.ready, tasks.io.in(0).ready)
   } else {
+    io.putResp := 0.U.asTypeOf(io.putResp)
     if (prefetchOpt.nonEmpty) {
       io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
       io.task.bits := Mux(
