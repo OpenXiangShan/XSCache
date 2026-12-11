@@ -56,6 +56,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val UpTXDAT = Decoupled(new FlitDnDAT)
 
     val UpTXEVB = Decoupled(new L2VPipeREQ.FlitEVB)
+    val evb_retry = Input(Bool())
 
     val tshr_paddr = Input(UInt(paramL2.physicalAddrWidth.W))
 
@@ -1931,6 +1932,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (txreq_evictback_peer) {
     s_evict_up_evict := false.B
   }
+  when (io.evb_retry) {
+    s_evict_up_evict := true.B
+  }
 
   val lock_on_miss = p_prefill_miss && io.repl_done
   val lock_on_hit = p_prefill_hit && !io.repl_done
@@ -2048,7 +2052,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   //    to the replacing way and hence, this compensational re-triggering matters.
   io.ds_wb_aux := unlock_ds
   
-  io.UpTXEVB.valid := s_evict_up_evict
+  io.UpTXEVB.valid := s_evict_up_evict && !io.evb_retry
   io.UpTXEVB.bits.TshrId := io.consts.tshrId
   io.UpTXEVB.bits.Addr := io.repl_resp.paddr
   io.UpTXEVB.bits.Way := io.repl_resp.way

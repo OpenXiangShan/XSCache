@@ -82,7 +82,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRotateLen")
+      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -168,10 +168,19 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val evb_queue = withReset(controlReset) {
-    Module(new CompressingQueue(new L2VPipeREQ.FlitEVB))
+    Module(new CompressingQueue(new L2VPipeREQ.FlitEVB, supportEject = true))
   }
   evb_queue.io.enq <> arbEVB
   EVB <> evb_queue.io.deq
+
+  val evb_eject = evb_queue.io.deq.valid && !evb_queue.io.deq.ready && !evb_queue.io.enq.ready
+  evb_queue.io.eject.get := evb_eject
+
+  // Register ejection notification for one cycle to isolate retry backpressure.
+  val evb_retry = withReset(controlReset) {
+    RegInit(0.U(paramL2.mshrSize.W))
+  }
+  evb_retry := Mux(evb_eject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
 
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
@@ -269,7 +278,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- TSHR Allocation connections
   val tshrAlloc = withReset(resetBranch("tshr_alloc_reset")) {
     Module(new L2TSHRAlloc(new L2TSHRAllocConfig(
-      cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
+      cluster = Seq(Seq(L2TSHRAllocTarget.EVT, L2TSHRAllocTarget.EVB), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
       resv = Seq(
         (paramL2.mshrSize - 1, L2TSHRResvTarget.L2EVB),
         (paramL2.mshrSize - 2, L2TSHRResvTarget.L1EVT),
@@ -282,7 +291,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
-  tshrs.foreach { case t => 
+  tshrs.foreach { case t =>
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
     tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
     t.io.fromAlloc := tshrAlloc.io.toTSHR(t.tshrId)
@@ -290,29 +299,28 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // ----------------------------------------------------------------
 
   // -- TX channel connections
-  // rotateOnBlock: a head EVB rejected by the allocator (nest target's rbeEVB
-  // full, or Clause-A drain refusal mid-refill) must not seal this channel —
-  // the refill TSHRs whose commits would unblock it may hold EVBs queued behind
-  // that head (s5011 deadlock: T1/T2/T10 circular wait). Rotate past the blocked
-  // head so deliverable EVBs drain; the blocked one re-participates next rotation.
+  // Admission advances only on enqueue. A rejected head in a full queue is
+  // ejected so an independently deliverable EVB can expose the dependency escape.
+  tshrs.foreach { t =>
+    t.io.evb_retry := evb_retry(t.tshrId)
+  }
   withReset(resetBranch("up_txevb_reset")) {
-    hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
+    hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = false)
   }
 
-  // rotateOnBlock observability: every blocked (valid && !ready) cycle rotates the
-  // RR base once; the histogram records the consecutive-rotation length of each
-  // blocked episode, so a pathological spin shows up as a long tail.
-  XSPerfAccumulate("TSHRsToUpTXEVB_rotateOnBlock", EVB.valid && !EVB.ready)
-  val evbRotateLen = withReset(controlReset) {
+  XSPerfAccumulate("TSHRsToUpTXEVB_blocked", EVB.valid && !EVB.ready)
+  XSPerfAccumulate("TSHRsToUpTXEVB_eject", evb_eject)
+  XSPerfAccumulate("TSHRsToUpTXEVB_retry", evb_retry.orR)
+  val evbBlockedLen = withReset(controlReset) {
     RegInit(0.U(32.W))
   }
   when (EVB.fire) {
-    evbRotateLen := 0.U
+    evbBlockedLen := 0.U
   }.elsewhen (EVB.valid && !EVB.ready) {
-    evbRotateLen := evbRotateLen + 1.U
+    evbBlockedLen := evbBlockedLen + 1.U
   }
-  XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 0, 40, 2, right_strict = true)
-  XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 40, 800, 40, left_strict = true)
+  XSPerfHistogram("TSHRsToUpTXEVB_blocked_len", evbBlockedLen, EVB.fire, 0, 40, 2, right_strict = true)
+  XSPerfHistogram("TSHRsToUpTXEVB_blocked_len", evbBlockedLen, EVB.fire, 40, 800, 40, left_strict = true)
 
   withReset(resetBranch("up_txsnp_reset")) {
     fastArb(tshrs.map(_.io.UpTXSNP), io.UpTXSNP, Some("TSHRsToUpTXSNP"))
