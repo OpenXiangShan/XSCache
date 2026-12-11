@@ -20,7 +20,9 @@ pfhistory_filtered is H (gate consumes a history hit), and
 pfhistory_sliceN_entered_allocator is E (gate output fire). Q = H + E on
 every edge, including an arbitrary finite measurement window with consistent
 perf clean/dump boundaries; there is no pipeline residue between these three.
-Pending candidates that have not fired belong to none of Q/H/E.
+Pending candidates that have not fired belong to none of Q/H/E. Existing
+source-queue stale/sameAsChosen/issue-off drops and queue overwrites occur
+before this boundary and also belong to none of Q/H/E.
 The nine pfB_*_sent_to_slice fields retain their old Q semantics, including
 history hits, at the new dedicated gate input. They cover source codes 1..9;
 the explicit Q also covers source code 0, if ever offered. They are not E.
@@ -45,4 +47,5 @@ the gate a pure combinational pass-through, preserves the flattened priority,
 and disables independent hit consumption; existing lastIssuedAddr queue dedup
 is deliberately retained, as in the reference RTL.
 
-Validation results and the observation qualification are recorded separately.
+See [owner qualification](prefetch-owner-observation.md) and
+[local validation](prefetch-plan-a-validation.md) for boundaries and results.

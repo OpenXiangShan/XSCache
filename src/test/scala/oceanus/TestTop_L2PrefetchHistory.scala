@@ -31,8 +31,10 @@ class PrefetchHistoryTop(cfg: L2Configuration)(implicit p: Parameters) extends T
   mixedFire := bore(slice.io.UpRXREQ.valid) && bore(slice.io.UpRXREQ.ready)
   mixedPrefetch := bore(slice.io.UpRXREQ.bits.SrcID) === cfg.pfSrcID.U
   recvFire := (bore(module.pfRecvReqs.head.valid) && bore(module.pfRecvReqs.head.ready))
-  fallbackEnq := module.pfObservationQueues.map { case (_, _, q) => bore(q.io.enq.valid) }.reduce(_ || _)
-  queueFire := (bore(module.pfQueues.head.valid) && bore(module.pfQueues.head.ready))
+  fallbackEnq := (module.pfObservationQueues.map { case (_, _, q) => bore(q.io.enq.valid) } ++
+    module.recvFallback.map(q => bore(q.io.enq.valid))).reduce(_ || _)
+  queueFire := (bore(module.pfQueues.head.valid) && bore(module.pfQueues.head.ready)) ||
+    module.recvFallback.map(q => bore(q.io.deq.valid) && bore(q.io.deq.ready)).reduceOption(_ || _).getOrElse(false.B)
   queuePA := bore(module.pfQueues.head.bits.Addr)
   removes := bore(slice.io.historyClear)
   slice.tshrs.zipWithIndex.foreach { case(t,i) => confirmations(i) := bore(t.io.historyUpdate) }
@@ -41,7 +43,9 @@ class PrefetchHistoryTop(cfg: L2Configuration)(implicit p: Parameters) extends T
 object TestTop_L2PrefetchHistory extends App with ChiselSim {
   Constantin.init(false)
   val filtering = !args.contains("--filter-off")
-  val cfg = new L2Configuration(8, true, Seq(0), pfRecvEnable = true, pfCtrlEnable = true)
+  val stub = args.contains("--stub")
+  val cfg = new L2Configuration(8, true, Seq(0), pfRecvEnable = true, pfCtrlEnable = true,
+    pfTlbEnable = stub, pfTrainEnable = stub, vbopStubEnable = stub)
   implicit val simulator: HasSimulator = PFSimulator.bounded
   simulate(new PrefetchHistoryTop(cfg)(PrefetchBufferTestParams(filtering))) { d =>
     def b(x: Bool): Boolean = x.peek().litToBoolean
@@ -199,6 +203,20 @@ object TestTop_L2PrefetchHistory extends App with ChiselSim {
       val vf=admits;val vr=reads.count(_==victim);recv(victim);drain()
       assert(admits==vf+1 && reads.count(_==victim)==vr+1,"locally removed PA must refetch")
     }
-    println(s"HISTORY_TOP_PASS filter=$filtering reads=${reads.size} admitted=$admits filtered=$drops queueFires=$queued normal-install demand-DS-read snoop-clear downgrade")
+    if(!filtering) {
+      // Filter-off must retain the original fallback path under allocator
+      // backpressure; even a PA present in history cannot be falsely consumed.
+      pause=true
+      val p=BigInt(0x20000)
+      for(i <- 0 until 6) {recv(p+i*64);for(_ <- 0 until 12)tick()}
+      val af=admits;val ar=reads.count(_==a)
+      recv(a,MemReqSource.Prefetch2L2Stream.id)
+      assert(!lastRecv && lastFallback && admits==af && drops==0,
+        "filter-off full allocator must queue Recv, including a history-matching PA")
+      pause=false;drain()
+      for(i <- 0 until 6) assert(reads.count(_==p+i*64)==1,"fallback miss lost or issued twice")
+      assert(reads.count(_==a)==ar && drops==0,"resident fallback must enter allocator without refetch")
+    }
+    println(s"HISTORY_TOP_PASS filter=$filtering stub=$stub reads=${reads.size} admitted=$admits filtered=$drops queueFires=$queued normal-install demand-DS-read snoop-clear downgrade")
   }
 }

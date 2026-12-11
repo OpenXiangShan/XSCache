@@ -2,6 +2,10 @@
 
 This patch adds no allocation, merge, drop, retry, cancellation or arbitration
 policy. All new outputs terminate at counters, assertions or test probes.
+Existing L2TSHRAlloc_stallCycleCnt_REQ_total is a mixed selected-REQ aggregate;
+bop_redundant_after_demand is an execution-time classification. Neither can
+identify a hidden post-history candidate or prove its old owner's compatible
+installation responsibility, so only the eight counters below are added.
 
 ## Qualification and lifetime
 

@@ -18,8 +18,10 @@ import scala.collection.mutable
 // after real internal prefetch admission but before its response must queue
 // in the same REQ RBE and train later with its own (different) VPN.
 object TestTop_L2Train extends App with ChiselSim {
+  Constantin.init(false)
   require(L2TopPhase1aPorts.enabled && L2TopTrainStimulus.driven)
   val mixedEnable = args.contains("--mixed-enable")
+  val noPerf = args.contains("--noperf")
   val count = args.collectFirst { case a if a.startsWith("--slices=") => a.drop(9).toInt }.getOrElse(2)
   require(Set(2, 4)(count))
   val upstream = new L2UpstreamTable(Seq(L2UpstreamTableEntry(L2UpstreamPortType.Type1, 0),
@@ -31,10 +33,10 @@ object TestTop_L2Train extends App with ChiselSim {
     case L2ParamsKey => L2Params(mshrSize = 8)
     case CHIParametersKey => CHIParameters(issue = EnumCHIIssue.E, nodeIdWidth = 11, reqAddrWidth = 48, dataWidth = 256)
     case CCHIParametersKey => CCHIParameters()
-    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = true, fpgaPlatform = false)
-    case PerfCounterOptionsKey => PerfCounterOptions(enablePerfPrint = true, enablePerfDB = false, perfLevel = XSPerfLevel.VERBOSE, 0)
+    case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = !noPerf, fpgaPlatform = false)
+    case PerfCounterOptionsKey => PerfCounterOptions(enablePerfPrint = !noPerf, enablePerfDB = false, perfLevel = XSPerfLevel.VERBOSE, 0)
   })
-  implicit val simulator: HasSimulator = HasSimulator.default
+  implicit val simulator: HasSimulator = PFSimulator.bounded
   simulate(new TestTop_L2Top(cfg)(params)) { dut =>
     val spec = CaseSpec("phase1b-train", UpConfig(Seq(MasterId.t1p0),
       ExplicitRequestStream(Seq.empty, Seq.empty), SnoopPolicy.SnpRespI),
@@ -155,12 +157,13 @@ object TestTop_L2Train extends App with ChiselSim {
       pair.zipWithIndex.foreach { case (a, port) => add(port, a, group * 4) }
       drain()
       // First hit has a fresh VPN/reqSource; odd txn makes trainEnable=false
-      // for these page-aligned-offset addresses. The existing lossy global
-      // arbiter accepts one of the simultaneous cold trains: exactly one
-      // target was prefetched, while the other target is a new demand miss.
+      // for these page-aligned-offset addresses. Fixed 80025da already uses
+      // one buffered slot PER SLICE plus PBOP's four-entry input FIFO; both
+      // simultaneous cold trains survive and both targets must be prefetched.
       val before = dn.trainChecker.hits
       pair.zipWithIndex.foreach { case (a, port) => add(port, a + 0x80, group * 4 + 1) }
-      drain(); assert(dn.trainChecker.hits - before == 1, s"one BOP target per simultaneous pair: hits=${dn.trainChecker.hits - before}")
+      drain(); assert(dn.trainChecker.hits - before == pair.size,
+        s"buffered BOP must retain every simultaneous slice target: hits=${dn.trainChecker.hits - before} expected=${pair.size}")
     }
     // Intent (audit-fix-1): real requests execute simultaneously on two slices;
     // the lower slice is disabled, and the higher slice must train unchanged.

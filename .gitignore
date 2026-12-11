@@ -8,3 +8,9 @@ build/
 .metals/
 .vscode/
 verilated/
+
+# Local build symlinks and isolated verification artifacts
+/build
+/out
+/artifacts/
+__pycache__/

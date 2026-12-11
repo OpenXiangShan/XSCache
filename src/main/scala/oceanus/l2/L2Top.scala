@@ -332,8 +332,8 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   val pfSequence = RegInit(0.U((pfSeqWidth max 1).W))
 
   // Recv is a one-cycle, fire-and-forget request. The request is offered to the
-  // slice directly first; only a request that the slice arbiter does not fire
-  // may enter its source queue, so one Recv flit cannot be injected twice.
+  // internal prefetch branch first. Only an unconsumed request may enter its
+  // source queue: either history consumption OR allocator admission owns it.
   val pfRecvReqs: Seq[DecoupledIO[FlitREQ]] = if (config.pfRecvEnable) {
     val recvAddr = io.pfRecv.get.addr(47, 0)
     val recvTarget = config.sliceNum match {
@@ -531,8 +531,8 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
         val fromBop = (source == L2PfSource.PBOP).B && bopReqValid && prefetchTarget === config.slices(i).U &&
           config.bopEnable.B && (if (config.stubMode) bopControlEnable else true.B)
         val fromRecv = if (config.pfRecvEnable && !config.stubMode) {
-          // pfRecvReqs.ready is driven by the slice REQ arbiter below. A direct
-          // fire owns the flit; queue admission is the fallback route only.
+          // Dedicated branch ready includes history consumption and actual
+          // allocator admission. A direct fire excludes fallback in both cases.
           pfRecvReqs(i).valid && !pfRecvReqs(i).ready &&
             L2PfSource.fromMemReqSource(io.pfRecv.get.pf_source) === source.U
         } else false.B
@@ -561,7 +561,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       }
       // Boundary history compares only lastIssuedAddr, not an outstanding CAM.
       // Duplicates missed here are serialized by the slice's paddr hit check
-      // (L2TSHRAlloc.scala:207-212) and counted as redundant at REQ execution.
+      // in L2TSHRAlloc and counted as redundant at REQ execution.
       // This limited history costs efficiency, not correctness.
       val lastIssuedValid = RegInit(false.B)
       val lastIssuedAddr = Reg(UInt(paramL2.physicalAddrWidth.W))
@@ -586,6 +586,8 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       issued.bits := Mux1H(pfSourcePriority.zip(chosen.asBools).map { case (source, hit) =>
         hit -> sourceQueues.find(_._1 == source).get._2.io.deq.bits
       })
+      // Consumption boundary, including history hits; only gate.out.fire below
+      // means allocator admission. Preserve sameAsChosen/lastIssued semantics.
       val chosenFire = issued.valid && issued.ready
       if (L2PrefetchObservation.enabled) pfSourcePriority.zipWithIndex.foreach { case (source, idx) =>
         pfObservationOffers += ((i, source, issued.valid && candidates(idx)))
@@ -703,9 +705,9 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }}
     val slice_io_UpRXREQ_remote = Wire(Decoupled(new FlitREQ))
     fastArb(preArb_UpREQs(i), slice_io_UpRXREQ_remote, Some(s"UpRXREQ_remote_$i"))
-    // Recv is input 1 and therefore wins over queued sources when the slice
-    // accepts it. Its ready signal also selects the mutually exclusive queue
-    // fallback in the source-queue logic above.
+    // Recv is input 0 of the internal arbiter, ahead of queued sources. Its
+    // ready includes independent history consumption; only an unconsumed Recv
+    // takes the mutually exclusive fallback route above.
     val fallback = recvFallback.lift(i).map { q =>
       val out = Wire(Decoupled(new FlitREQ))
       out.bits := q.io.deq.bits
