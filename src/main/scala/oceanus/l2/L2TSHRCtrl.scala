@@ -126,11 +126,16 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   ): DecoupledIO[T] = {
     if (mode == "direct") {
       input
-    } else {
-      val pipe = mode == "pipe"
-      val entries = if (pipe) 1 else 2
+    } else if (mode == "pipe") {
       val queue = withReset(controlReset) {
-        Module(new Queue(chiselTypeOf(input.bits), entries = entries, pipe = pipe, flow = false))
+        Module(new Queue(chiselTypeOf(input.bits), entries = 1, pipe = true, flow = false))
+      }
+      queue.suggestName(name)
+      queue.io.enq <> input
+      queue.io.deq
+    } else {
+      val queue = withReset(controlReset) {
+        Module(new CompressingQueue(chiselTypeOf(input.bits)))
       }
       queue.suggestName(name)
       queue.io.enq <> input
@@ -159,11 +164,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val upRxEvtEntry = entryPipeline(
     io.UpRXEVT, paramL2.upRxEvtInputMode, "up_rxevt_entry_queue")
 
-  // PIPE permits full-queue replacement; SKID cuts the queue ready path.
+  // The compressing FIFO cuts both flow-through and downstream-ready backpressure.
   val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
   val evb_queue = withReset(controlReset) {
-    Module(new Queue(new L2VPipeREQ.FlitEVB, entries = 2, pipe = true, flow = false))
+    Module(new CompressingQueue(new L2VPipeREQ.FlitEVB))
   }
   evb_queue.io.enq <> arbEVB
   EVB <> evb_queue.io.deq
