@@ -278,7 +278,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- TSHR Allocation connections
   val tshrAlloc = withReset(resetBranch("tshr_alloc_reset")) {
     Module(new L2TSHRAlloc(new L2TSHRAllocConfig(
-      cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
+      cluster = Seq(Seq(L2TSHRAllocTarget.EVT, L2TSHRAllocTarget.EVB), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
       resv = Seq(
         (paramL2.mshrSize - 1, L2TSHRResvTarget.L2EVB),
         (paramL2.mshrSize - 2, L2TSHRResvTarget.L1EVT),
