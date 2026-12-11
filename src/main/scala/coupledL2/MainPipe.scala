@@ -77,9 +77,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     val bufResp = Input(new PipeBufferResp)
 
     /* transfer SinkA Put data to the allocated MSHR */
-    val sinkAPutResp_s3 = Flipped(ValidIO(new DSBlock))
+    val sinkAPutResp_s3 = Input(new DSBlock)
     val putBufWrite = ValidIO(new MSHRBufWrite)
-    val putRelease = ValidIO(UInt(math.max(1, log2Ceil(cacheParams.storeOffloadPutEntries)).W))
     val putBufResp_s3 = Flipped(ValidIO(new DSBlock))
 
     /* get ReleaseBuffer and RefillBuffer read result */
@@ -342,15 +341,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     // TODO
   }
 
-  // Capture allocated Put data in S4/S5 before reusing its SinkA receive slot.
+  // Carry the captured S3 data to putBuf when a Put allocates an MSHR.
   // A final local Put commit has no replacer or hint stall, only a possible DS bank bubble.
   // Writing in S5 lets its S2 read finish before this allocation overwrites the reused MSHR id.
   val need_write_putBuf = io.toMSHRCtl.mshr_alloc_s3.valid && req_put_s3
-  io.putRelease.valid := task_s3.valid && req_put_s3
-  io.putRelease.bits := req_s3.putBufIdx
-  when(io.putRelease.valid) {
-    assert(io.sinkAPutResp_s3.valid, "Put processing requires the received SinkA data")
-  }
 
   /* ======== Resps to SinkA/B/C Reqs ======== */
   val sink_resp_s3 = WireInit(0.U.asTypeOf(Valid(new TaskBundle)))
@@ -509,7 +503,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   source_req_s3.isKeyword.foreach(_ := req_s3.isKeyword.getOrElse(false.B))
 
   /* ======== Interact with DS ======== */
-  val data_s3 = Mux(req_put_s3, io.sinkAPutResp_s3.bits.data,
+  val data_s3 = Mux(req_put_s3, io.sinkAPutResp_s3.data,
     Mux(mshr_wrData_s3 && req_s3.usePutData, io.putBufResp_s3.bits.data,
       Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)))
   val c_releaseData_s3 = io.bufResp.data.asUInt
@@ -547,7 +541,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     io.putBufResp_s3.bits.data,
     Mux(
       !mshr_req_s3,
-      Mux(req_put_s3, io.sinkAPutResp_s3.bits.data, c_releaseData_s3),
+      Mux(req_put_s3, io.sinkAPutResp_s3.data, c_releaseData_s3),
       Mux(
         req_s3.useProbeData,
         io.releaseBufResp_s3.bits.data,

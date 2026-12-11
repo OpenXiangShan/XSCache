@@ -33,8 +33,7 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
     val task = Decoupled(new TaskBundle)
     val busy = Output(Bool())
     val read = Flipped(Valid(UInt(idxBits.W)))
-    val resp = Valid(new DSBlock)
-    val release = Flipped(Valid(UInt(idxBits.W)))
+    val resp = Output(new DSBlock)
   })
 
   val allocated = RegInit(VecInit(Seq.fill(entries)(false.B)))
@@ -48,7 +47,6 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
   val free = VecInit(allocated.map(!_)).asUInt
   val slot = if (entries == 1) 0.U(0.W) else Mux(receiving, recvIdx, PriorityEncoder(free))
   val readIdx = if (entries == 1) 0.U(0.W) else io.read.bits
-  val releaseIdx = if (entries == 1) 0.U(0.W) else io.release.bits
   val last = if (beatSize == 1) true.B else receiving && beat === (beatSize - 1).U
 
   io.a.ready := receiving || free.orR
@@ -83,15 +81,15 @@ class PutBuffer(implicit p: Parameters) extends L2Module {
     when(tasks.io.in(i).fire) { complete(i) := false.B }
   }
   io.task <> tasks.io.out
-  io.resp.valid := RegNext(io.read.valid, false.B)
-  io.resp.bits.data := RegEnable(data(readIdx).asUInt, io.read.valid)
+  io.resp.data := RegEnable(data(readIdx).asUInt, io.read.valid)
   when(io.read.valid) {
     assert(io.read.bits < entries.U && allocated(readIdx) && !complete(readIdx))
     assert(!receiving || recvIdx =/= io.read.bits)
   }
-  when(io.release.valid) {
-    assert(io.release.bits < entries.U && allocated(releaseIdx))
-    assert(!complete(releaseIdx) && (!receiving || recvIdx =/= io.release.bits))
+  // Free the slot in S3, when the registered data is available to MainPipe.
+  val releaseIdx = RegEnable(readIdx, io.read.valid)
+  when(RegNext(io.read.valid, false.B)) {
+    assert(allocated(releaseIdx))
     allocated(releaseIdx) := false.B
   }
   XSPerfAccumulate("store_offload_put_beats", io.a.fire)

@@ -124,7 +124,6 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mainPipe.io.bufResp := sinkC.io.bufResp
   sinkA.io.putRead := reqArb.io.sinkAPutRead_s2
   mainPipe.io.sinkAPutResp_s3 := sinkA.io.putResp
-  sinkA.io.putRelease := mainPipe.io.putRelease
   mainPipe.io.dirResp_s3 := directory.io.resp.bits
   mainPipe.io.replResp := directory.io.replResp
   mainPipe.io.metaOnHit_s3 := directory.io.metaOnHit
