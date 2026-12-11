@@ -94,10 +94,12 @@ class HierarchicalFastArbiter[T <: Data](gen: T, n: Int, groupSize: Int = 8, rot
   io.chosen := OHToUInt(io.chosenOH)
 }
 
-class CompressingQueue[T <: Data](gen: T) extends Module {
+class CompressingQueue[T <: Data](gen: T, supportEject: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val enq = Flipped(Decoupled(gen))
     val deq = Decoupled(gen)
+    val eject = if (supportEject) Some(Input(Bool())) else None
+    val buffered = if (supportEject) Some(Output(Vec(2, Valid(gen)))) else None
   })
 
   val head = Reg(gen)
@@ -111,7 +113,15 @@ class CompressingQueue[T <: Data](gen: T) extends Module {
   io.deq.valid := headValid
   io.deq.bits := head
 
-  when (io.deq.fire) {
+  io.buffered.foreach { buffered =>
+    buffered(0).valid := headValid
+    buffered(0).bits := head
+    buffered(1).valid := tailValid
+    buffered(1).bits := tail
+  }
+
+  val dropHead = io.deq.fire || io.eject.getOrElse(false.B)
+  when (dropHead) {
     when (tailValid) {
       head := tail
       tailValid := false.B
@@ -131,6 +141,8 @@ class CompressingQueue[T <: Data](gen: T) extends Module {
   }
 
   assert(!tailValid || headValid, "CompressingQueue tail valid without a valid head")
+  assert(!io.eject.getOrElse(false.B) || (headValid && tailValid),
+    "CompressingQueue ejection requires two valid entries")
 }
 
 object L2Common {

@@ -109,9 +109,6 @@ object L2TSHRAlloc {
     val RXSNP = Flipped(Decoupled(new CHIBundleSNP))
     val RXEVB = Flipped(Decoupled(new L2VPipeREQ.FlitEVB))
     val RXREQ = Flipped(Decoupled(new FlitREQ))
-    val evbQueryValid = Input(Vec(paramL2.evbAdmissionDepth, Bool()))
-    val evbQueryPaddr = Input(Vec(paramL2.evbAdmissionDepth, UInt(paramL2.physicalAddrWidth.W)))
-    val evbQueryReady = Output(Vec(paramL2.evbAdmissionDepth, Bool()))
   }
 }
 
@@ -327,41 +324,6 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   // ----------------------------------------------------------------
 
   postcluster.zipWithIndex.foreach { case (p, cIdx) => p.ready := alloc_any(cIdx) || reuse_any(cIdx) }
-
-  require(clusterCount == 2 && !config.clusterRRArb,
-    "EVB admission requires fixed-priority two-cluster allocation")
-
-  // Evaluate each buffered EVB independently. The actual RXEVB commit remains
-  // single-winner; this query only exposes whether a candidate could fire now.
-  (0 until paramL2.evbAdmissionDepth).foreach { qIdx =>
-    val queryValid = io.fromTSHRCtrl.evbQueryValid(qIdx)
-    val queryPaddr = io.fromTSHRCtrl.evbQueryPaddr(qIdx)
-    val selected = queryValid && !preclusterRXSNP.valid
-    val queryMatchEVT = queryPaddr === postcluster(0).bits.paddr
-    val queryXMergeValid = selected && postcluster(0).valid && queryMatchEVT && alloc_vec(0).asUInt.orR
-
-    val queryResvAllow = io.fromTSHR.zipWithIndex.map { case (_, tIdx) =>
-      config.resv.find(_._1 == tIdx) match {
-        case Some((_, L2TSHRResvTarget.L2EVB)) => true.B
-        case Some(_) => false.B
-        case None => true.B
-      }
-    }
-    val queryCanAlloc = io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
-      !t.valid && queryResvAllow(tIdx) && !(alloc_vec(0)(tIdx) && !queryMatchEVT)
-    }
-    val queryAllocSelect = L2Common.parallelFirstOne(VecInit(queryCanAlloc).asUInt)._1
-    val queryHit = io.fromTSHR.map(t => t.valid && queryValid && (t.bits.paddr >> 6) === (queryPaddr >> 6))
-    val queryHitAny = ParallelOR(queryHit)
-    val queryCanReuse = io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
-      queryHit(tIdx) && !t.bits.busy.EVB
-    }
-    val queryReuseSelect = L2Common.parallelFirstOne(VecInit(queryCanReuse).asUInt)._1
-    val queryXMergeLegal = ParallelOR(io.fromTSHR.indices.map(tIdx => alloc_vec(0)(tIdx) && queryResvAllow(tIdx)))
-    val queryAlloc = io.fromTSHR.indices.map(tIdx => Mux(queryXMergeValid,
-      queryXMergeLegal && alloc_vec(0)(tIdx), queryAllocSelect(tIdx) && !queryHitAny))
-    io.fromTSHRCtrl.evbQueryReady(qIdx) := selected && (VecInit(queryAlloc).asUInt.orR || VecInit(queryReuseSelect).asUInt.orR)
-  }
 
   config.cluster.zipWithIndex.foreach { case (cluster, cIdx) => {
     cluster.foreach { _ match {

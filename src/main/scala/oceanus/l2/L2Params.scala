@@ -81,7 +81,6 @@ import utility.Code
 case class L2Params(
     physicalAddrWidth: Int = 48,
     mshrSize: Int = 64,
-    evbAdmissionDepth: Int = 2,
     ways: Int = 4,
     sets: Int = 128,
     blockBytes: Int = 64,
@@ -117,8 +116,6 @@ case class L2Params(
     hitFastPathEarlyInactive: Boolean = true,
     hitFastPathDsRespIssue: Boolean = true,
 ) {
-    require(evbAdmissionDepth >= 2 && (evbAdmissionDepth & (evbAdmissionDepth - 1)) == 0,
-      "EVB admission depth must be a power of two of at least two")
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
     require(resetTreeTrunkCount >= 0, "Reset-tree trunk count must be non-negative")
