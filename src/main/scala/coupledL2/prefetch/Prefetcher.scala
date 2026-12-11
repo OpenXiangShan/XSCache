@@ -461,7 +461,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val pbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pbop_en
   val vbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_vbop_en
   val tp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_tp_en
-  val cdp_en = pfCtrlFromCore.l2_cdp_en
+  val cdp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_cdp_en
   val delay_latency = pfCtrlFromCore.l2_pf_delay_latency
 
   /**
@@ -713,8 +713,11 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val policyCalibrationDb = ChiselDB.createTable(s"L2PfPolicyCalibration_hart${cacheParams.hartId}", new PfPolicyDbCalibration, basicDB = true)
   for (bank <- 0 until banks) {
     val feedback = pfFeedbackVec(bank)
-    val useful = feedback.dirResult.valid && feedback.dirResult.bits.meta.prefetch.getOrElse(false.B) &&
-      !MemReqSource.isL2Prefetch(feedback.dirResult.bits.replacerInfo.reqSource)
+    val dirResult = feedback.dirResult.bits
+    val useful = feedback.dirResult.valid && dirResult.replacerInfo.channel === 1.U &&
+      dirResult.hit && dirResult.meta.prefetch.getOrElse(false.B) &&
+      (MemReqSource.isCPUReq(dirResult.replacerInfo.reqSource) ||
+        MemReqSource.isL1Prefetch(dirResult.replacerInfo.reqSource))
     val useless = feedback.replaceRecord.valid && feedback.replaceRecord.bits.victimPfUseless
     policyCalibrator.io.outcomes(bank).valid := useful || useless
     policyCalibrator.io.outcomes(bank).pfSource := Mux(
