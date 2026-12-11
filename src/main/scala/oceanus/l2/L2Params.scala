@@ -31,7 +31,7 @@ case class L2Params(
     // Address-only PrefetchBuf history, per slice. No data/permission storage.
     prefetchBufferEntries: Int = 128,
     // Only gates entrance filtering; prefetches always install normally in L2.
-    prefetchHistoryFilterEnable: Boolean = true,
+    prefetchHistoryFilterEnable: Boolean = false,
 )
 
 // Standalone observation modules remain enabled; L2Top explicitly scopes this key.
