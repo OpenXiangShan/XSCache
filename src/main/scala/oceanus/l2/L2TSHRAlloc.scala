@@ -243,11 +243,10 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     }
   })
 
-  val alloc_vec_mask = Wire(Vec(clusterCount, Vec(io.fromTSHR.length, Bool())))
-  alloc_vec_mask.zipWithIndex.foreach { case (mask, cIdx) =>
-    mask.head := false.B
-    mask.zipWithIndex.tail.foreach { case (m, tIdx) => m := mask(tIdx - 1) || can_alloc_vec(cIdx)(tIdx - 1) }
-  }
+  // Balanced prefix selection preserves lowest-index priority without a serial
+  // OR chain through all TSHRs.
+  val allocSelectVec = can_alloc_vec.map(candidates =>
+    L2Common.parallelFirstOne(VecInit(candidates).asUInt)._1)
 
   // Reuse candidate vector conditions:
   //  - PA hit on the active TSHR
@@ -264,13 +263,8 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
       !t.bits.busy.EVB && postcluster(cIdx).bits.target.EVB)
   })
 
-  val can_reuse_any = can_reuse_vec.map(ParallelOR(_))
-
-  val reuse_vec_mask = Wire(Vec(clusterCount, Vec(io.fromTSHR.length, Bool())))
-  reuse_vec_mask.zipWithIndex.foreach { case (mask, cIdx) =>
-    mask.head := false.B
-    mask.zipWithIndex.tail.foreach { case (m, tIdx) => m := mask(tIdx - 1) || can_reuse_vec(cIdx)(tIdx - 1) }
-  }
+  val reuseSelectVec = can_reuse_vec.map(candidates =>
+    L2Common.parallelFirstOne(VecInit(candidates).asUInt)._1)
 
   // Cross-cluster same-PA merge: when an earlier (higher-priority) cluster allocates a TSHR
   // for the same PA in the same cycle, the later cluster either merges into the SAME TSHR
@@ -290,8 +284,10 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     } else {
       val earlierHits = (0 until cIdx).map(c2Idx =>
         postcluster(c2Idx).valid && postcluster_paddr_match_mat(cIdx)(c2Idx) && alloc_vec(c2Idx).asUInt.orR)
+      val earlierSelect = L2Common.parallelFirstOne(VecInit(earlierHits).asUInt)._1
       xcluster_merge_valid(cIdx) := postcluster(cIdx).valid && ParallelOR(earlierHits)
-      xcluster_merge_oh(cIdx)    := PriorityMux(earlierHits, (0 until cIdx).map(c2Idx => alloc_vec(c2Idx)))
+      xcluster_merge_oh(cIdx)    := VecInit(Mux1H(earlierSelect,
+        (0 until cIdx).map(c2Idx => alloc_vec(c2Idx).asUInt)).asBools)
       xcluster_merge_legal(cIdx) := ParallelOR((0 until io.fromTSHR.length).map(tIdx =>
                                       xcluster_merge_oh(cIdx)(tIdx) && resv_allow(cIdx)(tIdx)))
     }
@@ -306,7 +302,7 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     alloc_vec.zipWithIndex.foreach { case (alloc, tIdx) =>
       alloc := Mux(xcluster_merge_valid(cIdx),
                    xcluster_merge_legal(cIdx) && xcluster_merge_oh(cIdx)(tIdx),
-                   can_alloc_vec(cIdx)(tIdx) && !alloc_vec_mask(cIdx)(tIdx) && !paddr_hit_any(cIdx) && postcluster(cIdx).valid) }
+                   allocSelectVec(cIdx)(tIdx) && !paddr_hit_any(cIdx) && postcluster(cIdx).valid) }
     assert(PopCount(alloc_vec) <= 1.U, s"Multiple TSHR allocation on ${clusterName(cIdx)}")
   }
 
@@ -314,8 +310,8 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   //  - The TSHR was the candidate
   //  - Not masked by other better reuse candidate
   reuse_vec.zipWithIndex.foreach { case (reuse_vec, cIdx) =>
-    reuse_vec.zipWithIndex.foreach { case (reuse, tIdx) => 
-      reuse := can_reuse_vec(cIdx)(tIdx) && !reuse_vec_mask(cIdx)(tIdx) }
+    reuse_vec.zipWithIndex.foreach { case (reuse, tIdx) =>
+      reuse := reuseSelectVec(cIdx)(tIdx) }
     assert(PopCount(reuse_vec) <= 1.U, s"Multiple TSHR reuse on ${clusterName(cIdx)}")
   }
 
