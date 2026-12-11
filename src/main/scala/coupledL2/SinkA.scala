@@ -153,8 +153,9 @@ class SinkA(implicit p: Parameters) extends L2Module {
     io.putResp := puts.io.resp
     putBusy := puts.io.busy || puts.io.a.fire
 
-    val tasks = Module(new RRArbiter(new TaskBundle, 2 + prefetchOpt.size))
-    tasks.io.in(0).valid := io.a.valid && !isPut && !cmoAllBlock || cmoAllValid
+    // Serve regular A requests first, then buffered Puts, then local prefetches.
+    val tasks = Module(new Arbiter(new TaskBundle, 2 + prefetchOpt.size))
+    tasks.io.in(0).valid := (io.a.valid && !isPut && !cmoAllBlock) || cmoAllValid
     tasks.io.in(0).bits := fromTLAtoTaskBundle(io.a.bits)
     tasks.io.in(1) <> puts.io.task
     io.prefetchReq.foreach { req =>
