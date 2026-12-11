@@ -82,9 +82,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbRotateLen")
-      case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
-      case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
+      case "control_reset" => Seq("request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evbNoEligibleCycles")
+      case "tshr_alloc_reset" => Seq("L2EVBAdmission")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
       case "up_txrsp_reset" => Seq("TSHRsToUpTXRSP")
       case "up_txdat_reset" => Seq("TSHRsToUpTXDAT")
@@ -164,15 +163,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val upRxEvtEntry = entryPipeline(
     io.UpRXEVT, paramL2.upRxEvtInputMode, "up_rxevt_entry_queue")
 
-  // The compressing FIFO cuts both flow-through and downstream-ready backpressure.
-  val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
-  val EVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
-  val evb_queue = withReset(controlReset) {
-    Module(new CompressingQueue(new L2VPipeREQ.FlitEVB))
-  }
-  evb_queue.io.enq <> arbEVB
-  EVB <> evb_queue.io.deq
-
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
     withReset(tshrResetBranches(i / resetTshrGroupSize)) {
@@ -244,7 +234,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrs.foreach { case t =>
     t.io.UpRXEVT := upRxEvtEntry.bits
     t.io.DnRXSNP := dnRxSnpEntry.bits
-    t.io.UpRXEVB := EVB.bits
     t.io.UpRXREQ := upRxReqEntry.bits
 
     t.io.UpRXRSP.valid := upRxRspValid && getTSHRIdFromUpTxnID(upRxRspBits.TxnID) === t.tshrId.U
@@ -266,53 +255,46 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   assert(!dnRxDatValid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
   // ----------------------------------------------------------------
 
-  // -- TSHR Allocation connections
-  val tshrAlloc = withReset(resetBranch("tshr_alloc_reset")) {
-    Module(new L2TSHRAlloc(new L2TSHRAllocConfig(
-      cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)), // TODO: parameterize clustering
+  // -- TSHR Allocation and retryable EVB admission connections
+  val evbAdmission = withReset(resetBranch("tshr_alloc_reset")) {
+    Module(new L2EVBAdmission(new L2TSHRAllocConfig(
+      cluster = Seq(Seq(L2TSHRAllocTarget.EVT), Seq(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.EVB, L2TSHRAllocTarget.REQ)),
       resv = Seq(
         (paramL2.mshrSize - 1, L2TSHRResvTarget.L2EVB),
         (paramL2.mshrSize - 2, L2TSHRResvTarget.L1EVT),
-        (paramL2.mshrSize - 3, L2TSHRResvTarget.L3SNP)) // TODO: parameterize reservation
+        (paramL2.mshrSize - 3, L2TSHRResvTarget.L3SNP))
     )))
   }
 
-  tshrAlloc.io.fromTSHRCtrl.RXEVT <> upRxEvtEntry
-  tshrAlloc.io.fromTSHRCtrl.RXSNP <> dnRxSnpEntry
-  tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
-  tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
+  evbAdmission.io.fromTSHRCtrl.RXEVT <> upRxEvtEntry
+  evbAdmission.io.fromTSHRCtrl.RXSNP <> dnRxSnpEntry
+  evbAdmission.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
-  tshrs.foreach { case t => 
-    tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
-    tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
-    t.io.fromAlloc := tshrAlloc.io.toTSHR(t.tshrId)
+  tshrs.foreach { case t =>
+    evbAdmission.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
+    evbAdmission.io.fromTSHR(t.tshrId).valid := t.io.valid
+    t.io.fromAlloc := evbAdmission.io.toTSHR(t.tshrId)
+    t.io.UpRXEVB := evbAdmission.io.EVB
+    t.io.UpTXEVB <> evbAdmission.io.in(t.tshrId)
+    t.io.evbCommit := evbAdmission.io.evbCommit(t.tshrId)
+    t.io.evbEject := evbAdmission.io.evbEject(t.tshrId)
   }
   // ----------------------------------------------------------------
 
   // -- TX channel connections
-  // rotateOnBlock: a head EVB rejected by the allocator (nest target's rbeEVB
-  // full, or Clause-A drain refusal mid-refill) must not seal this channel —
-  // the refill TSHRs whose commits would unblock it may hold EVBs queued behind
-  // that head (s5011 deadlock: T1/T2/T10 circular wait). Rotate past the blocked
-  // head so deliverable EVBs drain; the blocked one re-participates next rotation.
-  withReset(resetBranch("up_txevb_reset")) {
-    hierarchicalFastArb(tshrs.map(_.io.UpTXEVB), arbEVB, Some("TSHRsToUpTXEVB"), rotateOnBlock = true)
-  }
-
-  // rotateOnBlock observability: every blocked (valid && !ready) cycle rotates the
-  // RR base once; the histogram records the consecutive-rotation length of each
-  // blocked episode, so a pathological spin shows up as a long tail.
-  XSPerfAccumulate("TSHRsToUpTXEVB_rotateOnBlock", EVB.valid && !EVB.ready)
-  val evbRotateLen = withReset(controlReset) {
+  val evbNoEligible = evbAdmission.io.entryValidsOut.asUInt.andR && !evbAdmission.io.allocValid
+  val evbNoEligibleCycles = withReset(controlReset) {
     RegInit(0.U(32.W))
   }
-  when (EVB.fire) {
-    evbRotateLen := 0.U
-  }.elsewhen (EVB.valid && !EVB.ready) {
-    evbRotateLen := evbRotateLen + 1.U
+  when (evbAdmission.io.allocFire) {
+    evbNoEligibleCycles := 0.U
+  }.elsewhen (evbNoEligible) {
+    evbNoEligibleCycles := evbNoEligibleCycles + 1.U
   }
-  XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 0, 40, 2, right_strict = true)
-  XSPerfHistogram("TSHRsToUpTXEVB_rotateOnBlock_len", evbRotateLen, EVB.fire, 40, 800, 40, left_strict = true)
+  XSPerfAccumulate("EVBAdmission_no_eligible", evbNoEligible)
+  XSPerfAccumulate("EVBAdmission_eject", evbAdmission.io.evbEject.asUInt.orR)
+  XSPerfHistogram("EVBAdmission_no_eligible_len", evbNoEligibleCycles, evbAdmission.io.allocFire, 0, 40, 2, right_strict = true)
+  XSPerfHistogram("EVBAdmission_no_eligible_len", evbNoEligibleCycles, evbAdmission.io.allocFire, 40, 800, 40, left_strict = true)
 
   withReset(resetBranch("up_txsnp_reset")) {
     fastArb(tshrs.map(_.io.UpTXSNP), io.UpTXSNP, Some("TSHRsToUpTXSNP"))

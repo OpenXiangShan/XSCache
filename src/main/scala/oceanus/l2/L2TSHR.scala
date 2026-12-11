@@ -62,6 +62,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpTXSNP = Decoupled(new FlitSNP)                // SNP to L1
 
     val UpTXEVB = Decoupled(new L2VPipeREQ.FlitEVB)   // EVB from L2 to L2
+    val evbCommit = Input(Bool())
+    val evbEject = Input(Bool())
 
     val UpRXRSP = Flipped(Valid(new FlitUpRSP))       // RSP from L1
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))       // DAT from L1
@@ -178,6 +180,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val vPipeREQ = withReset(vPipeReset(io.req_reset)) {
     Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
   }
+  vPipeREQ.io.evbCommit := io.evbCommit
+  vPipeREQ.io.evbEject := io.evbEject
 
   // meta
   val dirResult = Reg(new L2Directory.MetaReadResult)

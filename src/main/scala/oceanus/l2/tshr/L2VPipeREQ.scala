@@ -56,6 +56,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val UpTXDAT = Decoupled(new FlitDnDAT)
 
     val UpTXEVB = Decoupled(new L2VPipeREQ.FlitEVB)
+    val evbCommit = Input(Bool())
+    val evbEject = Input(Bool())
 
     val tshr_paddr = Input(UInt(paramL2.physicalAddrWidth.W))
 
@@ -410,6 +412,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val w_s_evict_up_evict = RegInit(false.B) // Waiting to schedule local eviction RXREQ EvictBack
   val s_evict_up_evict = RegInit(false.B) // Scheduling local eviction RXREQ EvictBack
+  val evbQueued = RegInit(false.B)
 
   val w_evict_s_dn_txreq = RegInit(false.B) // Waiting to schedule downstream TXREQ of EvictBack subsequence
 
@@ -1844,7 +1847,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- Interactions with replacer and eviction through loop-back REQ
-  val txreq_evictback_peer = io.UpTXEVB.fire
 
   val expect_replace_readonce = if (configInclusiveReadOnce) rxreq_readonce else false.B
 
@@ -1928,8 +1930,15 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     }
   }
 
-  when (txreq_evictback_peer) {
+  when (io.UpTXEVB.fire) {
+    evbQueued := true.B
+  }
+  when (io.evbCommit) {
+    evbQueued := false.B
     s_evict_up_evict := false.B
+  }
+  when (io.evbEject) {
+    evbQueued := false.B
   }
 
   val lock_on_miss = p_prefill_miss && io.repl_done
@@ -2048,7 +2057,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   //    to the replacing way and hence, this compensational re-triggering matters.
   io.ds_wb_aux := unlock_ds
   
-  io.UpTXEVB.valid := s_evict_up_evict
+  io.UpTXEVB.valid := s_evict_up_evict && !evbQueued
   io.UpTXEVB.bits.TshrId := io.consts.tshrId
   io.UpTXEVB.bits.Addr := io.repl_resp.paddr
   io.UpTXEVB.bits.Way := io.repl_resp.way
