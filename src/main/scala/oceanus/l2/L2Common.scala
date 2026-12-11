@@ -20,22 +20,7 @@ class HierarchicalFastArbiter[T <: Data](gen: T, n: Int, groupSize: Int = 8, rot
 
   val groupCount = (n + groupSize - 1) / groupSize
 
-  def parallelFirstOne(valids: UInt): (UInt, Bool) = {
-    val width = valids.getWidth
-    var prefix = VecInit((0 until width).map(i => valids(i)))
-    var distance = 1
-    while (distance < width) {
-      val previous = prefix
-      prefix = VecInit((0 until width).map { i =>
-        if (i >= distance) previous(i) | previous(i - distance) else previous(i)
-      })
-      distance <<= 1
-    }
-    val first = VecInit((0 until width).map { i =>
-      if (i == 0) valids(0) else valids(i) && !prefix(i - 1)
-    }).asUInt
-    (first, prefix(width - 1))
-  }
+  def parallelFirstOne(valids: UInt): (UInt, Bool) = L2Common.parallelFirstOne(valids)
 
   def choose(valids: UInt, upperMask: UInt): UInt = {
     val upper = valids & upperMask
@@ -109,7 +94,63 @@ class HierarchicalFastArbiter[T <: Data](gen: T, n: Int, groupSize: Int = 8, rot
   io.chosen := OHToUInt(io.chosenOH)
 }
 
+class CompressingQueue[T <: Data](gen: T) extends Module {
+  val io = IO(new Bundle {
+    val enq = Flipped(Decoupled(gen))
+    val deq = Decoupled(gen)
+  })
+
+  val head = Reg(gen)
+  val tail = Reg(gen)
+  val headValid = RegInit(false.B)
+  val tailValid = RegInit(false.B)
+
+  // The registered head drives the consumer directly. Occupancy alone controls
+  // enqueue readiness: neither downstream ready nor upstream valid crosses the FIFO.
+  io.enq.ready := !tailValid
+  io.deq.valid := headValid
+  io.deq.bits := head
+
+  when (io.deq.fire) {
+    when (tailValid) {
+      head := tail
+      tailValid := false.B
+    }.elsewhen (io.enq.fire) {
+      head := io.enq.bits
+    }.otherwise {
+      headValid := false.B
+    }
+  }.elsewhen (io.enq.fire) {
+    when (headValid) {
+      tail := io.enq.bits
+      tailValid := true.B
+    }.otherwise {
+      head := io.enq.bits
+      headValid := true.B
+    }
+  }
+
+  assert(!tailValid || headValid, "CompressingQueue tail valid without a valid head")
+}
+
 object L2Common {
+
+  def parallelFirstOne(valids: UInt): (UInt, Bool) = {
+    val width = valids.getWidth
+    var prefix = VecInit((0 until width).map(i => valids(i)))
+    var distance = 1
+    while (distance < width) {
+      val previous = prefix
+      prefix = VecInit((0 until width).map { i =>
+        if (i >= distance) previous(i) | previous(i - distance) else previous(i)
+      })
+      distance <<= 1
+    }
+    val first = VecInit((0 until width).map { i =>
+      if (i == 0) valids(0) else valids(i) && !prefix(i - 1)
+    }).asUInt
+    (first, prefix(width - 1))
+  }
 
   def arb[T <: Bundle](in: Seq[DecoupledIO[T]], out: DecoupledIO[T], name: Option[String] = None): Unit = {
     val arb = Module(new Arbiter[T](chiselTypeOf(out.bits), in.size))
