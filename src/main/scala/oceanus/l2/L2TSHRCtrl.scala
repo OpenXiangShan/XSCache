@@ -58,6 +58,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val prefetchLookup = Flipped(Valid(UInt((paramL2.physicalAddrWidth - 6).W)))
     val prefetchHistoryHit = Output(Bool())
     val prefetchHistoryConsumed = Input(Bool())
+    val prefetchCandidate = Flipped(Valid(UInt(paramL2.physicalAddrWidth.W)))
+    val demandContending = Input(Bool())
+    val internalPrefetchAccepted = Input(Bool())
     val historyClear = Output(Vec(nMSHR + 1, Valid(UInt((paramL2.physicalAddrWidth - 6).W))))
     val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
 
@@ -231,6 +234,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> admittedREQ
   tshrAlloc.io.pfSrcID.foreach(_ := io.consts.pfSrcID)
+  tshrAlloc.io.prefetchCandidate := io.prefetchCandidate
+  tshrAlloc.io.demandContending := io.demandContending
+  tshrAlloc.io.internalPrefetchAccepted := io.internalPrefetchAccepted
 
   tshrs.foreach { case t => 
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc

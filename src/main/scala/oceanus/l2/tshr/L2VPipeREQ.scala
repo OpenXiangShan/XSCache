@@ -83,6 +83,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val tbuf_data2_valid = Input(Bool())
 
     val historySatisfied = Output(Bool())
+    val prefetchOwnerStart = Valid(UInt(2.W))
+    val prefetchOwnerReplace = Output(Bool())
     val historyRemove = Valid(UInt((paramL2.physicalAddrWidth - 6).W))
 
     val toSA = Output(new L2SnoopAgent.PathToSnoopAgent)
@@ -2110,6 +2112,21 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // Count redundant only at REQ execution, never at allocation/queue issue.
   io.bopPerf.redundant := rxreq_fire && requestFromPrefetch && rxreq_satisfied_stashshared
   io.historySatisfied := io.bopPerf.redundant && dirResult.hit && dirResult.state =/= MetaState.I
+  // Conservative compatibility: a cold, full-line allocating read with a real
+  // downstream fetch scheduled by THIS execution. MakeUnique is dataless;
+  // non-inclusive ReadOnce is nonallocating. Hits/upgrades and queued-only
+  // requests cannot prove a compatible fetch/install responsibility here.
+  val ownerPrefetchStart = issue_txreq_stashshared && rxreq.SrcID === io.consts.pfSrcID
+  val ownerDemandStart = rxreq.SrcID =/= io.consts.pfSrcID &&
+    (issue_txreq_readshared || issue_txreq_readunique ||
+      (configInclusiveReadOnce.B && issue_txreq_readonce))
+  io.prefetchOwnerStart.valid := rxreq_fire && (!dirResult.hit || dirResult.state === MetaState.I) &&
+    (ownerPrefetchStart || ownerDemandStart)
+  io.prefetchOwnerStart.bits := Mux(ownerPrefetchStart,
+    L2PrefetchOwnerKind.Prefetch.U, L2PrefetchOwnerKind.Demand.U)
+  // A redundant queued prefetch may execute while the OLD installation is
+  // still awaiting its writes. It neither replaces nor acquires that owner.
+  io.prefetchOwnerReplace := (rxreq_fire && !rxreq_satisfied_stashshared) || rxevb_unsatisfied_evictback
   // Actual valid -> I event already used by cdpEvict; never victim selection.
   io.historyRemove.valid := meta_wr_state_evictback_I && io.tshr_meta_write_en.state &&
     io.tshr_meta_write_meta.state === MetaState.I && dirResult.hit && dirResult.state =/= MetaState.I

@@ -127,6 +127,9 @@ object TestTop_L2PrefetchHistorySnoopReady extends App with ChiselSim {
     Seq((7,L2TSHRResvTarget.L2EVB),(6,L2TSHRResvTarget.L1EVT),(5,L2TSHRResvTarget.L3SNP)))
   simulate(new L2TSHRAlloc(config)) { d =>
     val rand = new scala.util.Random(27)
+    d.io.prefetchCandidate.poke(0.U.asTypeOf(d.io.prefetchCandidate))
+    d.io.demandContending.poke(false.B)
+    d.io.internalPrefetchAccepted.poke(false.B)
     d.reset.poke(true.B)
     d.io.fromTSHR.foreach { t=>t.valid.poke(false.B);t.bits.poke(0.U.asTypeOf(t.bits)) }
     d.io.fromTSHRCtrl.RXEVT.valid.poke(false.B)

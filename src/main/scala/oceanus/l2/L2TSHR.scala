@@ -930,5 +930,20 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   historyTxn.io.retire := tshr_dealloc
   io.historyUpdate := historyTxn.io.update
   io.historyRemove := vPipeREQ.io.historyRemove
+  val prefetchOwner = Module(new L2PrefetchOwner)
+  prefetchOwner.io.start := vPipeREQ.io.prefetchOwnerStart
+  prefetchOwner.io.replace := vPipeREQ.io.prefetchOwnerReplace
+  prefetchOwner.io.cancel := historyTxn.io.cancel || historyProofDrop ||
+    io.historyClear.map(c => c.valid && c.bits === (tshr_paddr >> 6)).reduce(_ || _)
+  // Derive retirement BEFORE incoming REQ acceptance can hold the slot live.
+  prefetchOwner.io.retire := !tshr_valid ||
+    (!rbeEVT.io.valid && !rbeSNP.io.valid && !rbeEVB.io.valid && !rbeREQ.io.valid &&
+      tshr_inactive_vpipe && tshr_wb_done_dir && tshr_wb_done_ds)
+  prefetchOwner.io.dirAccept := proxyDir.io.wb_accept
+  prefetchOwner.io.dataAccept := proxyDS.io.wb_accept
+  prefetchOwner.io.dirDone := proxyDir.io.wb_done
+  prefetchOwner.io.dataDone := proxyDS.io.wb_done
+  prefetchOwner.io.lineValid := meta.hit && meta.state =/= L2Directory.MetaState.I
+  io.toAlloc.prefetchOwnerKind := prefetchOwner.io.kind
 
 }

@@ -20,6 +20,10 @@ class PrefetchHistorySatisfiedTop(implicit val p: Parameters) extends Module wit
     val req = Flipped(Valid(new FlitREQ))
     val snp = Flipped(Valid(new CHIBundleSNP))
     val dat = Flipped(Valid(new CHIBundleDAT))
+    val rsp = Flipped(Valid(new CHIBundleRSP))
+    val grant = Input(Bool())
+    val retryWait = Output(Bool())
+    val owner = Output(UInt(2.W))
     val clear = Flipped(Valid(UInt(42.W)))
     val holdDir = Input(Bool())
     val holdData = Input(Bool())
@@ -63,7 +67,7 @@ class PrefetchHistorySatisfiedTop(implicit val p: Parameters) extends Module wit
   t.io.UpRXEVB := 0.U.asTypeOf(t.io.UpRXEVB)
   t.io.UpRXRSP := 0.U.asTypeOf(t.io.UpRXRSP)
   t.io.UpRXDAT := 0.U.asTypeOf(t.io.UpRXDAT)
-  t.io.DnRXRSP := 0.U.asTypeOf(t.io.DnRXRSP)
+  t.io.DnRXRSP := io.rsp
   t.io.DnTXREQ.ready := true.B
   t.io.DnTXRSP.ready := true.B
   t.io.DnTXDAT.ready := true.B
@@ -71,7 +75,9 @@ class PrefetchHistorySatisfiedTop(implicit val p: Parameters) extends Module wit
   t.io.UpTXRSP.ready := true.B
   t.io.UpTXDAT.ready := true.B
   t.io.UpTXEVB.ready := true.B
-  t.io.fromPCreditPool := false.B
+  t.io.fromPCreditPool := io.grant
+  io.retryWait := t.io.toPCreditPool.valid
+  io.owner := t.io.toAlloc.prefetchOwnerKind
   t.io.fromClientTableREQ.foreach(_ := false.B)
   t.io.fromClientTableEVT.foreach(_ := false.B)
   t.io.self_unlock_dir := t.io.peer_unlock_dir(0)
@@ -170,6 +176,7 @@ object TestTop_L2PrefetchHistorySatisfied extends App with ChiselSim {
     def quietInputs(): Unit = {
       d.io.req.poke(0.U.asTypeOf(d.io.req)); d.io.snp.poke(0.U.asTypeOf(d.io.snp))
       d.io.dat.poke(0.U.asTypeOf(d.io.dat)); d.io.clear.poke(0.U.asTypeOf(d.io.clear))
+      d.io.rsp.poke(0.U.asTypeOf(d.io.rsp)); d.io.grant.poke(false.B)
       d.io.holdDir.poke(false.B); d.io.holdData.poke(false.B)
     }
     def reset(pa: BigInt): Unit = {

@@ -722,6 +722,16 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     XSPerfAccumulate(s"pfhistory_slice${i}_processed", gate.io.in.fire)
     XSPerfAccumulate(s"pfhistory_slice${i}_entered_allocator", gate.io.out.fire)
     assert(gate.io.in.fire === (gate.io.filtered || gate.io.out.fire))
+    slice.io.prefetchCandidate.valid := gate.io.out.valid
+    slice.io.prefetchCandidate.bits := gate.io.out.bits.Addr
+    slice.io.internalPrefetchAccepted := gate.io.out.fire
+    // Target-qualified actual external demand offers before arbitration. A
+    // selected prefetch does not imply that all upstream demand is absent.
+    slice.io.demandContending := preArb_UpREQs(i).map(r => r.valid &&
+      r.bits.SrcID =/= config.pfSrcID.U && Seq(CCHIOpcode.ReadShared,
+        CCHIOpcode.ReadUnique, CCHIOpcode.MakeUnique, CCHIOpcode.ReadOnce,
+        CCHIOpcode.ReadNoSnp, CCHIOpcode.WriteNoSnpPtl, CCHIOpcode.WriteNoSnpFull,
+        CCHIOpcode.WriteUniquePtl, CCHIOpcode.WriteUniqueFull).map(op => r.bits.Opcode === op.U).reduce(_ || _)).reduce(_ || _)
     slice.io.UpRXREQTrain.foreach { context =>
       // Only actual external allocator acceptance supplies training context.
       // Internal Recv/BOP and Type-4 inputs have no training VA/context.

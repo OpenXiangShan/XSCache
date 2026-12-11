@@ -63,6 +63,10 @@ class TestTop_L2TSHRAlloc(val ccfg: Int)(implicit val p: Parameters) extends Mod
 
   val module = Module(new L2TSHRAlloc(config))
 
+  module.io.prefetchCandidate := 0.U.asTypeOf(module.io.prefetchCandidate)
+  module.io.demandContending := false.B
+  module.io.internalPrefetchAccepted := false.B
+  module.io.pfSrcID.foreach(_ := 0.U)
   module.io.fromTSHR := io.fromTSHR
   module.io.fromTSHRCtrl <> io.fromTSHRCtrl
 

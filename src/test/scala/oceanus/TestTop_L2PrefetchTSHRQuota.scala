@@ -24,6 +24,10 @@ class PrefetchQuotaHarness(implicit val p: Parameters) extends Module with HasL2
   entrance.io.in(0) <> io.demand;entrance.io.in(1) <> io.prefetch
   allocator.io.fromTSHRCtrl.RXREQ <> entrance.io.out
   allocator.io.pfSrcID.foreach(_ := 2.U)
+  allocator.io.prefetchCandidate.valid := io.prefetch.valid
+  allocator.io.prefetchCandidate.bits := io.prefetch.bits.Addr
+  allocator.io.demandContending := io.demand.valid
+  allocator.io.internalPrefetchAccepted := io.prefetch.fire
   allocator.io.fromTSHRCtrl.RXEVT.valid := false.B
   allocator.io.fromTSHRCtrl.RXEVT.bits := 0.U.asTypeOf(allocator.io.fromTSHRCtrl.RXEVT.bits)
   allocator.io.fromTSHRCtrl.RXSNP.valid := false.B

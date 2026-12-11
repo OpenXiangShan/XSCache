@@ -96,6 +96,7 @@ object L2TSHRAlloc {
   class PathFromTSHR(implicit val p: Parameters) extends Bundle with HasL2Params {
     val paddr = UInt(paramL2.physicalAddrWidth.W)
     val busy = new L2TSHRTarget
+    val prefetchOwnerKind = UInt(2.W) // observation only; never an admission input
   }
 
   class PathToTSHR(implicit val p: Parameters) extends Bundle with HasL2Params {
@@ -124,6 +125,11 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
     val fromTSHRCtrl = new L2TSHRAlloc.PathFromTSHRCtrl
     val pfSrcID = paramL2.prefetchMaxSharedTSHRs.map(_ => Input(UInt(p(xscache.oceanus.compactchi.CCHIParametersKey).UpstreamNodeID_Width.W)))
+    // An unselected post-history candidate must remain visible beside a demand
+    // selected by the Top arbiter. Probe existing owner tags; no shadow PA CAM.
+    val prefetchCandidate = Flipped(Valid(UInt(paramL2.physicalAddrWidth.W)))
+    val demandContending = Input(Bool())
+    val internalPrefetchAccepted = Input(Bool())
   })
 
   // -- The unified cluster bundle type to connect different channels into the same target Arbiter
@@ -231,6 +237,39 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
   val paddr_hit_vec = postcluster.map(p => io.fromTSHR.map(t => t.valid && p.valid && (t.bits.paddr >> 6) === (p.bits.paddr >> 6)))
   val paddr_hit_any = paddr_hit_vec.map(ParallelOR(_))
+
+  // Acceptance uses the ORIGINAL allocator reuse vector and pre-edge owner
+  // sideband. Cross-cluster fresh allocations have no previous REQ owner.
+  val acceptedReuse = io.fromTSHR.indices.map(i =>
+    io.internalPrefetchAccepted && io.toTSHR(i).reuse.REQ)
+  val ownerAcceptPrefetch = acceptedReuse.zip(io.fromTSHR).map { case (m, t) =>
+    m && t.bits.prefetchOwnerKind === L2PrefetchOwnerKind.Prefetch.U }.reduce(_ || _)
+  val ownerAcceptDemand = acceptedReuse.zip(io.fromTSHR).map { case (m, t) =>
+    m && t.bits.prefetchOwnerKind === L2PrefetchOwnerKind.Demand.U }.reduce(_ || _)
+  val ownerAcceptOther = acceptedReuse.reduce(_ || _) && !ownerAcceptPrefetch && !ownerAcceptDemand
+  XSPerfAccumulate("pfowner_accept_prefetch", ownerAcceptPrefetch)
+  XSPerfAccumulate("pfowner_accept_demand", ownerAcceptDemand)
+  XSPerfAccumulate("pfowner_accept_other", ownerAcceptOther)
+
+  // This second query is necessary when demand wins the mixed REQ mux. It
+  // reads the same live allocator tags and busy bits, never stores addresses.
+  val candidateMatches = io.fromTSHR.map(t => io.prefetchCandidate.valid && t.valid &&
+    (t.bits.paddr >> 6) === (io.prefetchCandidate.bits >> 6))
+  assert(PopCount(candidateMatches) <= 1.U, "multiple candidate owners")
+  val candidateOwnerPrefetch = candidateMatches.zip(io.fromTSHR).map { case (m, t) =>
+    m && t.bits.prefetchOwnerKind === L2PrefetchOwnerKind.Prefetch.U }.reduce(_ || _)
+  val candidateOwnerDemand = candidateMatches.zip(io.fromTSHR).map { case (m, t) =>
+    m && t.bits.prefetchOwnerKind === L2PrefetchOwnerKind.Demand.U }.reduce(_ || _)
+  val candidateQualified = candidateOwnerPrefetch || candidateOwnerDemand
+  val candidateReqBusy = candidateMatches.zip(io.fromTSHR).zipWithIndex.map { case ((m, t), i) =>
+    m && t.bits.busy.REQ && (!config.resv.exists(_._1 == i)).B }.reduce(_ || _)
+  val candidateRbeBlocked = candidateQualified && candidateReqBusy
+  val candidateDemandPriority = io.prefetchCandidate.valid && io.demandContending
+  XSPerfAccumulate("pfowner_candidate_cycles", io.prefetchCandidate.valid)
+  XSPerfAccumulate("pfowner_candidate_qualified_cycles", candidateQualified)
+  XSPerfAccumulate("pfowner_rbe_blocked_cycles", candidateRbeBlocked)
+  XSPerfAccumulate("pfowner_rbe_blocked_demand_cycles", candidateRbeBlocked && io.demandContending)
+  XSPerfAccumulate("pfowner_demand_priority_cycles", candidateDemandPriority)
 
   paddr_hit_vec.zipWithIndex.foreach { case (hit, idx) =>
     assert(PopCount(hit) <= 1.U, s"Multiple TSHRs hit the same post-cluster PA at ${clusterName(idx)}")
