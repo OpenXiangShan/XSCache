@@ -207,7 +207,7 @@ stage_build() {
   fi
   configure_harness
 
-  if ! cmake --build "$BUILD_DIR" -j "$(nproc)"; then
+  if ! cmake --build "$BUILD_DIR" -j "${BUILD_JOBS:-$(nproc)}"; then
     # When RTL changes alter the verilated C++ file SET (e.g. a different
     # number of Verilator split files), the build starts from the stale
     # <prefix>.cmake file list of the previous configuration and fails at
@@ -219,7 +219,7 @@ stage_build() {
     echo "$DUT_SCRIPT: build failed — forcing re-verilation and retrying once" >&2
     rm -f "$BUILD_DIR/CMakeFiles/cohestra_v3.dir/V${TOP_MODULE}.dir/verilator_args.txt"
     configure_harness
-    cmake --build "$BUILD_DIR" -j "$(nproc)"
+    cmake --build "$BUILD_DIR" -j "${BUILD_JOBS:-$(nproc)}"
   fi
 }
 

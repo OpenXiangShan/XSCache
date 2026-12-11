@@ -125,6 +125,105 @@ NUM_L2=4 test/boot.sh openllc vcs-fuzz                 # VCS FuzzARI traffic
 DUT=l2multichi test/boot.sh                   # legacy multichi Verilator flow
 ```
 
+### Lunatic DMA Stash — `test/scripts/lunatic/run_stash.sh`
+
+This directed integration tests **software DMA (NodeID 2) -> Lunatic HN-F
+(NodeID 0) <-> Oceanus L2 RTL (NodeID 1)**. The DMA submits `StashOnceShared`
+and `StashOnceUnique` with `StashNIDValid=1`, `StashNID=1`; Lunatic emits
+`SnpStashShared` and `SnpStashUnique` to the actual L2. No second RTL L2 is
+needed. The internal memory backend models the backing memory, not a DDR
+controller's timing.
+
+With the existing `build/cohestra_v3_l2multichi` build, run from XSCache:
+
+```sh
+test/scripts/lunatic/run_stash.sh             # CompData, then separated response
+test/scripts/lunatic/run_stash.sh compdata    # CompData only
+test/scripts/lunatic/run_stash.sh separated   # RespSepData + DataSepResp only
+```
+
+The runner incrementally rebuilds the harness using `BUILD_JOBS=4` by
+default (override as needed; `SKIP_BUILD=1` reuses the binary). It derives
+each mode's configuration without changing the source INI. Logs are
+`build/cohestra_v3_l2multichi/stash_dma_{compdata,separated}.log`.
+
+To create a fresh single-L2 build:
+
+```sh
+export DUT=l2multichi NUM_L2=1 NUM_SLICE=2 NO_PERF=1 BUILD_JOBS=4
+export CCACHE_DIR="$PWD/build/ccache"
+export EXTRA_MAKE_ARGS="CHI_NIDS=1 CHI_STYLE=separate CHI_NAMES=cohestra CHI_MON=packed"
+export EXTRA_CMAKE_ARGS="-DCOHESTRA_V3_CHI_NODEID_WIDTH=11 -DCOHESTRA_V3_CHI_REQ_ADDR_WIDTH=48 -DCOHESTRA_V3_CHI_REQ_RSVDC_WIDTH=4 -DCOHESTRA_V3_CHI_DAT_RSVDC_WIDTH=4 -DCOHESTRA_V3_CHI_DATA_WIDTH=256 -DCOHESTRA_V3_CHI_DATACHECK_PRESENT=1 -DCOHESTRA_V3_CHI_POISON_PRESENT=1 -DCOHESTRA_V3_CHI_MPAM_PRESENT=1"
+test/boot.sh openllc rtl stage build
+test/scripts/lunatic/run_stash.sh
+```
+
+The configuration is `test/configs/config.xscache_lunatic_stash.ini`.
+`[lunatic] stash.dma.address` is the decimal, 64-byte-aligned base address;
+`stash.dma.count` defaults to 2, alternating Shared/Unique on consecutive
+lines. This smoke expects cold lines with available Invalid ways and
+`DataPull=1`; it rejects missing snoops, duplicate/mismatched responses,
+incorrect data, missing CompAck, and any downstream request from L2.
+The pass verdict requires each line to complete and then be read through
+the Type-1 L1 interface, matching all 64 seeded nonzero pattern bytes
+without another LLC read. Thus the L1 only performs verification reads;
+it does not initiate the Stash requests. Reset-only, no-snoop, and cycle-limit
+runs cannot pass.
+
+For corner cases and mixed traffic, run:
+
+```sh
+test/scripts/lunatic/run_stash_regression.sh
+test/scripts/lunatic/run_stash_regression.sh --suite corners
+test/scripts/lunatic/run_stash_regression.sh --suite mixed --seeds 9101,9102,9103
+```
+
+The default suite has 14 cases: the normal fill plus three directed corners,
+each in CompData and separated-response modes, and three mixed seeds in
+both modes. Each directed corner first rejects Shared and Unique Stash
+(`DataPull=0`), verifies existing data, then accepts a fresh-line Stash
+and checks its data through an L1 readback:
+
+- `full-set`: fill all four ways of one **set and slice**, drop L1 copies,
+  then probe different tags in that full set. Resident-line verification
+  must hit L2 without another home request. Address generation accounts for
+  the XOR slice hash, rather than assuming a fixed stride selects a slice.
+- `hit`: target already-present lines; these must not start another DataPull.
+- `pressure`: hold normal HN responses, fill thirteen general TSHRs, create
+  a dirty replacement to occupy EVB slot 15, and delay an L1 dirty writeback
+  to occupy EVT slot 14. A read-only observer must see **15/16 active, all
+  13 general slots busy, only SNP slot 13 free** before injection. Both
+  snoops must allocate that reserved slot and reject DataPull. Release the
+  held traffic, verify progress/data, and test successful recovery. The
+  observer requires the stock 2-slice, 16-TSHR TestTop generated hierarchy;
+  it does not force any RTL state.
+
+The mixed cases combine DMA Stash with seeded FuzzARI loads, stores,
+MakeUnique, ReadOnce and L1 evictions. L1-originated Stash is disabled.
+DMA and fuzzer use separate address ranges that compete for the same L2
+sets. Both accepted and rejected Stash are legal; a pass also requires
+actual overlapping downstream requests, committed stores, EVT activity,
+matching readback data, and drained transactions/credits. Every case saves
+its derived INI, full log and verdict under
+`build/cohestra_v3_l2multichi/stash_regression/`; `summary.json` records the
+results. `SKIP_BUILD=1` reuses the existing executable.
+
+CMOs are optional because seed 9101 currently reproduces unanswered
+MakeInvalid/CleanInvalid/CleanShared requests even with DMA Stash disabled.
+Keep this diagnostic separate from passing Stash coverage:
+
+```sh
+test/scripts/lunatic/run_stash_regression.sh --suite mixed --seeds 9101 --cmo
+test/scripts/lunatic/run_stash_regression.sh --suite mixed --seeds 9101 --cmo --cmo-control
+```
+
+These diagnostic runs return failure while that timeout persists, saving
+`summary_cmo.json` and `summary_cmo_control.json`. Arbitrary response/data
+reordering and overlapping DMA writes to the same cache line remain outside
+this suite. The retained
+`config.xscache_lunatic_l1_stash.ini` instead exercises the older L1-originated
+CCHI Stash path and must not be counted as Stash-snoop coverage.
+
 ### zhujiang — `test/scripts/zhujiang/boot_zhujiang.sh`
 
 DUT: `TestTop_L2ZhuJiang` (NUM_L2× Oceanus L2 → ZhuJiang CHI interconnect →
