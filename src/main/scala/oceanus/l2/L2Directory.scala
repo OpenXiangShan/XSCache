@@ -994,12 +994,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // DirWb grant without a combinational path from the grant back to itself.
   // Registered one-hot CAM handles avoid a binary dynamic-row read or a
   // 32-way equality decoder in final-owner and commit-safety control.
+  // Timing: consume each lifecycle-tracked row handle directly instead of
+  // repeating the request-set comparison for every request/CAM-row pair.
   val dirWbOwnerRowOHVec = if (useRRIPSram) {
     VecInit(io.toDir.indices.map { i =>
       val lock = effectiveLockTable(i)
       VecInit((0 until nMSHR).map { rowIndex =>
-        lock.camOH(rowIndex) && replCAM.get(rowIndex).valid &&
-          replCAM.get(rowIndex).set === requestSet(io.toDir(i))
+        lock.camOH(rowIndex) && replCAM.get(rowIndex).valid
       }).asUInt
     })
   } else {
