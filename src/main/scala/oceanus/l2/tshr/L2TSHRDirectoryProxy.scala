@@ -87,6 +87,7 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
     val read_en = Input(Bool())
     val repl_en = Input(Bool())
     val repl_reset = Input(Bool())
+    val repl_invalid_only = Input(Bool())
 
     // Acceptance-time release pulse and exact way from the EVT vPipe. WayValid
     // uses the flit way; other releases use their DirRd-derived way.
@@ -101,7 +102,7 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
     val tag_modify = Input(Bool())
     val tag_modified = Input(Bool())
     val rrip_update = Input(Bool())
-    val rrip_prefetch = Input(Bool())
+    val rrip_access_prefetch = Input(Bool())
     val rrip_refill_prefetch = Input(Bool())
 
     val rd_idle = Output(Bool())
@@ -265,7 +266,10 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
     /*
     1. 
     */
-    when (io.repl_en) {
+    when (io.repl_reset) {
+      state_dirRead_next.ReplRetry := false.B
+      state_dirRead_next.Done := true.B
+    }.elsewhen (io.repl_en) {
       // 1. DirRead_ReplRetry -> DirRead_ReplPreArb
       state_dirRead_next.ReplRetry := false.B
       state_dirRead_next.ReplPreArb := true.B
@@ -310,7 +314,8 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   assert(PopCount(state_dirRead.asUInt) <= 1.U, "multiple active states in DirReadFSM")
 
   val repl_reset_at_dir_resp = paramL2.hitFastPathDirRespFlow.B && fromDir_DirRdResp
-  assert(!(io.repl_reset && !state_dirRead.Done && !state_dirRead.ReplDone && !repl_reset_at_dir_resp),
+  assert(!(io.repl_reset && !state_dirRead.Done && !state_dirRead.ReplDone &&
+           !state_dirRead.ReplRetry && !repl_reset_at_dir_resp),
     "replace read state reset on inter-states")
 
   FSMPerfHistogram(s"L2TSHR_${id}_DirReadFSM_PreArb", state_dirRead.PreArb, state_dirRead_next.PreArb)
@@ -521,12 +526,13 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   io.toDir.META_WEN.prefetch := io.meta_modified.prefetch && !dirRelActive
   io.toDir.TAG_WEN := io.tag_modified
   io.toDir.RRIP_UPDATE := io.rrip_update
-  io.toDir.RRIP_PREFETCH := io.rrip_prefetch
+  io.toDir.RRIP_ACCESS_PREFETCH := io.rrip_access_prefetch
   io.toDir.RRIP_REFILL_PREFETCH := io.rrip_refill_prefetch
   io.toDir.ReplLock := io.repl_lock_req
   io.toDir.ReplLockCandidate := io.repl_lock_candidate
   io.toDir.REPL_LOCK_WAY := io.repl_lock_way
   io.toDir.REPL_LOCK_RELEASE := io.repl_lock_release && !releaseWriteSettling
+  io.toDir.REPL_INVALID_ONLY := io.repl_invalid_only
   io.repl_lock_conflict := fromDir_en && io.fromDir.ReplLockConflict
   io.toDir.DirRd := state_dirRead.PreArb
   io.toDir.DirWb := state_dirWrite.PreArb && !io.wb_locked

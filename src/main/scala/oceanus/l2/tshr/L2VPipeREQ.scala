@@ -4,6 +4,7 @@ import chisel3._
 import chisel3.util._
 import oceanus.l2._
 import oceanus.compactchi._
+import oceanus.chi.CHICohResps
 import oceanus.chi.bundle._
 import oceanus.chi.opcode._
 import utility._
@@ -38,6 +39,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val consts = Input(new L2TSHRConsts(sliceNum))
 
     val UpRXREQ = Flipped(Valid(new FlitREQStripped))
+    // Internal Stash request: initialize a read without issuing a downstream TXREQ.
+    val fromStashSNP = Input(Bool())
+    val stashReserve = Valid(Bool()) // one result pulse: reserved Invalid way, or reject
+    val stashSnpRespSent = Input(Bool())
+    val stashActive = Output(Bool())
     val UpRXEVB = Flipped(Valid(new L2VPipeREQ.FlitEVB))
     val UpRXEVB_before_dir = Input(Bool())
 
@@ -119,6 +125,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val dir_wb_accept = Input(Bool())
     val dir_wb_done = Input(Bool())
 
+    val ds_wb_done = Input(Bool())
     val ds_wb_locked = Output(Bool())
     val ds_wb_cancel = Output(Bool())
     val ds_wb_aux = Output(Bool())
@@ -231,6 +238,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   def satisfied(opcode: CCHIOpcode, state: UInt): (Bool, Bool) =
     satisfied(rxreq_opcode.is(opcode), state)
 
+// This unsatisfied show no have specify data or duty.
   val (rxreq_satisfied_stashshared, rxreq_unsatisfied_stashshared) = satisfied(CCHIOpcode.StashShared, MetaState.S)
   val (rxreq_satisfied_stashunique, rxreq_unsatisfied_stashunique) = satisfied(CCHIOpcode.StashUnique, MetaState.US)
   val (rxreq_satisfied_readonce, rxreq_unsatisfied_readonce) = satisfied(CCHIOpcode.ReadOnce, MetaState.S)
@@ -294,6 +302,24 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- Private payload registers and enchantment signals
+  val p_fromStashSNP = RegInit(false.B)
+  val w_stash_snpresp_sent = RegInit(false.B)
+  val w_stash_commit = RegInit(false.B)
+  when (rxreq_fire) {
+    p_fromStashSNP := io.fromStashSNP
+    w_stash_snpresp_sent := io.fromStashSNP // need to know send or not
+    assert(!io.fromStashSNP || ((rxreq_stashshared || rxreq_stashunique) &&
+      !dirResult.hit && dirResult.state === MetaState.I),
+      "Implicit Stash read must enter on a cold miss")
+  }
+  when (io.stashSnpRespSent) { w_stash_snpresp_sent := false.B }
+  when (io.tshr_dealloc) {
+    p_fromStashSNP := false.B
+    w_stash_snpresp_sent := false.B
+    w_stash_commit := false.B
+  }
+  io.stashActive := p_fromStashSNP
+
   val p_rxreq = Reg(new FlitREQStripped)
   val p_rxreq_opcode = p_rxreq.Opcode
   val p_rxreq_stashshared       = p_rxreq_opcode === CCHIOpcode.StashShared.U
@@ -384,7 +410,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val w_rd_dn_data0 = RegInit(false.B) // Waiting for downstream RXDAT CompData/DataSepResp (DataID = 0)
   val w_rd_dn_data2 = RegInit(false.B) // Waiting for downstream RXDAT CompData/DataSepResp (DataID = 2)
-  val w_rd_dn_comp = RegInit(false.B) // Waiting for downstream RXRSP Comp/RespSepData
+  val w_rd_dn_comp = RegInit(false.B) // Waiting for downstream RXRSP Comp/RespSepData/ RXDAT CompData
 
   val w_rd_up_compack = RegInit(false.B) // Waiting for Upstream RXRSP CompAck
 
@@ -437,7 +463,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // -- State enchantment signals
   // active_tailless: all activity bits except the upstream CompAck tail
   // (w_rd_up_compack); 'active' adds the tail back.
-  val active_tailless = w_snpresp0 || w_snpresp2 || s_snpcompack ||
+  val active_tailless = w_stash_snpresp_sent || w_stash_commit ||
+                        w_snpresp0 || w_snpresp2 || s_snpcompack ||
                         s_dn_txreq || w_dn_pcrdgrant ||
                         w_ds_resp ||
                         w_s_rd_dn_compack || s_rd_dn_compack || w_rd_dn_data0 || w_rd_dn_data2 || w_rd_dn_comp ||
@@ -457,6 +484,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val active = active_tailless || w_rd_up_compack
 
   io.free := !active
+  // Queued same-address requests may reuse this entry without deallocation.
+  when (p_fromStashSNP && !active) { p_fromStashSNP := false.B }
 
   // ----------------------------------------------------------------
 
@@ -569,8 +598,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     w_evict_s_dn_txreq := true.B
   }
 
-  val issue_txreq_stashshared = rxreq_unsatisfied_stashshared
-  val issue_txreq_stashunique = rxreq_unsatisfied_stashunique
+  // issue ReadData or not, Stash from L1, then it need to read data from LLC.
+  val issue_txreq_stashshared = rxreq_unsatisfied_stashshared && !io.fromStashSNP
+  val issue_txreq_stashunique = rxreq_unsatisfied_stashunique && !io.fromStashSNP
   val issue_txreq_readonce = rxreq_unsatisfied_readonce
   val issue_txreq_readshared = rxreq_unsatisfied_readshared
   val issue_txreq_readunique = rxreq_unsatisfied_readunique
@@ -587,7 +617,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                     issue_txreq_makeunique ||
                     issue_txreq_evictback
 
-  val sched_compack_txreq_rd = issue_txreq_readshared ||
+  val sched_compack_txreq_rd = (rxreq_fire && io.fromStashSNP) || issue_txreq_readshared ||
                                issue_txreq_readunique ||
                                issue_txreq_makeunique ||
                                issue_txreq_stashshared ||
@@ -960,8 +990,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
 
   when (dn_rxdat_compdata) {
-    p_homenid := io.DnRXDAT.bits.HomeNID.get
-    p_dbid := io.DnRXDAT.bits.DBID.get
+    when (!p_fromStashSNP || dn_rxdat_compdata_first) {
+      p_homenid := io.DnRXDAT.bits.HomeNID.get
+      p_dbid := io.DnRXDAT.bits.DBID.get
+    }
     w_rd_dn_comp := false.B
     when (io.DnRXDAT.bits.DataID.get === 0.U) {
       w_rd_dn_data0 := false.B
@@ -977,13 +1009,46 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
 
   when (dn_rxdat_datasepresp) {
-    p_homenid := io.DnRXDAT.bits.HomeNID.get
-    p_dbid := io.DnRXDAT.bits.DBID.get
+    // Split-response CompAck identity comes from RespSepData, including DMT.
+    when (!p_fromStashSNP) {
+      p_homenid := io.DnRXDAT.bits.HomeNID.get
+      p_dbid := io.DnRXDAT.bits.DBID.get
+    }
     when (io.DnRXDAT.bits.DataID.get === 0.U) {
       w_rd_dn_data0 := false.B
     }.otherwise {
       w_rd_dn_data2 := false.B
     }
+  }
+
+  when (p_fromStashSNP && io.DnRXDAT.valid) {
+    assert(!w_stash_snpresp_sent || io.stashSnpRespSent,
+      "Stash data arrived before SnpResp(DataPull) was accepted")
+    assert(dn_rxdat_compdata || dn_rxdat_datasepresp,
+      "Stash implicit read received an unexpected data opcode")
+    assert(io.DnRXDAT.bits.DataID.get === 0.U || io.DnRXDAT.bits.DataID.get === 2.U,
+      "Stash implicit read received an invalid DataID")
+    assert(Mux(io.DnRXDAT.bits.DataID.get === 0.U, w_rd_dn_data0, w_rd_dn_data2),
+      "Stash implicit read received a duplicate or unexpected beat")
+    assert(io.DnRXDAT.bits.BE.get.andR, "Stash implicit read requires full data beats")
+    assert(io.DnRXDAT.bits.RespErr.get === 0.U &&
+      !io.DnRXDAT.bits.Poison.map(_.orR).getOrElse(false.B),
+      "Stash implicit read error/poison handling is not implemented")
+    val resp = io.DnRXDAT.bits.Resp.get
+    assert(resp === CHICohResps.I || resp === CHICohResps.UC || resp === CHICohResps.UD_PD ||
+      (p_rxreq_stashshared && resp === CHICohResps.SC),
+      "Stash implicit read received unsupported permissions")
+  }
+  when (p_fromStashSNP && io.DnRXRSP.valid) {
+    assert(!w_stash_snpresp_sent || io.stashSnpRespSent,
+      "Stash completion arrived before SnpResp(DataPull) was accepted")
+    assert(dn_rxrsp_respsepdata && w_rd_dn_comp,
+      "Stash implicit read received an unexpected completion")
+    assert(io.DnRXRSP.bits.RespErr.get === 0.U,
+      "Stash implicit read completion error handling is not implemented")
+  }
+  when (p_fromStashSNP) {
+    assert(!io.DnTXREQ.valid, "Stash implicit read must not issue a downstream Read")
   }
 
   assert(!(w_evict_dn_comp && dn_rxrsp_compdbidresp), "")
@@ -1027,7 +1092,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.DnTXRSP.bits.DBID(0.U)
   io.DnTXRSP.bits.PCrdType.get := 0.U
   io.DnTXRSP.bits.TagOp.get := 0.U
-  io.DnTXRSP.bits.TraceTag.get := 0.U // TODO: maybe wire with L2-L3 TraceTag
+  io.DnTXRSP.bits.TraceTag.get := Mux(p_fromStashSNP, p_rxreq.TraceTag, 0.U)
   // ----------------------------------------------------------------
   
   // -- Interactions with downstream CHI TXDAT channel
@@ -1303,6 +1368,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // - StashUnique related meta/tag updates
   val meta_wr_state_stashunique_UU_unsat = active && p_rxreq_stashunique &&
                                            (dn_rxdat_compdata_first || dn_rxdat_datasepresp_first || dn_rxrsp_comp) &&
+                                           (!p_fromStashSNP ||
+                                             (dn_rxdat_compdata_first_UC || dn_rxdat_compdata_first_UD_PD ||
+                                              dn_rxdat_datasepresp_first_UC || dn_rxdat_datasepresp_first_UD_PD)) &&
                                            !(dirResult.hit && req_clients.asUInt.orR)
 
   val meta_wr_state_stashunique_US_unsat = active && p_rxreq_stashunique &&
@@ -1855,7 +1923,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // not require an old-line DirWb before starting its own ReplRd.
   val allow_replace = w_s_repl &&
                       (p_prefill_hit || !io.tshr_meta_modified || io.dir_wb_done) &&
-                      ((dn_rxrsp_comp || dn_rxdat_compdata_first || dn_rxdat_datasepresp_first) ||
+                      (p_fromStashSNP || (dn_rxrsp_comp || dn_rxdat_compdata_first || dn_rxdat_datasepresp_first) ||
                       (!w_rd_dn_comp && (!w_rd_dn_data0 || !w_rd_dn_data2)))
 
   when (expect_replace) {
@@ -1954,8 +2022,35 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     w_unlock_ds := false.B
   }
 
-  io.repl_en := s_repl
-  io.repl_reset := rxreq_fire
+  // Stash reserves before the first response; do not retry an unsuccessful hint.
+  // repl_done == 1 DataPull -> 1, repl_retry == 1 DataPull ->0
+  val stash_resv_inflight = p_fromStashSNP && s_repl
+  val stash_resv_succeeded = stash_resv_inflight && io.repl_done
+  val stash_resv_rejected = stash_resv_inflight && io.repl_retry
+  io.stashReserve.valid := stash_resv_succeeded || stash_resv_rejected
+  io.stashReserve.bits := stash_resv_succeeded
+  when (stash_resv_succeeded) {
+    // Keep the reserved fill pending until all DataPull beats arrive and both
+    // Directory and Data Storage writes complete.
+    w_stash_commit := true.B
+    assert(evict_victim_invalid && !io.repl_meta.clients.asUInt.orR,
+      "Stash must reserve an Invalid way without clients")
+  }.elsewhen (stash_resv_rejected) {
+    // The hint is rejected: drop the speculative receive/refill state.
+    w_stash_commit := false.B
+    s_repl := false.B
+    w_s_repl := false.B
+    w_s_evict_up_evict := false.B
+    p_prefill_miss := false.B
+    p_prefill_hit := false.B
+    w_rd_dn_data0 := false.B
+    w_rd_dn_data2 := false.B
+    w_rd_dn_comp := false.B
+    w_s_rd_dn_compack := false.B
+  }
+  io.repl_en := s_repl && !(p_fromStashSNP && io.repl_retry)
+  // reset replacement read FSM
+  io.repl_reset := rxreq_fire || (p_fromStashSNP && w_stash_snpresp_sent && io.stashSnpRespSent)
 
   io.repl_lock_candidate := w_hit_lock_decision
   io.repl_lock_req := delayed_hit_lock_accept
@@ -1986,10 +2081,28 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // so only the wait for an allocating response must block the write itself.
   val hit_lock_write_hold = w_hit_lock_release
 
-  io.dir_wb_locked := w_unlock_dir || hit_lock_write_hold
+  // Keep the provisional I tag and Directory refill lock private until the
+  // implicit read has delivered the complete line.
+  // In the Stash DataPull path, w_rd_dn_comp is cleared by RespSepData for a
+  // split response or CompData for a combined response.
+  val stash_receiving = w_stash_snpresp_sent || w_rd_dn_data0 || w_rd_dn_data2 || w_rd_dn_comp
+  val stash_received = p_fromStashSNP && w_stash_commit && !stash_receiving
+  val stash_received_pulse = stash_received && !RegNext(stash_received, false.B)
+  // While the stash fill is pending, prefetch marks the reserved Invalid way.
+  // Clear it once the DataPull response and all data beats have completed.
+  when (stash_received_pulse && dirResult.state === MetaState.I) {
+    io.tshr_meta_write_en.prefetch := true.B
+    io.tshr_meta_write_meta.prefetch := false.B
+  }
+  io.dir_wb_locked := w_unlock_dir || hit_lock_write_hold ||
+    (p_fromStashSNP && (stash_receiving || (w_stash_commit && !io.ds_wb_done)))
   // Auxiliary WB arms the FSM but cannot arbitrate while either downstream half is pending.
   val req_ds_data_pending = w_rd_dn_data0 || w_rd_dn_data2
-  io.ds_wb_locked := w_unlock_ds || p_prefill_miss || req_ds_data_pending
+  io.ds_wb_locked := w_unlock_ds || p_prefill_miss || req_ds_data_pending ||
+    (p_fromStashSNP && stash_receiving)
+  when (stash_received && io.ds_wb_done && io.dir_wb_done) {
+    w_stash_commit := false.B
+  }
 
   // 1. Clean local Meta (to Directory) and TSHR Buffer (to Data Storage) modified state and 
   //    cancel all non-arbitered Directory & Data Storage write back for L2 Eviction
@@ -2010,7 +2123,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // cannot strand modified state or leak it into the next TSHR life.
   io.ds_wb_cancel := w_evict_dn_comp || w_evict_dn_compdbid ||
                      s_evict_dn_cbwrdata0 || s_evict_dn_cbwrdata2 || s_evict_dn_compack ||
-                     ds_wb_cancel_readonce_bypass
+                     ds_wb_cancel_readonce_bypass ||
+                     (stash_received && dirResult.state === MetaState.I)
 
   // 1. Activate Directory write-back immediately on replacement Directory lock released by eviction
   //    to clear the replacer reading lock in Directory.
@@ -2026,7 +2140,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // 4. Commit modified meta before an ordinary miss replacement read can wait
   //    on it. Conflict-hit prefill must not write the surrendered old line.
   val dir_meta_stale = (io.tshr_meta_modified || io.tshr_tag_modified) && !io.dir_wb_accept
-  io.dir_wb_aux := hit_lock_response ||
+  io.dir_wb_aux := stash_received_pulse || hit_lock_response ||
                    io.self_unlock_dir || unlock_self_noevict ||
                    (dir_meta_stale && expect_miss_replace) ||
                    (dir_meta_stale && rxevb_satisfied_evictback)
@@ -2192,17 +2306,18 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // Both can complete against forwarded metadata once the original grant completes.
   // A partially received refill owns the shared buffer until its final beat.
   io.blockRBE.EVT := (p_prefill_miss && !prefill_l1_grant_complete) ||
-                     (req_ds_data_pending && dn_rd_decided)
+                     (req_ds_data_pending && dn_rd_decided) ||
+                     p_fromStashSNP
 
   // SNP keeps priority before the first downstream response. Once response /
   // CompAck ordering permits SNP admission, hold it until the data completes.
   io.blockRBE.SNP := w_rd_up_compack ||
                    ((w_rd_dn_data0 || w_rd_dn_data2) && !w_rd_dn_comp)
-  io.blockRBE.EVB := (active && !p_prefill_any) ||
+  io.blockRBE.EVB := p_fromStashSNP || (active && !p_prefill_any) ||
                      w_s_evict_peer_unlock_dir || w_s_evict_peer_unlock_ds ||
                      w_evict_peer_commit_dir ||
                      evict_active
-  io.blockRBE.REQ := active
+  io.blockRBE.REQ := active || p_fromStashSNP
 
   assert(!(rxevb_unsatisfied_evictback && active), 
     "TSHR @ %m REQ vPipe passed unsatisfied EvictBack on active non-replace non-invalid transaction")

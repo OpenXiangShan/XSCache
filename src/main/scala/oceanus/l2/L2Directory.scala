@@ -293,11 +293,12 @@ object L2Directory {
     val META_WEN = new L2Directory.MetaWriteMask // only applicable for DirWb
     val TAG_WEN = Bool()
     val RRIP_UPDATE = Bool()
-    val RRIP_PREFETCH = Bool()
+    val RRIP_ACCESS_PREFETCH = Bool()
     val RRIP_REFILL_PREFETCH = Bool()
     val RRIP_LOCAL_VALID = Bool() // DirRel: use META.prefetch from the latest TSHR-local copy
     val REPL_LOCK_WAY = UInt(wayBits.W)
     val REPL_LOCK_RELEASE = Bool()
+    val REPL_INVALID_ONLY = Bool() // Stash admission must not evict a valid line.
   }
 
   class PathFromDirectoryUOPs extends Bundle {
@@ -1558,6 +1559,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // their registered fallback until the corresponding SRAM response reaches S3.
   s2_valid := RegNext(isRead, false.B)
   val s2_isRepl = RegNext(isReplRd, false.B)
+  val s2_invalidOnly = RegNext(winReq.REPL_INVALID_ONLY, false.B)
   val s2_isDirRd = RegNext(isDirRd, false.B)
   val s2_tshr = payloadNext(readReqTshr)
   s2_set := payloadNext(reqSet)
@@ -1582,12 +1584,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val s2_origin = Mux(s2_replCAMHit, s2_forwardOrigin, s2_origin_reg)
   val s2_replCAMStale = Wire(Bool())
   val s2_rrip_update = RegNext(winReq.RRIP_UPDATE, false.B)
-  val s2_rrip_prefetch = RegNext(winReq.RRIP_PREFETCH, false.B)
+  val s2_rrip_access_prefetch = RegNext(winReq.RRIP_ACCESS_PREFETCH, false.B)
   val s2_rrip_refill_prefetch = RegNext(winReq.RRIP_REFILL_PREFETCH, false.B)
 
   // ── S2 → S3: the raw SRAM response arrives ─────────────────────────
   s3_valid := RegNext(s2_valid, false.B)
   val s3_isRepl = RegNext(s2_isRepl, false.B)
+  val s3_invalidOnly = RegNext(s2_invalidOnly, false.B)
   val s3_isDirRd = RegNext(s2_isDirRd, false.B)
   val s3_tshr = payloadNext(s2_tshr)
   s3_set := payloadNext(s2_set)
@@ -1606,13 +1609,14 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s3_replCAMAlloc := RegNext(s2_replCAMAlloc, false.B)
   val s3_replCAMIndex = payloadNext(s2_replCAMIndex)
   val s3_rrip_update = RegNext(s2_rrip_update, false.B)
-  val s3_rrip_prefetch = RegNext(s2_rrip_prefetch, false.B)
+  val s3_rrip_access_prefetch = RegNext(s2_rrip_access_prefetch, false.B)
   val s3_rrip_refill_prefetch = RegNext(s2_rrip_refill_prefetch, false.B)
   val s3_replCAMStaleNow = Wire(Bool())
 
   // ── S3 → S4: register response data before hit/result logic ─────────
   s4_valid := RegNext(s3_valid, false.B)
   val s4_isRepl = RegNext(s3_isRepl, false.B)
+  val s4_invalidOnly = RegNext(s3_invalidOnly, false.B)
   val s4_isDirRd = RegNext(s3_isDirRd, false.B)
   val s4_tshr = payloadNext(s3_tshr)
   s4_set := payloadNext(s3_set)
@@ -1625,7 +1629,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   s4_replCAMAlloc := RegNext(s3_replCAMAlloc, false.B)
   val s4_replCAMIndex = payloadNext(s3_replCAMIndex)
   val s4_rrip_update = RegNext(s3_rrip_update, false.B)
-  val s4_rrip_prefetch = RegNext(s3_rrip_prefetch, false.B)
+  val s4_rrip_access_prefetch = RegNext(s3_rrip_access_prefetch, false.B)
   val s4_rrip_refill_prefetch = RegNext(s3_rrip_refill_prefetch, false.B)
   directBackingWen := writePending_s4
   // Only an actual backing write blocks a younger read. The pending cycle then
@@ -1984,7 +1988,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
 
   // The S2 mask can be stale under a back-to-back refill. Always exclude ways
   // that are locked now, independent of the pipeline-captured free-way mask.
-  val victimMask_s4 = freeWayMask_s4 & ~currentLockMask_s4 & ~replLockMask_s4
+  val victimMask_s4 = freeWayMask_s4 & ~currentLockMask_s4 & ~replLockMask_s4 &
+    Mux(s4_invalidOnly, invalidVec.asUInt, Fill(ways, true.B))
 
   val victimWay  = Mux(victimMask_s4(chosenWay), chosenWay, PriorityEncoder(victimMask_s4))
   val replRetry  = s4_valid && s4_isRepl && (!victimMask_s4.orR || s4_replCAMStale)
@@ -2006,8 +2011,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val updateRefill = s4_valid && s4_isRepl && !replRetry
   val replWen = (s4_valid && s4_isDirRd && hit_s4 && s4_rrip_update) || updateRefill
   val rrip_way_oh = UIntToOH(way_s4, ways)
-  val rrip_prefetch = Mux(s4_isRepl, s4_rrip_refill_prefetch, s4_rrip_prefetch)
-  val rrip_req_type = Cat(s4_origin(way_s4), false.B, rrip_prefetch, s4_isRepl)
+  val rrip_selected_prefetch = Mux(s4_isRepl, s4_rrip_refill_prefetch, s4_rrip_access_prefetch)
+  val rrip_req_type = Cat(s4_origin(way_s4), false.B, rrip_selected_prefetch, s4_isRepl)
   val psel = if (useDRRIP) Some(RegInit(512.U(10.W))) else None
   def rrip_match_a(set: UInt): Bool = {
     val halfSetBits = setBits >> 1
