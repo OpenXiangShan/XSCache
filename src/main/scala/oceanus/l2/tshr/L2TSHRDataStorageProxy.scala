@@ -108,7 +108,7 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val wb_accept = Output(Bool())
     val wb_done = Output(Bool())
 
-    val RXDAT_fire = Input(Bool()) // io.UpRXDAT.fire || io.DnRXDAT.fire
+    val RXDAT_fire = Input(Bool()) // Non-discarded upstream RXDAT or downstream RXDAT
   })
 
   // configuration parameters

@@ -1627,14 +1627,14 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                                     rxevb_prefill_hit_need_data)
 
   val ds_cancel_readunique = p_rxreq_readunique &&
-                             (sa_respdata_first ||
+                             (sa_respdata_first && io.fromSA.PASSDIRTY ||
                               dn_rxdat_compdata_first || dn_rxrsp_respsepdata)
 
   val ds_cancel_readshared = p_rxreq_readshared &&
-                             sa_respdata_first
+                             sa_respdata_first && io.fromSA.PASSDIRTY
 
   val ds_cancel_readonce = p_rxreq_readonce &&
-                           sa_respdata_first
+                           sa_respdata_first && io.fromSA.PASSDIRTY
 
   val ds_cancel_evictback = p_rxreq_evictback &&
                             dn_rxrsp_comp

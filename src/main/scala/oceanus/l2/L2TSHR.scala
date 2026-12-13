@@ -309,8 +309,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val tshr_buffer_0 = Reg(UInt(256.W))
   val tshr_buffer_2 = Reg(UInt(256.W))
 
-  val tshr_buffer_wen_UpRXDAT_0 = io.UpRXDAT.fire && io.UpRXDAT.bits.DataID === 0.U
-  val tshr_buffer_wen_UpRXDAT_2 = io.UpRXDAT.fire && io.UpRXDAT.bits.DataID === 1.U // upstream DataID: packed beat index {0,1}
+  // Non-PD SnpRespData is a clean duplicate of an L2-owned line. Discard it
+  // without cancelling the Data Storage read for the authoritative copy.
+  val drop_clean_snp_data = io.UpRXDAT.fire &&
+    io.UpRXDAT.bits.Opcode === CCHIOpcode.SnpRespData.U && !io.UpRXDAT.bits.Resp(2)
+
+  val tshr_buffer_wen_UpRXDAT_0 = io.UpRXDAT.fire && io.UpRXDAT.bits.DataID === 0.U && !drop_clean_snp_data
+  val tshr_buffer_wen_UpRXDAT_2 = io.UpRXDAT.fire && io.UpRXDAT.bits.DataID === 1.U && !drop_clean_snp_data // upstream DataID: packed beat index {0,1}
 
   val tshr_buffer_wen_DnRXDAT_0 = io.DnRXDAT.fire && io.DnRXDAT.bits.DataID.get === 0.U
   val tshr_buffer_wen_DnRXDAT_2 = io.DnRXDAT.fire && io.DnRXDAT.bits.DataID.get === 2.U
@@ -842,7 +847,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   tshr_wb_done_ds := proxyDS.io.wb_done
 
-  proxyDS.io.RXDAT_fire := io.UpRXDAT.fire || io.DnRXDAT.fire
+  proxyDS.io.RXDAT_fire := (io.UpRXDAT.fire && !drop_clean_snp_data) || io.DnRXDAT.fire
 
 
   // 'wb_locked' refuses Directory Write & Data Storage Write on write-ready state
