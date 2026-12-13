@@ -2206,10 +2206,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.blockRBE.EVT := (p_prefill_miss && !prefill_l1_grant_complete) ||
                      (req_ds_data_pending && dn_rd_decided)
 
-  // SNP keeps priority before the first downstream response. Once response /
-  // CompAck ordering permits SNP admission, hold it until the data completes.
+  // SNP keeps priority before the first downstream response. After any data
+  // beat, hold admission through the final beat independently of RespSepData.
   io.blockRBE.SNP := w_rd_up_compack ||
-                   ((w_rd_dn_data0 || w_rd_dn_data2) && !w_rd_dn_comp)
+                   (req_ds_data_pending && (dn_rd_decided || !w_rd_dn_comp))
   io.blockRBE.EVB := (active && !p_prefill_any) ||
                      w_s_evict_peer_unlock_dir || w_s_evict_peer_unlock_ds ||
                      w_evict_peer_commit_dir ||
