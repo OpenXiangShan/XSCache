@@ -289,8 +289,8 @@ object DRRIP {
 class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val MAX_AGE = 15.U(4.W)
   val idxW    = log2Ceil(nMSHR)
-  // Replacement state width: 2 bits/way RRPV under DRRIP; PLRU uses the low 3.
-  val replBits = DRRIP.nBits(paramL2.ways) // >= 4 for ways >= 2; covers PLRU4.nBits
+  val useDRRIP = paramL2.replacement == "drrip"
+  val replBits = if (useDRRIP) DRRIP.nBits(paramL2.ways) else paramL2.ways - 1
   private val enableDirStateProbe = p(L2SliceDirStateProbeEnableKey)
   private val enableDirPlruProbe = p(L2SliceDirPlruProbeEnableKey)
   private val blockRefillFaultMode = p(L2DirectoryBlockRefillFaultModeKey).U(2.W)
@@ -378,13 +378,14 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
 
   val sets = paramL2.sets
   val ways = paramL2.ways
-  val useDRRIP = paramL2.replacement == "drrip"
   require(paramL2.replacement == "plru" || useDRRIP,
     s"Directory: unknown replacement policy '${paramL2.replacement}'")
   require(isPow2(ways) && ways >= 2,
     s"Directory: ways must be a power of two >= 2, got $ways")
-  require(useDRRIP || ways == 4,
-    "Directory: PLRU policy is hardwired for 4 ways (use replacement=\"drrip\" for other way counts)")
+
+  require(useDRRIP || ways == 4 || ways == 8, "Directory: PLRU supports 4 or 8 ways")
+  // Use only the combinational functions. The directory owns the per-set state.
+  private val plru8 = if (!useDRRIP && ways == 8) Some(new xscache.coupledL2.utils.PseudoLRU(8)) else None
 
   // ── SRAM + replacement state ────────────────────────────────────────
   val dirArray = Module(new SRAMTemplate(
@@ -396,9 +397,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   dirArray.io.broadcast.foreach(_ := 0.U.asTypeOf(new SramBroadcastBundle))
   // Replacement state registers (see replBits above).
   val replRegs = RegInit(VecInit(Seq.fill(sets)(0.U(replBits.W))))
-  // DRRIP release-train reuse tracking: cleared on refill, set on DirRd hit, 
-  // set on a release train. DRRIP-elaboration only.
-  val originBits = RegInit(VecInit(Seq.fill(sets)(0.U(ways.W))))
+  // DRRIP-only reuse tracking. PLRU allocates no RRPV-origin state.
+  val originBits = if (useDRRIP) Some(RegInit(VecInit(Seq.fill(sets)(0.U(ways.W))))) else None
   // Refill lock table: one slot per TSHR, indexed directly by TSHR ID (at most
   // one outstanding refill lock per TSHR by construction). pendClear* is the
   // 1-deep pending-clear register: a lock is released one cycle after the
@@ -629,7 +629,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   val hasInvalid = invalidVec.asUInt.orR
   val invalidWay = PriorityEncoder(invalidVec)
   val replWay    = if (useDRRIP) DRRIP.getReplaceWay(s3_repl, ways)
-                   else          PLRU4.getReplaceWay(s3_repl(PLRU4.nBits - 1, 0))
+                   else if (ways == 8) plru8.get.get_replace_way(s3_repl(6, 0))
+                   else PLRU4.getReplaceWay(s3_repl(2, 0))
   val chosenWay  = Mux(hasInvalid, invalidWay, replWay)
 
   val victimMask_s3 = freeWayMask_s3
@@ -665,18 +666,22 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
     replNextState := Mux(s3_isDirRd,
       DRRIP.getNextStateHit(s3_repl, way_s3, ways),
       DRRIP.getNextStateRefill(s3_repl, way_s3, victimHoldsValid, ways))
+  } else if (ways == 8) {
+    // DirRd can issue every cycle. Merge into the latest state so consecutive
+    // same-set hits preserve earlier changes outside the touched path.
+    replNextState := plru8.get.get_next_state(replRegs(s3_set), way_s3)
   } else {
-    replNextState := PLRU4.getNextState(s3_repl(PLRU4.nBits - 1, 0), way_s3).pad(replBits)
+    replNextState := PLRU4.getNextState(s3_repl(2, 0), way_s3)
   }
   when(replWen) {
     replRegs(s3_set) := replNextState
-    if (useDRRIP) {
+    originBits.foreach { origin =>
       // Origin bit (reuse tracking): set on DirRd hit, cleared on refill —
       // mirrors coupledL2's origin := hit_s3 at every replacer update.
       when(s3_isDirRd) {
-        originBits(s3_set) := originBits(s3_set) | UIntToOH(way_s3, ways)
+        origin(s3_set) := origin(s3_set) | UIntToOH(way_s3, ways)
       }.otherwise {
-        originBits(s3_set) := originBits(s3_set) & ~UIntToOH(way_s3, ways)
+        origin(s3_set) := origin(s3_set) & ~UIntToOH(way_s3, ways)
       }
     }
   }
@@ -697,20 +702,24 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   // later can still clobber a train — the same race class this design already
   // tolerates between concurrent DirRd-hit updates (best-effort heuristic
   // state, not architectural), accepted deliberately.
+  val dirRelFire = dirRelGrant && useDRRIP.B
   io.evtRelTrain.foreach { t =>
     val entRelFire = t.valid && useDRRIP.B && !initActive
-    when(entRelFire) {
-      replRegs(t.bits.set) := DRRIP.getNextStateRelease(replRegs(t.bits.set), t.bits.way, originBits(t.bits.set)(t.bits.way), ways)
-      originBits(t.bits.set) := originBits(t.bits.set) | UIntToOH(t.bits.way, ways)
+    originBits.foreach { origin =>
+      when(entRelFire) {
+        replRegs(t.bits.set) := DRRIP.getNextStateRelease(replRegs(t.bits.set), t.bits.way, origin(t.bits.set)(t.bits.way), ways)
+        origin(t.bits.set) := origin(t.bits.set) | UIntToOH(t.bits.way, ways)
+      }
     }
     XSPerfAccumulate("repl_rel_upd_ent", entRelFire)
   }
-  val dirRelFire = dirRelGrant && useDRRIP.B
-  when(dirRelFire) {
-    val relSet = dirRelReq.PADDR(offsetBits + setBits - 1, offsetBits)
-    val relWay = dirRelReq.WAY(wayBits - 1, 0)
-    replRegs(relSet) := DRRIP.getNextStateRelease(replRegs(relSet), relWay, originBits(relSet)(relWay), ways)
-    originBits(relSet) := originBits(relSet) | UIntToOH(relWay, ways)
+  originBits.foreach { origin =>
+    when(dirRelFire) {
+      val relSet = dirRelReq.PADDR(offsetBits + setBits - 1, offsetBits)
+      val relWay = dirRelReq.WAY(wayBits - 1, 0)
+      replRegs(relSet) := DRRIP.getNextStateRelease(replRegs(relSet), relWay, origin(relSet)(relWay), ways)
+      origin(relSet) := origin(relSet) | UIntToOH(relWay, ways)
+    }
   }
 
   // Pending-clear application (one cycle after the release grant): the ONLY

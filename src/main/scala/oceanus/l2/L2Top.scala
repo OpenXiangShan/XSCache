@@ -133,7 +133,10 @@ class L2Configuration(
   val vbopStubEnable: Boolean = false,
   val cdpStubEnable: Boolean = false,
   val vbopParams: OceanusVBOPParameters = OceanusVBOPParameters(),
-  val cdpParams: OceanusCDPParameters = OceanusCDPParameters()
+  val cdpParams: OceanusCDPParameters = OceanusCDPParameters(),
+  // XiangShan supplies an explicit DRRIP policy. Override it for the 8-way
+  // comparison at the slice boundary, including both EVT training producers.
+  val use8WayPLRU: Boolean = true
 ) {
   def sliceNum = slices.size
   // Training enables cache event observation even without an algorithm sink.
@@ -237,7 +240,11 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   //
   val slices = Seq.tabulate(config.sliceNum)(i => Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId, config.pfTrainEnable)(
-    p.alterPartial { case L2CDPObserveEnableKey => config.cdpObserveEnable })))
+    p.alterPartial {
+      case L2CDPObserveEnableKey => config.cdpObserveEnable
+      case L2ParamsKey if config.use8WayPLRU && paramL2.ways == 8 =>
+        paramL2.copy(replacement = "plru")
+    })))
 
   // Source controls gate issue. delay_latency drives both BOP delay queues;
   // zero selects each algorithm's configured default (reference DelayQueue).
