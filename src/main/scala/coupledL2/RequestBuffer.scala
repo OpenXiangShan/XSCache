@@ -170,17 +170,32 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
    */
   // Count a preview for S1 admission, but carry only executed requests into S3.
   val occupied_s2 = io.pipeStatusVec(0).valid
-  def noFreeWayForSet(set: UInt): Bool = {
+  def occupiedWays(set: UInt): Seq[Bool] = {
     val task_s2 = io.taskFromArb_s2
     val sameSet_s2 = occupied_s2 && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === set
     val sameSet_s3 = RegNext(task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask) &&
       RegEnable(task_s2.bits.set, task_s2.valid) === set
-    val sameSetCnt = PopCount(VecInit(io.mshrInfo.map(s => s.valid && s.bits.set === set && s.bits.fromA) :+
-      sameSet_s2 :+ sameSet_s3).asUInt)
-    val noFreeWay = sameSetCnt >= cacheParams.ways.U
-    noFreeWay
+    io.mshrInfo.map(s => s.valid && s.bits.set === set && s.bits.fromA) :+ sameSet_s2 :+ sameSet_s3
   }
-  def noFreeWay(task: TaskBundle): Bool = noFreeWayForSet(task.set)
+  def noFreeWay(task: TaskBundle): Bool = PopCount(occupiedWays(task.set)) >= NWay.U
+
+  // The incoming set arrives after the A/prefetch mux. Compute only the required
+  // threshold on this path, without carrying a binary sum through the whole tree.
+  // Result k means that at least k entries in this subtree match.
+  def wayThresholds(matches: Seq[Bool]): Seq[Bool] = {
+    if (matches.size == 1) Seq(true.B, matches.head)
+    else {
+      val (lo, hi) = matches.splitAt(matches.size / 2)
+      val left = wayThresholds(lo)
+      val right = wayThresholds(hi)
+      (0 to math.min(matches.size, NWay)).map { k =>
+        val splits = math.max(0, k - hi.size) to math.min(k, lo.size)
+        VecInit(splits.map(i => left(i) && right(k - i))).asUInt.orR
+      }
+    }
+  }
+  val incomingWays = occupiedWays(in.set)
+  val noFreeWayIn = if (incomingWays.size < NWay) false.B else wayThresholds(incomingWays)(NWay)
 
   val pfThrottleByMSHR = RegNext(PopCount(io.pipeStatusVec.map(_.valid) ++ io.mshrInfo.map(_.valid)) >= (mshrsAll - 3).U)
 
@@ -199,7 +214,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   // flow not allowed when full, or entries might starve
   // A mergeable prefetch MSHR still awaits Grant data, so conflict(in) also
   // holds its preview here for a confirmed retry.
-  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR && !noFreeWay(in) && !prefetchBlocked(in)
+  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid &&
+    !Cat(io.mainPipeBlock).orR && !noFreeWayIn && !prefetchBlocked(in)
   val doFlow  = canFlow && io.out.ready
 
   //  val depMask    = buffer.map(e => e.valid && sameAddr(io.in.bits, e.task))
@@ -247,7 +263,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
       entry.valid   := true.B
       // when Addr-Conflict / Same-Addr-Dependent / MainPipe-Block / noFreeWay-in-Set, entry not ready
-      entry.rdy     := !conflict(in) && !mpBlock && !s1Block && !noFreeWay(in)// && !Cat(depMask).orR
+      entry.rdy     := !conflict(in) && !mpBlock && !s1Block && !noFreeWayIn
       entry.task    := io.in.bits
       entry.waitMP  := Cat(
         s1Block,
