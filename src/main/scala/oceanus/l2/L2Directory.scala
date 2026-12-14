@@ -897,4 +897,20 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   XSPerfAccumulate("dir_init_active", initActive)
   XSPerfAccumulate("starve_wb",     wbStarved)
   XSPerfAccumulate("starve_rd",     rdStarved)
+
+  // Resource admission, once per slice-cycle, not per waiting TSHR.
+  // The three SRAM operations share one port; DirRel has its own arbiter.
+  // These grants launch the access directly, with no later ready veto.
+  if (L2PrefetchObservation.enabled) {
+    val ingressValid = rawAnyReplRd || rawAnyDirWb || rawAnyDirRd
+    XSPerfAccumulate("l2bw_dir_main_valid", ingressValid)
+    XSPerfAccumulate("l2bw_dir_main_stall", ingressValid && !anyGrant)
+    XSPerfAccumulate("l2bw_dir_main_fire", anyGrant)
+    if (paramL2.enableDRRIPReleaseUpdate) {
+      val relValid = io.toDir.map(_.DirRel).reduce(_ || _)
+      XSPerfAccumulate("l2bw_dir_rel_valid", relValid)
+      XSPerfAccumulate("l2bw_dir_rel_stall", relValid && !dirRelGrant)
+      XSPerfAccumulate("l2bw_dir_rel_fire", dirRelGrant)
+    }
+  }
 }

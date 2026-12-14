@@ -61,6 +61,14 @@ class L2DownstreamCHI(
   Decoupled2LCredit(txrspQueue.io.deq, txrspChannel, LinkState(txState), Some("oceanus_txrsp"))
   Decoupled2LCredit(txdatQueue.io.deq, txdatChannel, LinkState(txState), Some("oceanus_txdat"))
 
+  // HN-bound issues after the queues. The link registers each accepted
+  // flit for transmission on the next cycle. Credit returns bypass deq.
+  if (L2PrefetchObservation.enabled) {
+    utility.XSPerfAccumulate("l2bw_downstream_txreq_fire", txreqQueue.io.deq.fire)
+    utility.XSPerfAccumulate("l2bw_downstream_txrsp_fire", txrspQueue.io.deq.fire)
+    utility.XSPerfAccumulate("l2bw_downstream_txdat_fire", txdatQueue.io.deq.fire)
+  }
+
   OceanusChannelAdapter.connectTX(txreqChannel, io.out.txreq, REQ)
   OceanusChannelAdapter.connectTX(txrspChannel, io.out.txrsp, RSP)
   OceanusChannelAdapter.connectTX(txdatChannel, io.out.txdat, DAT)

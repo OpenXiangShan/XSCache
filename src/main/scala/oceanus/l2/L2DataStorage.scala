@@ -452,4 +452,15 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   XSPerfAccumulate("ds_starve_aheadRd",  aheadRdStarved)
   XSPerfAccumulate("ds_age_rd_max",      anyRd      && ageRd      === MAX_AGE)
   XSPerfAccumulate("ds_age_aheadRd_max", anyAheadRd && ageAheadRd === MAX_AGE)
+
+  // One shared resource port: several waiting TSHRs still contribute only
+  // one wanted cycle. Read raw requests before canIssue masks the MCP2 hold.
+  // An idle hold alone is not an ingress stall; only an unaccepted new request
+  // counts. Do not add ds_stall_mcp2 to this triple.
+  if (L2PrefetchObservation.enabled) {
+    val ingressValid = io.fromTSHR.map(r => r.DSBufRd || r.DSBufAheadRd || r.DSBufWb).reduce(_ || _)
+    XSPerfAccumulate("l2bw_ds_valid", ingressValid)
+    XSPerfAccumulate("l2bw_ds_stall", ingressValid && !anyGrant)
+    XSPerfAccumulate("l2bw_ds_fire", anyGrant)
+  }
 }
