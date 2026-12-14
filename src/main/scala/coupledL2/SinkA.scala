@@ -38,6 +38,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
     val previewPending = Input(Bool())
     val pendingTask = Output(Bool())
+    val normalReady = Input(Bool())
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
@@ -150,7 +151,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
       fromTLAtoTaskBundle(io.a.bits),
       fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
     ))
-    io.prefetchReq.get.ready := io.task.ready && !selectA && !cmoAllValid
+    // A selected prefetch cannot be pending. Keep directory backpressure off this path.
+    io.prefetchReq.get.ready := io.normalReady && !selectA && !cmoAllValid
   } else {
     io.task.valid := selectA || cmoAllValid
     io.task.bits := fromTLAtoTaskBundle(io.a.bits) 

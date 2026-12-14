@@ -111,6 +111,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.msInfo := mshrCtl.io.msInfo
 
   reqBuf.io.in <> sinkA.io.task
+  sinkA.io.normalReady := reqBuf.io.normalReady
   sinkA.io.previewPending := specPreview.map(_.pending).getOrElse(false.B)
   reqBuf.io.inPending := sinkA.io.pendingTask
   val previewFire = sinkA.io.pendingTask && sinkA.io.a.fire

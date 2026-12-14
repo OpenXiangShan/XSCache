@@ -74,6 +74,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   val io = IO(new Bundle() {
     val in          = Flipped(DecoupledIO(new TaskBundle))
     val inPending   = Input(Bool())
+    val normalReady = Output(Bool())
     val out         = DecoupledIO(new TaskBundle)
     val mshrInfo  = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo)))
     val aMergeTask = ValidIO(new AMergeTask)
@@ -226,7 +227,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   //!! TODO: we can also remove those that duplicate with mainPipe
 
   /* ======== Alloc ======== */
-  io.in.ready := Mux(io.inPending, doFlow, !prefetchBlocked(in) && (!full || doFlow) || mergeA || dup)
+  // canFlow already requires a free slot. Only a pending preview must issue immediately.
+  io.normalReady := (!full && !prefetchBlocked(in)) || mergeA || dup
+  io.in.ready := Mux(io.inPending, doFlow, io.normalReady)
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
   val alloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
