@@ -57,7 +57,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.channel := "b001".U
     task.txChannel := 0.U
     task.tag := parseAddress(a.address)._1 // tag
-    task.set := Mux(cmoAllValid, setVal, parseAddress(a.address)._2) // index
+    task.set := Mux(cmoAllValid, fullSet(setVal), parseAddress(a.address)._2) // index
     task.off := parseAddress(a.address)._3 // offset
     task.alias.foreach(_ := a.user.lift(AliasKey).getOrElse(0.U))
     task.opcode := Mux(cmoAllValid, CBOFlush, a.opcode)
@@ -172,7 +172,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     state.foreach { _ := sWAITLINE }
   }
   when (stateVal === sWAITLINE && cmoLineDone) {
-    when (setVal === (cacheParams.sets-1).U && wayVal === (cacheParams.ways-1).U) { 
+    when (setVal === (localArraySets-1).U && wayVal === (cacheParams.ways-1).U) {
       state.foreach { _ := sDONE }
     }.otherwise {
       when (wayVal === (cacheParams.ways-1).U) {

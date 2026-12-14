@@ -225,13 +225,13 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     val tpmeta_port = if (hasTPPrefetcher) Some(new tpmetaPortIO(hartIdLen, fullAddressBits, offsetBits)) else None
   })
   val cdpio = IO(new Bundle {
-    val cdp_trigger = if (hasCDP) Some(Vec(banks, Flipped(ValidIO(new CDPDetectTask(dataBits=blockBits))))) else None
+    val cdp_trigger = if (hasCDP) Some(Vec(pipelineCount, Flipped(ValidIO(new CDPDetectTask(dataBits=blockBits))))) else None
     val pfStat = if (hasCDP) Some(Input(new PrefetchStat)) else None
   })
   val hartId = IO(Input(UInt(hartIdLen.W)))
   val pfCtrlFromCore = IO(Input(new PrefetchCtrlFromCore))
   val l2ToL1PfCtrl = IO(Output(new L2ToL1PfCtrl))
-  val pfFeedbackVec = IO(Input(Vec(banks, new PrefetchFeedbackBundle())))
+  val pfFeedbackVec = IO(Input(Vec(pipelineCount, new PrefetchFeedbackBundle())))
 
   val prefetchController = Module(new PrefetchController)
   prefetchController.io.pfFeedbackVec := pfFeedbackVec
