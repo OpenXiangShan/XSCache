@@ -240,9 +240,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.pfConsume := rxreq_fire && rxreq_demand && pfHit
   val pfRefillDone = if (usePrefetchBuffer) RegNext(pfRefill, false.B) else false.B
   val pfRefillUnique = if (usePrefetchBuffer) RegEnable(io.pfResult.line.unique, pfRefill) else false.B
+  val rxreqPfSource = L2PrefetchTxnID.decode(rxreq.TxnID)
   val pfBypassStart = if (usePrefetchBuffer) {
     pfBufferEnabled && rxreq_fire && rxreq_stashshared &&
-    !rxreq_demand && !dirResult.hit && !pfHit
+    !rxreq_demand && !dirResult.hit && !pfHit && rxreqPfSource === L2PfSource.Stream.U
   } else false.B
   io.pfBypassStart := pfBypassStart
   // Old-directory demand reads, including Type-4 ReadOnce/Get equivalents.
@@ -259,7 +260,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // Every nonzero source now contributes to the source-qualified effect
   // counters; the historic aggregate remains named BOP for compatibility.
   val dirResultFromPBOP = dirResult.pfSource === L2PfSource.PBOP.U
-  val rxreqPfSource = L2PrefetchTxnID.decode(rxreq.TxnID)
   val requestFromPrefetch = rxreq.SrcID === io.consts.pfSrcID && rxreqPfSource =/= L2PfSource.NoWhere.U
   val requestFromPBOP = rxreqPfSource === L2PfSource.PBOP.U
   val prefetched_hit_consume = rxreq_fire && rxreq_demand && dirResult.hit && (dirResult.pfSource =/= 0.U) &&
