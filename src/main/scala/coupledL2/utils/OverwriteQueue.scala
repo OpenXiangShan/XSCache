@@ -70,7 +70,9 @@ class OverwriteQueue[T <: Data](
   // Note:Data is not necessarily stored inside the Queue.
   val do_enq = io.enq.fire
 
-  val flowHappens = if (hasFlow) empty && do_enq && io.deq.ready else false.B
+  // Select the bypass data even when stalled. Only a completed bypass skips the write.
+  val bypassData = if (hasFlow) empty && do_enq else false.B
+  val flowHappens = bypassData && io.deq.ready
 
   val overwriteHappens =  full &&  do_enq && !do_deq 
   
@@ -96,7 +98,7 @@ class OverwriteQueue[T <: Data](
 
   // Drive deq outputs
   io.deq.valid := deq_valid 
-  io.deq.bits := Mux(flowHappens, io.enq.bits, queue(headPtr)) 
+  io.deq.bits := Mux(bypassData, io.enq.bits, queue(headPtr))
 
   //add assert
   assert(!(overwriteHappens && !full), "Queue_Regs: overwriteHappens implies full")
