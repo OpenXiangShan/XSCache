@@ -32,6 +32,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
   val io = IO(new Bundle() {
     /* receive incoming tasks */
     val sinkA    = Flipped(DecoupledIO(new TaskBundle))
+    val setCandidate = Input(Bool())
     val ATag     = Input(UInt(tagBits.W)) // !TODO: very dirty, consider optimize structure
     val ASet     = Input(UInt(setBits.W)) // To pass A entrance status to MP for blockA-info of ReqBuf
     val s1Entrance = ValidIO(new L2Bundle {
@@ -177,9 +178,9 @@ class RequestArb(implicit p: Parameters) extends L2Module
   /* Meta read request */
   // ^ only sinkA/B/C tasks need to read directory
   io.dirRead_s1.valid := s2_ready && (chnl_task_s1.valid && !mshr_task_s1.valid || s1_needs_replRead && !io.fromMainPipe.blockG_s1)
-  // Directory ready depends on the candidate's bank. Use candidate presence,
-  // which is independent of ready, to keep idle addresses known without a loop.
-  val haveDirCandidate = mshr_task_s1.valid || sinkValids.orR
+  // Select the bank before SinkA finishes its flow checks. Only a granted
+  // request can start a read, so a blocked candidate can only change an idle address.
+  val haveDirCandidate = mshr_task_s1.valid || sinkValids(0) || sinkValids(1) || (io.setCandidate && !block_A)
   io.dirRead_s1.bits.set := Mux(haveDirCandidate, task_s1.bits.set, 0.U)
   io.dirRead_s1.bits.tag := task_s1.bits.tag
   // invalid way which causes mshr_retry

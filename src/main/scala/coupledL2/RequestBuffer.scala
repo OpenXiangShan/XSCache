@@ -75,6 +75,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     val in          = Flipped(DecoupledIO(new TaskBundle))
     val inPending   = Input(Bool())
     val normalReady = Output(Bool())
+    val setCandidate = Output(Bool())
     val out         = DecoupledIO(new TaskBundle)
     val mshrInfo  = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo)))
     val aMergeTask = ValidIO(new AMergeTask)
@@ -322,6 +323,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.rdy && !prefetchBlockedByMSHR(e.task)))
 
   chosenQ.io.deq.ready := io.out.ready || cancel
+  // The set mux has a candidate before the conflict and free-way checks complete.
+  io.setCandidate := chosenQValid || (flow.B && io.in.valid)
   io.out.valid := chosenQValid && !cancel || io.in.valid && canFlow
   io.out.bits := {
     if (!flow) chosenQ.io.deq.bits.bits.task
