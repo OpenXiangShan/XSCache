@@ -14,7 +14,7 @@ import scala.collection.mutable
 /** Read-only probes on the real Top, queues, allocator, Directory and DS. */
 class PrefetchHistoryTop(cfg: L2Configuration)(implicit p: Parameters) extends TestTop_L2Top(cfg) {
   val slice = module.slices.head
-  val occupancy = IO(Output(UInt(8.W)))
+  val occupancy = IO(Output(UInt(slice.prefetchBuffer.get.io.occupancy.getWidth.W)))
   val filtered = IO(Output(Bool()))
   val admitted = IO(Output(Bool()))
   val recvFire = IO(Output(Bool()))

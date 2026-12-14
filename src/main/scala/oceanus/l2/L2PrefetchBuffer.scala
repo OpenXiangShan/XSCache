@@ -57,6 +57,9 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int, val removePorts: 
   val victimRandom = if (entries == 128) {
     val folded = random(6, 0) ^ random(13, 7) ^ random(15, 14).pad(7)
     folded ^ (folded >> 3)
+  } else if (entries == 256) {
+    val folded = random(7, 0) ^ random(15, 8)
+    folded ^ (folded >> 3)
   } else random
   val target = Mux(hasFree, PriorityEncoderOH(free.asUInt), Random.oneHot(entries, victimRandom))
   val install = io.fill.fire && !duplicate && !killed(io.fill.bits)

@@ -6,8 +6,8 @@ import oceanus.l2._
 import org.chipsalliance.cde.config.Parameters
 import utility.Constantin
 
-class PrefetchBufferReplacementTop()(implicit p: Parameters) extends L2PrefetchBuffer(128, 2, 2) {
-  val selection = IO(Output(UInt(128.W)))
+class PrefetchBufferReplacementTop()(implicit p: Parameters) extends L2PrefetchBuffer(p(L2ParamsKey).prefetchBufferEntries, 2, 2) {
+  val selection = IO(Output(UInt(entries.W)))
   val installing = IO(Output(Bool()))
   val randomState = IO(Output(UInt(16.W)))
   selection := target
@@ -37,20 +37,21 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     }
     idle(); d.reset.poke(true.B); d.clock.step(4); d.reset.poke(false.B)
     val seed=n(d.randomState)
-    val model=Array.fill(128)(-1)
-    for(i <- 0 until 128) {
+    assert(d.entries == 256 && d.io.occupancy.getWidth == 9)
+    val model=Array.fill(d.entries)(-1)
+    for(i <- model.indices) {
       fill(i+1000); assert(n(d.selection)==(BigInt(1)<<i)); model(i)=i+1000
       d.clock.step(); idle(); assert(n(d.randomState)==seed,"free inserts must not advance LFSR")
     }
     val slots=scala.collection.mutable.ArrayBuffer.empty[Int]
-    for(i <- 0 until 256) {
+    for(i <- 0 until 4096) {
       val r=n(d.randomState).toInt
-      val f=(r&127)^((r>>7)&127)^((r>>14)&3)
+      val f=(r & 255) ^ (r >> 8)
       val expected=f^(f>>3)
       fill(i+2000); assert(n(d.selection)==(BigInt(1)<<expected)); slots+=expected
       model(expected)=i+2000; d.clock.step(); idle()
     }
-    assert(slots.distinct.size>100 && slots.sliding(2).count(x=>x(0)==x(1))<8,
+    assert(slots.toSet == model.indices.toSet && slots.sliding(2).count(x=>x(0)==x(1)) < 64,
       s"random victim distribution distinct=${slots.distinct.size}")
     for(pa <- model) assert(query(pa) && query(pa,1))
     val state=n(d.randomState);fill(model(0));d.io.dropped.expect(true.B);d.clock.step();idle()
@@ -72,7 +73,7 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     }
     // Lookup never consumes or changes a row.
     for(_ <- 0 until 20) { assert(query(9000));d.clock.step() }
-    d.io.occupancy.expect(128.U)
-    println(s"HISTORY_STORAGE_PASS entries=128 folded-victims=256 distinct=${slots.distinct.size} invalid-first duplicate clear-query clear-fill snoop-classification nonconsuming")
+    d.io.occupancy.expect(d.entries.U)
+    println(s"HISTORY_STORAGE_PASS entries=${d.entries} folded-victims=${slots.size} distinct=${slots.distinct.size} invalid-first duplicate clear-query clear-fill snoop-classification nonconsuming")
   }
 }

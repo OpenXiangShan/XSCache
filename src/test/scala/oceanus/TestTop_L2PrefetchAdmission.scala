@@ -23,7 +23,7 @@ class PrefetchAdmissionTop(implicit val p: Parameters) extends Module with HasL2
     val h = Output(Bool())
     val e = Output(Bool())
   })
-  val history = Module(new L2PrefetchBuffer(128, 1, 1))
+  val history = Module(new L2PrefetchBuffer(paramL2.prefetchBufferEntries, 1, 1))
   val gate = Module(new L2PrefetchAdmission)
   arb(io.pf.toSeq, gate.io.in)
   arb(Seq(io.remote, gate.io.out), io.mixed)

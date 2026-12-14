@@ -29,7 +29,7 @@ case class L2Params(
     // None preserves the existing unlimited policy and adds no tracking state.
     prefetchMaxSharedTSHRs: Option[Int] = None,
     // Address-only PrefetchBuf history, per slice. No data/permission storage.
-    prefetchBufferEntries: Int = 128,
+    prefetchBufferEntries: Int = 256, // Plan A capacity experiment only
     // Only gates entrance filtering; prefetches always install normally in L2.
     prefetchHistoryFilterEnable: Boolean = true,
 )
@@ -47,7 +47,7 @@ trait HasL2Params extends HasCHIParameters {
     implicit val p: Parameters
 
     val paramL2 = p(L2ParamsKey)
-    require(paramL2.prefetchBufferEntries == 128, "v1 requires 128 history entries per slice")
+    require(Set(128, 256).contains(paramL2.prefetchBufferEntries), "unsupported history size")
 
     def mshrIndexWidth = log2Up(paramL2.mshrSize) + 1
     def nMSHR = paramL2.mshrSize
