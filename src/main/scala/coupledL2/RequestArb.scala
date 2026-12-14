@@ -210,7 +210,9 @@ class RequestArb(implicit p: Parameters) extends L2Module
   val task_s1_isAHint = !task_s1.bits.mshrTask && task_s1.bits.fromA && task_s1.bits.opcode === Hint
   val prev_ds_fire = RegNext(s1_fire && !s1_AHint_fire, false.B)
   val prev_ds_bank = RegEnable(get_data_bank(task_s1.bits.set), s1_fire)
-  val ds_mcp2_stall = prev_ds_fire && task_s1.valid && !task_s1_isAHint &&
+  // Every valid S1 task has a directory candidate. Check its bank in parallel
+  // with RequestBuffer's flow checks. A rejected candidate can only stall idle sinks.
+  val ds_mcp2_stall = prev_ds_fire && haveDirCandidate && !task_s1_isAHint &&
     get_data_bank(task_s1.bits.set) === prev_ds_bank
 
   // mirror of the s1 hint-generation conditions in CustomL1Hint:
