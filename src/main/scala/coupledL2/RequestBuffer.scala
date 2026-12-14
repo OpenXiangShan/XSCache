@@ -252,12 +252,15 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
   val alloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
+  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.rdy && !prefetchBlockedByMSHR(e.task)))
+  val issueChosen = chosenQValid && !cancel
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
     when(alloc && sel){
       // A canceled preview can prevent flow this cycle but creates no future dependency.
       val waitForS2 = io.mainPipeBlock(0) && io.taskFromArb_s2.valid
       val mpBlock = waitForS2 || io.mainPipeBlock(1)
-      val pipeBlockOut = io.out.fire && sameSet(in, io.out.bits)
+      // Allocation excludes flow. Only a queued A can have issued alongside it.
+      val pipeBlockOut = issueChosen && io.out.ready && sameSet(in, chosenQ.io.deq.bits.bits.task)
       val probeBlock   = io.s1Entrance.valid && io.s1Entrance.bits.set === in.set // wait for same-addr req to enter MSHR
       val s1Block      = pipeBlockOut || probeBlock
 
@@ -339,13 +342,10 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   /* ======== Output ======== */
   // when entry.rdy is no longer true,
   // we cancel req in chosenQ, with the entry still held in buffer to issue later
-//  val cancel = (canFlow && sameSet(chosenQ.io.deq.bits.bits.task, io.in.bits)) || !buffer(chosenQ.io.deq.bits.id).rdy
-  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.rdy && !prefetchBlockedByMSHR(e.task)))
-
   chosenQ.io.deq.ready := io.out.ready || cancel
   // The set mux has a candidate before the conflict and free-way checks complete.
   io.setCandidate := chosenQValid || (flow.B && io.in.valid)
-  io.out.valid := chosenQValid && !cancel || io.in.valid && canFlow
+  io.out.valid := issueChosen || io.in.valid && canFlow
   io.out.bits := {
     if (!flow) chosenQ.io.deq.bits.bits.task
     else Mux(chosenQValid, chosenQ.io.deq.bits.bits.task, io.in.bits)
