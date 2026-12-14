@@ -101,6 +101,11 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
     // x ^ (x >> 3) is invertible on seven bits, preserving all 128 slots.
     val folded = random(6, 0) ^ random(13, 7) ^ random(15, 14).pad(7)
     folded ^ (folded >> 3)
+  } else if (entries == 256) {
+    // Two disjoint bytes cover the same 16-bit state. The invertible mix
+    // preserves all eight index bits, including the upper half of the slots.
+    val folded = random(7, 0) ^ random(15, 8)
+    folded ^ (folded >> 3)
   } else random
   // All residents are clean;
   // unique permission alone carries no writeback responsibility.

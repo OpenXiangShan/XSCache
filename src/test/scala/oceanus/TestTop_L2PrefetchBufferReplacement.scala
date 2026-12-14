@@ -22,7 +22,8 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
   Constantin.init(false)
   implicit val simulator: HasSimulator = PFSimulator.bounded
   val entries = args.find(_.startsWith("--entries=")).map(_.drop(10).toInt).getOrElse(3)
-  require(Set(1, 2, 3, 128)(entries))
+  require(Set(1, 2, 3, 128, 256)(entries))
+  assert(L2Params().prefetchBufferEntries == 0, "PrefetchBuffer must be opt-in")
   simulate(new PrefetchBufferReplacementTop(entries)(PrefetchBufferTestParams(entries))) { dut =>
     val base = BigInt("1234567800", 16)
     def pa(i: Int): BigInt = base + 64 * i
@@ -185,7 +186,7 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
         }
         val incoming = fresh + 2 + k
         val victim = selected
-        if (!gaps) lowBitVictims += (state.toInt & 127)
+        if (!gaps) lowBitVictims += (state.toInt & (entries - 1))
         assert(victim >= 0 && victim < entries)
         val evicted = resident(victim)
         check(evicted, true)
@@ -201,23 +202,42 @@ object TestTop_L2PrefetchBufferReplacement extends App with ChiselSim {
     assert(victims == sequence(true), "fixed seed and replacement events reproduce the same victims")
     if (entries > 1) assert(victims.distinct.size > 1 && victims.exists(_ != 0), "D: fixed victim regression")
     println(s"PFBUF_RANDOM_VICTIMS entries=$entries slots=${victims.mkString(",")}")
-    if (entries == 128) {
+    if (entries == 128 || entries == 256) {
       def metrics(slots: Seq[Int]): (Int, Int) = {
         val pairs = slots.zip(slots.drop(1))
         val repeats = pairs.count { case (a, b) => a == b }
-        val shifts = pairs.count { case (a, b) => b == ((2 * a) & 127) || b == ((2 * a + 1) & 127) }
+        val shifts = pairs.count { case (a, b) => b == ((2 * a) & (entries - 1)) || b == ((2 * a + 1) & (entries - 1)) }
         (repeats, shifts)
       }
       val (repeats, shifts) = metrics(victims)
       val transitions = victims.size - 1
       // Make "almost all" explicit: 75% or more shift-related pairs fails.
-      println(s"PFBUF_FOLD_DISPERSION entries=128 samples=${victims.size} distinct=${victims.distinct.size} adjacentRepeats=$repeats leftShiftPairs=$shifts/$transitions failAtPercent=75")
+      println(s"PFBUF_FOLD_DISPERSION entries=$entries samples=${victims.size} distinct=${victims.distinct.size} adjacentRepeats=$repeats leftShiftPairs=$shifts/$transitions failAtPercent=75")
       assert(repeats == 0, "D: adjacent equal victims, including repeated slot zero")
       assert(shifts * 4 < transitions * 3, "D: victims retain the low-bit left-shift correlation")
       val (oldRepeats, oldShifts) = metrics(lowBitVictims.toVector)
       assert(oldRepeats > 0 && oldShifts * 4 >= transitions * 3,
-        "D: strengthened checks must reject the previous raw-low-seven-bit mapping")
+        "D: strengthened checks must reject the previous raw-low-bit mapping")
       println(s"PFBUF_FOLD_OLD_MAPPING_REJECTED adjacentRepeats=$oldRepeats leftShiftPairs=$oldShifts/$transitions")
+    }
+    if (entries == 256) {
+      // Track a complete LFSR period at full occupancy using fresh block PAs.
+      full()
+      val counts = Array.fill(entries)(0)
+      val period = (1 << 16) - 1
+      for (k <- 0 until period) {
+        val r = state.toInt
+        assert(r != 0 && (k == 0 || r != 1), "unexpected LFSR period")
+        val f = (r & 255) ^ (r >> 8)
+        val slot = selected
+        assert(slot == (f ^ (f >> 3)), "victim must use both LFSR bytes")
+        counts(slot) += 1
+        offer(fresh + k)
+        commit(false, replacement = true)
+      }
+      assert(state == 1 && counts(0) == 255 && counts.tail.forall(_ == 256))
+      dut.io.occupancy.expect(entries.U)
+      println(s"PFBUF_FULL_PERIOD_PASS events=$period slots=${counts.count(_ > 0)} min=${counts.min} max=${counts.max}")
     }
     println(s"PFBUF_REPLACEMENT_PASS entries=$entries A-free B-remove C-install D-random-repeatable E-guards clean-SC/UC invalidating/downgrading-snoops event-gated-LFSR")
   }
