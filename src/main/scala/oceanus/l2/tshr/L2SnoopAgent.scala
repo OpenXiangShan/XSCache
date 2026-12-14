@@ -25,7 +25,8 @@ object SnoopOpcodeDerive {
   def apply(intent: Intent.Type, state: UInt, clients: UInt, hit: Bool, aliasMismatch: Bool): (Bool, UInt) = {
     val hasClient = clients.orR
     val invalidate = isInvalidate(intent) || aliasMismatch
-    val needSnoop = hit && hasClient && (invalidate || state === L2Directory.MetaState.UU)
+    val cleanUnique = intent === Intent.SnpToClean && state >= L2Directory.MetaState.US
+    val needSnoop = hit && hasClient && (invalidate || state === L2Directory.MetaState.UU || cleanUnique)
     // A true SnpMakeInvalid intent (L3 SnpMakeInvalid / CMO MakeInvalid) must keep
     // the CCHI SnpMakeInvalid opcode even on a UU line: the dirty data is
     // contractually dead (full-line overwrite flow) and the SNP vPipe forbids any
@@ -47,7 +48,8 @@ object SnoopOpcodeDerive {
   def apply(intent: Int, state: Int, clients: Int, hit: Boolean, aliasMismatch: Boolean): Result = {
     val hasClient = clients != 0
     val invalidate = isInvalidate(intent) || aliasMismatch
-    val needSnoop = hit && hasClient && (invalidate || state == L2Directory.MetaState.UU.litValue.toInt)
+    val cleanUnique = intent == Intent.SnpToClean.litValue.toInt && state >= L2Directory.MetaState.US.litValue.toInt
+    val needSnoop = hit && hasClient && (invalidate || state == L2Directory.MetaState.UU.litValue.toInt || cleanUnique)
     val opcode =
       if (invalidate) {
         if (intent == Intent.SnpMakeInvalid.litValue.toInt) {

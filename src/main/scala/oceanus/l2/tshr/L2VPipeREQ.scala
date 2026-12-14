@@ -535,7 +535,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.toSA.IS_SRC_EXCLUDED := rxreq_opcode.is(
     CCHIOpcode.ReadShared,
     CCHIOpcode.ReadUnique,
-    CCHIOpcode.ReadOnce,
     CCHIOpcode.MakeUnique
   )
   val rxreq_aliasable = rxreq_readunique || rxreq_readshared || rxreq_makeunique
