@@ -252,7 +252,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
   val alloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
-  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.rdy && !prefetchBlockedByMSHR(e.task)))
+  val issuable = buffer.map(e => e.valid && e.rdy && !prefetchBlockedByMSHR(e.task))
+  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, issuable)
   val issueChosen = chosenQValid && !cancel
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
     when(alloc && sel){
@@ -280,10 +281,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   }
 
   /* ======== Issue ======== */
-  issueArb.io.in zip buffer foreach {
-    case(in, e) =>
-      in.valid := e.valid && e.rdy && !prefetchBlockedByMSHR(e.task)
-      in.bits  := e
+  issueArb.io.in.zipWithIndex.foreach { case (in, i) =>
+    in.valid := issuable(i)
+    in.bits  := buffer(i)
   }
 
   /* ======== chosenQ enq ======== */
