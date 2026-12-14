@@ -247,97 +247,61 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   val reuseSelectVec = can_reuse_vec.map(candidates =>
     L2Common.parallelFirstOne(VecInit(candidates).asUInt)._1)
 
+  // Each mask bit denotes a TSHR index. Reservation permissions also apply to
+  // same-cycle merges, even for targets that may reuse an active reserved slot.
+  val freeSlotMask = ~VecInit(io.fromTSHR.map(_.valid)).asUInt
+  val reservationAllowMask = resv_allow.map(allowed => VecInit(allowed).asUInt)
+  val eligibleFreeSlotMask = reservationAllowMask.map(_ & freeSlotMask)
   val allocationReady = Wire(Vec(clusterCount, Bool()))
-  if (clusterCount == 2) {
-    // Compute both placements before the address comparisons finish. The
-    // first cluster's speculative slot is ignored if it reuses or stalls.
-    val free = ~VecInit(io.fromTSHR.map(_.valid)).asUInt
-    val eligible0 = free & VecInit(resv_allow(0)).asUInt
-    val allowed1 = VecInit(resv_allow(1)).asUInt
-    val eligible1 = free & allowed1
-    val first0 = L2Common.parallelFirstOne(eligible0)._1
-    val alone1 = L2Common.parallelFirstOne(eligible1)._1
-    val remaining1 = eligible1 & ~first0
-    val beside1 = L2Common.parallelFirstOne(remaining1)._1
-    val shared1 = first0 & allowed1
 
-    val take0 = postcluster(0).valid && !paddr_hit_any(0) && eligible0.orR
-    val same = postcluster_paddr_match_mat(1)(0)
-    val miss1 = postcluster(1).valid && !paddr_hit_any(1)
-    val useAlone = miss1 && !take0
-    val useBeside = miss1 && take0 && !same
-    val useShared = postcluster(1).valid && take0 && same
+  // At elaboration, consider both possible outcomes of each earlier cluster:
+  // it consumes a new slot, or it leaves the free set unchanged. With four
+  // targets there are at most eight such cases entering the last cluster.
+  // Only the case selectors depend on address hits; the priority encoders do not.
+  private case class SlotOwner(cluster: Int, slotOH: UInt)
+  private case class AllocationCase(selected: Bool, claimedMask: UInt, owners: Seq[SlotOwner])
+  private case class GrantChoice(selected: Bool, slotOH: UInt, available: Bool)
 
-    // The three cases are disjoint. An illegal same-PA merge has an empty
-    // shared mask and cannot fall back to another free entry.
-    val choices = Seq(useAlone, useBeside, useShared)
-    alloc_vec(0) := VecInit((Fill(io.fromTSHR.length, take0) & first0).asBools)
-    alloc_vec(1) := VecInit(Mux1H(choices, Seq(alone1, beside1, shared1)).asBools)
-    allocationReady(0) := take0
-    allocationReady(1) := Mux1H(choices, Seq(eligible1.orR, remaining1.orR, shared1.orR))
-    alloc_vec.zipWithIndex.foreach { case (v, i) =>
-      assert(PopCount(v) <= 1.U, s"Multiple TSHR allocation on ${clusterName(i)}")
-    }
-  } else {
-    // Allocation candidate vector conditions:
-    //  - TSHR non-active
-    //  - Request type matches on reservation TSHR
-    //  - No previous cluster allocating on candidate TSHR with different PA in current cycle (see 'conflict mask')
-    val can_alloc_vec = (0 until clusterCount).map(cIdx => io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
-      !t.valid && resv_allow(cIdx)(tIdx) && /* conflict mask from other clusters */ !{
-        if (cIdx == 0)
-          false.B
-        else
-          ParallelOR((0 until cIdx).map { c2Idx =>
-            alloc_vec(c2Idx)(tIdx) && !postcluster_paddr_match_mat(cIdx)(c2Idx) })
+  private val initialCase = AllocationCase(true.B, 0.U(io.fromTSHR.length.W), Seq.empty)
+  postcluster.indices.foldLeft(Seq(initialCase)) { (cases, cluster) =>
+    val requestValid = postcluster(cluster).valid
+    val activeMiss = requestValid && !paddr_hit_any(cluster)
+
+    val (grantChoices, nextCases) = cases.map { prior =>
+      // Only the first allocation for an address owns a slot. A merge does
+      // not add another owner, so at most one comparison can match in the
+      // selected case. An illegal merge must stall rather than try a free slot.
+      val ownerMatches = prior.owners.map(owner => postcluster_paddr_match_mat(cluster)(owner.cluster))
+      val mustMerge = ownerMatches.foldLeft(false.B)(_ || _)
+      val mergeChoices = prior.owners.zip(ownerMatches).map { case (owner, sameAddress) =>
+        val permittedOwnerOH = owner.slotOH & reservationAllowMask(cluster)
+        GrantChoice(prior.selected && requestValid && sameAddress, permittedOwnerOH, permittedOwnerOH.orR)
       }
-    })
 
-    // Balanced prefix selection preserves lowest-index priority without a serial
-    // OR chain through all TSHRs.
-    val allocSelectVec = can_alloc_vec.map(candidates =>
-      L2Common.parallelFirstOne(VecInit(candidates).asUInt)._1)
+      val remainingSlotMask = eligibleFreeSlotMask(cluster) & ~prior.claimedMask
+      val firstFreeSlotOH = L2Common.parallelFirstOne(remainingSlotMask)._1
+      val selectFresh = activeMiss && !mustMerge
+      val hasFreeSlot = remainingSlotMask.orR
+      val freshChoice = GrantChoice(prior.selected && selectFresh, firstFreeSlotOH, hasFreeSlot)
 
-    // Cross-cluster same-PA merge: when an earlier (higher-priority) cluster allocates a TSHR
-    // for the same PA in the same cycle, the later cluster either merges into the SAME TSHR
-    // (when the reservation rule admits the later cluster's target on that TSHR) or is blocked
-    // for this cycle; a blocked cluster retries and nests into the sibling TSHR through the
-    // reuse path. Reuse is reservation-exempt for SNP/EVT/EVB targets; a blocked REQ cluster
-    // instead waits for the sibling TSHR to drain, then allocates its own
-    // reservation-admitted TSHR.
-    val xcluster_merge_valid = Wire(Vec(clusterCount, Bool()))
-    val xcluster_merge_oh    = Wire(Vec(clusterCount, Vec(io.fromTSHR.length, Bool())))
-    val xcluster_merge_legal = Wire(Vec(clusterCount, Bool()))
-    (0 until clusterCount).foreach { cIdx =>
-      if (cIdx == 0) {
-        xcluster_merge_valid(cIdx) := false.B
-        xcluster_merge_oh(cIdx)    := VecInit(Seq.fill(io.fromTSHR.length)(false.B))
-        xcluster_merge_legal(cIdx) := false.B
-      } else {
-        val earlierHits = (0 until cIdx).map(c2Idx =>
-          postcluster(c2Idx).valid && postcluster_paddr_match_mat(cIdx)(c2Idx) && alloc_vec(c2Idx).asUInt.orR)
-        val earlierSelect = L2Common.parallelFirstOne(VecInit(earlierHits).asUInt)._1
-        xcluster_merge_valid(cIdx) := postcluster(cIdx).valid && ParallelOR(earlierHits)
-        xcluster_merge_oh(cIdx)    := VecInit(Mux1H(earlierSelect,
-          (0 until cIdx).map(c2Idx => alloc_vec(c2Idx).asUInt)).asBools)
-        xcluster_merge_legal(cIdx) := ParallelOR((0 until io.fromTSHR.length).map(tIdx =>
-                                        xcluster_merge_oh(cIdx)(tIdx) && resv_allow(cIdx)(tIdx)))
-      }
-    }
+      // Reuse, a stall, and a same-address merge all leave the next cluster's
+      // free slots unchanged. Only a successful fresh allocation consumes one.
+      val takesNewSlot = selectFresh && hasFreeSlot
+      val unchanged = prior.copy(selected = prior.selected && !takesNewSlot)
+      val claimed = AllocationCase(prior.selected && takesNewSlot, prior.claimedMask | firstFreeSlotOH,
+        prior.owners :+ SlotOwner(cluster, firstFreeSlotOH))
+      (freshChoice +: mergeChoices, Seq(unchanged, claimed))
+    }.unzip
 
-    // Allocation vector conditions:
-    //  - Same-PA earlier cluster allocated: merge into the same TSHR when reservation-legal, else blocked
-    //  - Otherwise: the TSHR was the candidate
-    //  - Not masked by other better allocation candidate
-    //  - No any PA hit on active TSHR (might be the reuse candidate)
-    alloc_vec.zipWithIndex.foreach { case (alloc_vec, cIdx) =>
-      alloc_vec.zipWithIndex.foreach { case (alloc, tIdx) =>
-        alloc := Mux(xcluster_merge_valid(cIdx),
-                     xcluster_merge_legal(cIdx) && xcluster_merge_oh(cIdx)(tIdx),
-                     allocSelectVec(cIdx)(tIdx) && !paddr_hit_any(cIdx) && postcluster(cIdx).valid) }
-      assert(PopCount(alloc_vec) <= 1.U, s"Multiple TSHR allocation on ${clusterName(cIdx)}")
-    }
-    allocationReady := VecInit(alloc_vec.map(_.asUInt.orR))
+    // ParallelMux gates even a single choice, so an idle or reusing first
+    // cluster never grants the speculative winner. Ready bypasses the encoder.
+    val choices = grantChoices.flatten
+    val selected = choices.map(_.selected)
+    val allocationSlotOH = ParallelMux(selected, choices.map(_.slotOH))
+    alloc_vec(cluster) := VecInit(allocationSlotOH.asBools)
+    allocationReady(cluster) := ParallelMux(selected, choices.map(_.available))
+    assert(PopCount(alloc_vec(cluster)) <= 1.U, s"Multiple TSHR allocation on ${clusterName(cluster)}")
+    nextCases.flatten
   }
 
   // Reuse vector conditions:
