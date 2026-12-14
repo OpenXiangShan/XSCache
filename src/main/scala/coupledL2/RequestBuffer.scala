@@ -251,12 +251,15 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   io.in.ready := Mux(io.inPending, doFlow, io.normalReady)
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
-  val alloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
+  val prepareAlloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in)
+  val alloc = prepareAlloc && !doFlow && !dup && !mergeA
   val issuable = buffer.map(e => e.valid && e.rdy && !prefetchBlockedByMSHR(e.task))
   val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, issuable)
   val issueChosen = chosenQValid && !cancel
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
-    when(alloc && sel){
+    // Prepare only the free slot's dependency bits in parallel with flow, merge
+    // and duplicate detection. They are ignored until a real allocation sets valid.
+    when(prepareAlloc && sel) {
       // A canceled preview can prevent flow this cycle but creates no future dependency.
       val waitForS2 = io.mainPipeBlock(0) && io.taskFromArb_s2.valid
       val mpBlock = waitForS2 || io.mainPipeBlock(1)
@@ -265,16 +268,18 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
       val probeBlock   = io.s1Entrance.valid && io.s1Entrance.bits.set === in.set // wait for same-addr req to enter MSHR
       val s1Block      = pipeBlockOut || probeBlock
 
-      entry.valid   := true.B
       // when Addr-Conflict / Same-Addr-Dependent / MainPipe-Block / noFreeWay-in-Set, entry not ready
       entry.rdy     := !conflict(in) && !mpBlock && !s1Block && !noFreeWayIn
-      entry.task    := io.in.bits
       entry.waitMP  := Cat(
         s1Block,
         waitForS2,
         io.mainPipeBlock(1),
         0.U(1.W))
       entry.waitMS  := conflictMask(in)
+    }
+    when(alloc && sel) {
+      entry.valid   := true.B
+      entry.task    := io.in.bits
       entry.timer   := 1.U
       assert(PopCount(conflictMaskFromA(in)) <= 2.U)
     }
