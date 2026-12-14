@@ -123,6 +123,10 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   specPreview.foreach { result =>
     when(previewFire) { assert(reqArb.io.sinkA.fire && sinkA.io.a.bits.opcode === AcquireBlock) }
     assert(!result.commit || previewInS2)
+    when(previewInS2) {
+      assert(reqArb.io.status_vec(1).valid)
+      assert(reqArb.io.taskToPipe_s2.valid === result.commit)
+    }
   }
   reqBuf.io.mshrInfo := mshrCtl.io.msInfo
   reqBuf.io.mainPipeBlock := mainPipe.io.toReqBuf
@@ -132,6 +136,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqBuf.io.taskFromArb_s2 := reqArb.io.taskToPipe_s2
 
   mainPipe.io.taskFromArb_s2 := reqArb.io.taskToPipe_s2
+  mainPipe.io.occupied_s2 := reqArb.io.status_vec(1).valid
   mainPipe.io.mshrHintQInfo := reqArb.io.mshrHintQInfo
   mainPipe.io.sinkCHintQInfo := reqArb.io.sinkCHintQInfo
   reqArb.io.hint_s1QueueFull := mainPipe.io.hint_s1QueueFull

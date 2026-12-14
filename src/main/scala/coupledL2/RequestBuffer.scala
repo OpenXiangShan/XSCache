@@ -168,9 +168,11 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   /*
    noFreeWay check: s2 + s3 + mshrs >= ways(L2)
    */
+  // Count a preview for S1 admission, but carry only executed requests into S3.
+  val occupied_s2 = io.pipeStatusVec(0).valid
   def noFreeWayForSet(set: UInt): Bool = {
     val task_s2 = io.taskFromArb_s2
-    val sameSet_s2 = task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === set
+    val sameSet_s2 = occupied_s2 && task_s2.bits.fromA && !task_s2.bits.mshrTask && task_s2.bits.set === set
     val sameSet_s3 = RegNext(task_s2.valid && task_s2.bits.fromA && !task_s2.bits.mshrTask) &&
       RegEnable(task_s2.bits.set, task_s2.valid) === set
     val sameSetCnt = PopCount(VecInit(io.mshrInfo.map(s => s.valid && s.bits.set === set && s.bits.fromA) :+
@@ -236,7 +238,9 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   val alloc = !full && io.in.valid && !io.inPending && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
     when(alloc && sel){
-      val mpBlock = Cat(io.mainPipeBlock).orR
+      // A canceled preview can prevent flow this cycle but creates no future dependency.
+      val waitForS2 = io.mainPipeBlock(0) && io.taskFromArb_s2.valid
+      val mpBlock = waitForS2 || io.mainPipeBlock(1)
       val pipeBlockOut = io.out.fire && sameSet(in, io.out.bits)
       val probeBlock   = io.s1Entrance.valid && io.s1Entrance.bits.set === in.set // wait for same-addr req to enter MSHR
       val s1Block      = pipeBlockOut || probeBlock
@@ -247,7 +251,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
       entry.task    := io.in.bits
       entry.waitMP  := Cat(
         s1Block,
-        io.mainPipeBlock(0),
+        waitForS2,
         io.mainPipeBlock(1),
         0.U(1.W))
       entry.waitMS  := conflictMask(in)

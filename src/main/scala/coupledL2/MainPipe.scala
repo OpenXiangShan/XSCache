@@ -34,6 +34,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val io = IO(new Bundle() {
     /* receive task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
+    val occupied_s2 = Input(Bool())
     /* status from arbiter at stage1  */
     val mshrHintQInfo = Flipped(ValidIO(new TaskBundle))
     val sinkCHintQInfo = Flipped(ValidIO(new TaskBundle))
@@ -966,20 +967,21 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     s.set === s1.b_set && (if(tag) s.tag === s1.b_tag else true.B)
   }
 
-  io.toReqBuf(0) := task_s2.valid && s23Block('a', task_s2.bits)
+  // S1 checks the registered S2 reservation. Only executing tasks advance to S3.
+  io.toReqBuf(0) := io.occupied_s2 && s23Block('a', task_s2.bits)
   io.toReqBuf(1) := task_s3.valid && s23Block('a', task_s3.bits)
 
-  io.toReqArb.blockC_s1 := task_s2.valid && s23Block('c', task_s2.bits)
+  io.toReqArb.blockC_s1 := io.occupied_s2 && s23Block('c', task_s2.bits)
 
   io.toReqArb.blockB_s1 :=
-    task_s2.valid && bBlock(task_s2.bits) ||
+    io.occupied_s2 && bBlock(task_s2.bits) ||
     task_s3.valid && bBlock(task_s3.bits) ||
     task_s4.valid && bBlock(task_s4.bits, tag = true) ||
     task_s5.valid && bBlock(task_s5.bits, tag = true)
   
   io.toReqArb.blockA_s1 := false.B
 
-  io.toReqArb.blockG_s1 := task_s2.valid && s23Block('g', task_s2.bits)
+  io.toReqArb.blockG_s1 := io.occupied_s2 && s23Block('g', task_s2.bits)
 
   /* ======== Pipeline Status ======== */
   require(io.status_vec_toD.size == 3)

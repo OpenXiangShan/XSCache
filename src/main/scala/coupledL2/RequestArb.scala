@@ -295,25 +295,23 @@ class RequestArb(implicit p: Parameters) extends L2Module
   io.status_s1.tags := VecInit(Seq(C_task.tag, B_task.tag, io.ATag, mshr_task_s1.bits.tag))
  // io.status_s1.isKeyword := VecInit(Seq(C_task.isKeyword, B_task.isKeyword, io.isKeyword, mshr_task_s1.bits.isKeyword))
 
-  val statusTasks = Seq(
-    (task_s1.bits, task_s1.valid),
-    (task_s2.bits, task_s2.valid && !io.cancelPreview_s2)
-  )
-
+  // Reserve S2 for S1 admission even if this cycle's preview is canceled.
+  // Keep the late decision off the MSHR, GrantBuffer and RequestBuffer feedback paths.
   require(io.status_vec.size == 2)
-  io.status_vec.zip(statusTasks).foreach {
-    case (status, (task, valid)) =>
-      status.valid := valid
-      status.bits.channel := task.channel
+  io.status_vec.zip(Seq(task_s1, task_s2)).foreach {
+    case (status, task) =>
+      status.valid := task.valid
+      status.bits.channel := task.bits.channel
   }
 
+  // TX credit accounting uses the effective task, including preview cancellation.
   require(io.status_vec_toTX.size == 2)
-  io.status_vec_toTX.zip(statusTasks).foreach {
-    case (status, (task, valid)) =>
-      status.valid := valid
-      status.bits.channel := task.channel
-      status.bits.txChannel := task.txChannel
-      status.bits.mshrTask := task.mshrTask
+  io.status_vec_toTX.zip(Seq(task_s1, io.taskToPipe_s2)).foreach {
+    case (status, task) =>
+      status.valid := task.valid
+      status.bits.channel := task.bits.channel
+      status.bits.txChannel := task.bits.txChannel
+      status.bits.mshrTask := task.bits.mshrTask
   }
 
   dontTouch(io)
