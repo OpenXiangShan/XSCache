@@ -298,6 +298,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
         l2Params.copy(prefetch = Seq(BOPParameters(
             virtualTrain = false,
             badScore = 1,
+            dQEntries = 64,
             crossPage = false,
             useDelayOut = false,
             enableStudentCover = true,
