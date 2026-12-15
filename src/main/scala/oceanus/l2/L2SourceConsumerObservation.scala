@@ -23,7 +23,7 @@ object L2SourceConsumerObservation {
   // A zero source denotes no event. Tap each leaf once, before expanding by source.
   private class Events(t: L2TSHR) {
     private val req = t.vPipeREQ
-    private val old = read(t.meta.pfSource)
+    private val priorPfSource = read(t.meta.pfSource)
     private val written = read(t.meta_write_REQ_meta.pfSource)
     private val mark = read(t.meta_write_REQ_mask.pfSource) && written =/= 0.U &&
       read(t.meta_write_REQ_mask.state) && read(t.meta_write_REQ_meta.state) =/= L2Directory.MetaState.I
@@ -35,8 +35,8 @@ object L2SourceConsumerObservation {
     // the generation transferred from the buffer, even across perf.clean.
     val install = Mux(mark && !fromRO, written, 0.U)
     val moveIn = Mux(mark && fromRO, written, 0.U)
-    val remarked = Mux(mark && hit && !consumed, old, 0.U)
-    val first = Mux(consumed, old, 0.U)
+    val remarked = Mux(mark && hit && !consumed, priorPfSource, 0.U)
+    val first = Mux(consumed, priorPfSource, 0.U)
     val evict = read(t.io.bopPerfSource(L2BOPPerf.UselessEvict))
     val snoop = read(t.io.bopPerfSource(L2BOPPerf.UselessSnoop))
     val opcode = read(req.io.UpRXREQ.bits.Opcode)
