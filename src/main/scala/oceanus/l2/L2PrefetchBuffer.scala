@@ -130,4 +130,15 @@ class L2PrefetchBuffer(val entries: Int, val lookupPorts: Int)(implicit val p: P
   XSPerfAccumulate("pfbuf_consume", PopCount(io.consume))
   XSPerfAccumulate("pfbuf_snoop_invalidate", PopCount((0 until entries).map(i =>
     valid(i) && invalidatingSnoop && snoopBlockPA === lines(i).blockPA)))
+
+  // One accepted snoop can kill at most one resident block. Read the old
+  // sources before a same-edge slot reuse, never the incoming fill's source.
+  val observedLossSources = Option.when(L2PrefetchObservation.enabled) {
+    val killed = (0 until entries).map(i =>
+      valid(i) && invalidatingSnoop && snoopBlockPA === lines(i).blockPA)
+    val sources = lines.map(_.pfSource)
+    val invalidated = Mux(killed.reduce(_ || _), Mux1H(killed, sources), 0.U)
+    val overwritten = Mux(replace, Mux1H(target.asBools, sources), 0.U)
+    (invalidated, overwritten)
+  }
 }
