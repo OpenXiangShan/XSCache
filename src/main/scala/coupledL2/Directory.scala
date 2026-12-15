@@ -26,7 +26,7 @@ import utility.sram.SRAMTemplate
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2.prefetch.PfSource
 import freechips.rocketchip.tilelink.TLMessages._
-import freechips.rocketchip.util.SeqToAugmentedSeq
+import freechips.rocketchip.util.{SeqToAugmentedSeq, UIntIsOneOf}
 
 class MetaEntry(implicit p: Parameters) extends L2Bundle {
   val dirty = Bool()
@@ -410,17 +410,14 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   /* ====== Update ====== */
   // PLRU: update replacer only when A hit or refill, at stage 3
-  // RRIP: update replacer when A/C hit or refill
-  val updateHit = if(cacheParams.replacement == "drrip" || cacheParams.replacement == "srrip"){
-    reqValid_s3 && hit_s3 &&
-    ((req_s3.replacerInfo.channel(0) && (req_s3.replacerInfo.opcode === AcquirePerm || req_s3.replacerInfo.opcode === AcquireBlock || req_s3.replacerInfo.opcode === Hint)) ||
-     (req_s3.replacerInfo.channel(2) && (req_s3.replacerInfo.opcode === Release || req_s3.replacerInfo.opcode === ReleaseData)))
-  } else {
-    reqValid_s3 && hit_s3 && req_s3.replacerInfo.channel(0) &&
-    (req_s3.replacerInfo.opcode === AcquirePerm || req_s3.replacerInfo.opcode === AcquireBlock)
-  }
+  // RRIP: update replacer on acquire/release hit or refill
+  val isRRIP = Seq("drrip", "srrip") contains cacheParams.replacement
+  val updateAcquireHit = reqValid_s3 && hit_s3 && replacerInfo_s3.channel(0) &&
+    replacerInfo_s3.opcode.isOneOf(AcquirePerm, AcquireBlock)
+  val updateReleaseHit = isRRIP.B && reqValid_s3 && hit_s3 && replacerInfo_s3.channel(2) &&
+    replacerInfo_s3.opcode.isOneOf(Release, ReleaseData)
+  val updateHit = updateAcquireHit || updateReleaseHit
   val updateRefill = refillReqValid_s3 && !refillRetry
-  // update replacer when A/C hit or refill
   replacerWen := updateHit || updateRefill
 
   // hit-Promotion, miss-Insertion for RRIP
@@ -440,7 +437,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val origin_bits_r = origin_bit_opt.get.io.r(io.read.fire, io.read.bits.set).resp.data
   val origin_bits_hold = Wire(Vec(ways, Bool()))
   origin_bits_hold := RegEnable(origin_bits_r, reqValid_s2)
-  origin_bit_opt.get.io.w(replacerWen, hit_s3, set_s3, wayOH_s3)
+  origin_bit_opt.get.io.w(updateRefill || updateReleaseHit, updateReleaseHit && !updateRefill, set_s3, wayOH_s3)
   val rrip_req_type = WireInit(0.U(4.W))
   // [3]: 0-firstuse, 1-reuse;
   // [2]: 0-acquire, 1-release;
