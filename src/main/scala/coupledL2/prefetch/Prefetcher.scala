@@ -299,7 +299,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
             virtualTrain = false,
             badScore = 1,
             crossPage = false,
-            useDelayOut = false,
+            useDelayOut = true,
             enableStudentCover = true,
             studentPoolSize = 8,
             studentFilterTableBits = 2048,
