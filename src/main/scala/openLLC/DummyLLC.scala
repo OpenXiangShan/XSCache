@@ -67,7 +67,7 @@ class DummyLLCImp(numRNs: Int)(wrapper: DummyLLC) extends LazyModuleImp(wrapper)
   // LinkMonitor: transform between LCredit handshake and Decouple handshake
   val rn = Wire(Vec(numRNs, new DecoupledPortIO))
   for (i <- 0 until numRNs) {
-    val linkMonitor = Module(new ReceiverLinkMonitor)
+    val linkMonitor = Module(new ReceiverLinkMonitor())
     linkMonitor.io.in <> io.rn(i)
     rn(i) <> linkMonitor.io.out
   }
@@ -369,7 +369,11 @@ class DummyLLCImp(numRNs: Int)(wrapper: DummyLLC) extends LazyModuleImp(wrapper)
   }
 }
 
-class ReceiverLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
+class ReceiverLinkMonitor(
+  reqCredits: Int = LCredit2Decoupled.defaultLCreditNum,
+  rspCredits: Int = LCredit2Decoupled.defaultLCreditNum,
+  datCredits: Int = LCredit2Decoupled.defaultLCreditNum
+)(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
   val io = IO(new Bundle() {
     val in = Flipped(new PortIO)
     val out = new DecoupledPortIO
@@ -390,9 +394,9 @@ class ReceiverLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIM
   /* IO assignment */
   val txreqDeact, txrspDeact, txdatDeact = Wire(Bool())
   val txDeact = txreqDeact && txrspDeact && txdatDeact
-  LCredit2Decoupled(io.in.tx.req, io.out.tx.req, LinkState(txState), txreqDeact, Some("rxreq"))
-  LCredit2Decoupled(io.in.tx.rsp, io.out.tx.rsp, LinkState(txState), txrspDeact, Some("rxrsp"))
-  LCredit2Decoupled(io.in.tx.dat, io.out.tx.dat, LinkState(txState), txdatDeact, Some("rxdat"))
+  LCredit2Decoupled(io.in.tx.req, io.out.tx.req, LinkState(txState), txreqDeact, Some("rxreq"), reqCredits)
+  LCredit2Decoupled(io.in.tx.rsp, io.out.tx.rsp, LinkState(txState), txrspDeact, Some("rxrsp"), rspCredits)
+  LCredit2Decoupled(io.in.tx.dat, io.out.tx.dat, LinkState(txState), txdatDeact, Some("rxdat"), datCredits)
   Decoupled2LCredit(io.out.rx.snp, io.in.rx.snp, LinkState(rxState), Some("txsnp"))
   Decoupled2LCredit(io.out.rx.rsp, io.in.rx.rsp, LinkState(rxState), Some("txrsp"))
   Decoupled2LCredit(io.out.rx.dat, io.in.rx.dat, LinkState(rxState), Some("txdat"))

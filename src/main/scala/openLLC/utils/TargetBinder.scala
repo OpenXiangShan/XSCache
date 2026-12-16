@@ -32,7 +32,8 @@ object TargetBinder {
     val inner = Wire(new DecoupledPortIO())
     val outer = Wire(Vec(outSize, new DecoupledPortIO()))
     val out = Wire(Vec(outSize, new PortIO()))
-    val linkMonitor = Module(new ReceiverLinkMonitor())
+    // Cover the five-cycle L-credit round trip on all three incoming channels.
+    val linkMonitor = Module(new ReceiverLinkMonitor(reqCredits = 5, rspCredits = 5, datCredits = 5))
     val rxsnpArb = Module(new FastArbiter(new CHISNP(), outSize))
     val rxrspArb = Module(new FastArbiter(new CHIRSP(), outSize))
     val rxdatArb = Module(new FastArbiter(new CHIDAT(), outSize))
