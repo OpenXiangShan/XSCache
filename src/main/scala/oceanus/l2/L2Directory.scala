@@ -374,10 +374,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
   val lockTable = VecInit(lockTableRows)
   val refillPending_s4 = RegInit(false.B)
-  val refillPendingOH_s4 = RegInit(0.U(nMSHR.W))
-  val refillPendingSet_s4 = RegInit(0.U(setBits.W))
-  val refillPendingWay_s4 = RegInit(0.U(wayBits.W))
-  val refillPendingWayOH_s4 = RegInit(0.U(ways.W))
+  // The pending valid bit resets independently. Every acquisition fills all
+  // fields together; the bypass, set preview and conflict checks use them
+  // only while valid. Keep stale payload off the asynchronous reset tree.
+  val refillPendingOH_s4 = payloadReg(UInt(nMSHR.W))
+  val refillPendingSet_s4 = payloadReg(UInt(setBits.W))
+  val refillPendingWay_s4 = payloadReg(UInt(wayBits.W))
+  val refillPendingWayOH_s4 = payloadReg(UInt(ways.W))
   val refillThisEntryVec = VecInit((0 until nMSHR).map { i =>
     refillPending_s4 && refillPendingOH_s4(i)
   })
