@@ -108,9 +108,16 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val storedRow = Reg(Vec(n, UInt((3*ways).W)))
   val prevReplRow = Reg(UInt((3*ways).W))
   val fromCommit = flags()
+  // Normal updates and S4 can publish together, but to distinct sets.
+  // Each publication has a private recipient bitmap. Capture its value
+  // before the shared row can be overwritten by the following cycle.
+  val prevNormalRow = Reg(UInt((3*ways).W))
+  val fromNormal = flags()
   val row = VecInit(ids.map { i =>
+    assert(!(fromCommit(i) && fromNormal(i)))
     when (fromCommit(i)) { storedRow(i) := prevReplRow }
-    Mux(fromCommit(i), prevReplRow, storedRow(i))
+    when (fromNormal(i)) { storedRow(i) := prevNormalRow }
+    Mux(fromCommit(i), prevReplRow, Mux(fromNormal(i), prevNormalRow, storedRow(i)))
   })
   val result = Reg(Vec(n, new L2DRRIPRSQReplResp(config)))
   val pending = flags() // accepted through logical publication, inclusive
@@ -343,9 +350,12 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val privateHints = storedRow.map(candidate)
   val publishedHint = candidate(prevReplRow)
   val freshRows = mask(fromCommit)
+  val normalRows = mask(fromNormal)
+  val normalHint = candidate(prevNormalRow)
   def pickHint(sel: UInt): UInt = {
-    val local = Mux1H(sel & ~freshRows, privateHints)
-    local | Mux((sel & freshRows).orR, publishedHint, 0.U)
+    val local = Mux1H(sel & ~(freshRows | normalRows), privateHints)
+    local | Mux((sel & freshRows).orR, publishedHint, 0.U) |
+      Mux((sel & normalRows).orR, normalHint, 0.U)
   }
   nextDir.bits.candidate := pickHint(issueDir)
   when (nextDir.valid) { assert(nextDir.bits.candidate === candidate(Mux1H(issueDir, row))) }
@@ -493,7 +503,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   prevReplRow := committed
   val prevNormalValid = RegNext(update.orR, false.B)
   val prevNormalSet = RegNext(hint.set)
-  val prevNormalRow = RegNext(normalNext)
+  prevNormalRow := normalNext
   for (i <- ids) {
     val currentSet = uop(i).set
     val prevRepl = prevReplValid && currentSet === prevReplSet
@@ -506,13 +516,16 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val recv = response.fire && currentSet === set
     val normal = update.orR && currentSet === hint.set
     fromCommit(i) := pending(i) && recv
+    fromNormal(i) := pending(i) && normal
+    when (fromNormal(i)) {
+      assert(haveBase(i) && prevNormal && !justAccepted(i), "Stale normal update generation")
+    }
     when (fromCommit(i)) {
       assert(haveBase(i) && prevRepl && !justAccepted(i), "Stale publication generation")
     }
     when (pending(i) && (recv || normal)) {
       assert(!(recv && normal))
       assert(justAccepted(i) || io.debug.published(i) || (predecessors(i) & io.debug.published).orR)
-      when (normal) { storedRow(i) := normalNext }
       haveBase(i) := true.B
     }
     when (io.debug.published(i)) {
