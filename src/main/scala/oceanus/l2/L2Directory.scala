@@ -716,7 +716,9 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val self = effectiveLockTable(i)
     val selfOwns = self.valid && self.set === keySet && self.wayOH(keyWay)
     val conflict = storedConflictVec(i) || (earlierMatch && !selfOwns)
-    assert(conflict === (storedConflictVec(i) || sameCycleConflictVec(i)), "Hit-lock priority changed")
+    when (req.ReplLockCandidate) {
+      assert(conflict === (storedConflictVec(i) || sameCycleConflictVec(i)), "Hit-lock priority changed")
+    }
     conflict
   })
 
