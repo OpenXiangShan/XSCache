@@ -342,7 +342,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val p_unlock_source = Reg(UInt(mshrIndexWidth.W))
 
-  val p_prefill_miss_meta = Reg(new L2Directory.Meta)
+  // Save the potential conflict payload without waiting for the lock
+  // reduction. Only a real diversion selects it. The normal next-state
+  // path absorbs it on the next edge, including any peer field updates.
+  val prefillStored = Reg(new L2Directory.Meta)
+  val conflictSnapshot = Reg(new L2Directory.Meta)
+  val useConflictSnapshot = RegNext(delayed_hit_lock_conflict, false.B)
+  val p_prefill_miss_meta = Mux(useConflictSnapshot, conflictSnapshot, prefillStored)
 
   // --------------------------------
   val issue_up_rd_compdata_first = Wire(Bool())
@@ -1530,7 +1536,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   updatePrefill(prefill_meta_next, io.evt_meta_write_en, io.evt_meta_write_meta)
   updatePrefill(prefill_meta_next, io.snp_meta_write_en, io.snp_meta_write_meta)
 
-  p_prefill_miss_meta := prefill_meta_next
+  prefillStored := prefill_meta_next
 
   io.prefill_active := p_prefill_any
   io.prefill_meta_valid := p_prefill_miss && p_prefill_miss_meta.state =/= MetaState.I
@@ -1890,20 +1896,45 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (rxreq_fire) {
     p_prefill_miss := expect_miss_replace
     p_prefill_hit := false.B
-    p_prefill_miss_meta.state := dirResult_flowable.state
-    p_prefill_miss_meta.dirty := dirResult_flowable.dirty
-    p_prefill_miss_meta.clients := dirResult_flowable.clients
-    p_prefill_miss_meta.alias := dirResult_flowable.alias
-    p_prefill_miss_meta.prefetch := expect_replace && (rxreq_stashshared || rxreq_stashunique)
+    prefillStored.state := dirResult_flowable.state
+    prefillStored.dirty := dirResult_flowable.dirty
+    prefillStored.clients := dirResult_flowable.clients
+    prefillStored.alias := dirResult_flowable.alias
+    // The deferred decision and rxreq_fire are mutually exclusive.
+    prefillStored.prefetch := expect_miss_replace && (rxreq_stashshared || rxreq_stashunique)
+  }
+
+  when (w_hit_lock_decision) {
+    conflictSnapshot.state := dirResult.state
+    conflictSnapshot.dirty := dirResult.dirty
+    conflictSnapshot.clients := dirResult.clients
+    conflictSnapshot.alias := dirResult.alias
+    conflictSnapshot.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+  }
+  when (delayed_hit_lock_conflict) { p_prefill_hit := true.B }
+
+  // Independent reference for the visible value, with the original
+  // priority of conflict over request over masked peer/local writes.
+  val expectedPrefill = Reg(new L2Directory.Meta)
+  expectedPrefill := prefill_meta_next
+  when (rxreq_fire) {
+    expectedPrefill.state := dirResult_flowable.state
+    expectedPrefill.dirty := dirResult_flowable.dirty
+    expectedPrefill.clients := dirResult_flowable.clients
+    expectedPrefill.alias := dirResult_flowable.alias
+    expectedPrefill.prefetch := expect_replace && (rxreq_stashshared || rxreq_stashunique)
   }
 
   when (delayed_hit_lock_conflict) {
-    p_prefill_hit := true.B
-    p_prefill_miss_meta.state := dirResult.state
-    p_prefill_miss_meta.dirty := dirResult.dirty
-    p_prefill_miss_meta.clients := dirResult.clients
-    p_prefill_miss_meta.alias := dirResult.alias
-    p_prefill_miss_meta.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+    expectedPrefill.state := dirResult.state
+    expectedPrefill.dirty := dirResult.dirty
+    expectedPrefill.clients := dirResult.clients
+    expectedPrefill.alias := dirResult.alias
+    expectedPrefill.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+  }
+
+  when (RegNext(true.B, false.B)) {
+    assert(expectedPrefill.asUInt === p_prefill_miss_meta.asUInt, "Conflict metadata priority changed")
   }
 
   // If the replacer picked an INVALID way whose stale tag aliases this very request (the line
