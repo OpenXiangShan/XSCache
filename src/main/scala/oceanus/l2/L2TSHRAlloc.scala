@@ -231,13 +231,13 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
   // Reuse candidate vector conditions:
   //  - PA hit on the active TSHR
-  //  - For the REQ target only: admitted by the reservation rule on that TSHR, so a
-  //    reservation-reserved TSHR is never converted into a long-lived refiller
-  //    (SNP/EVT/EVB reuse stays reservation-exempt: snoops must never be blocked,
-  //    and their nesting adds only bounded host work)
+  //  - REQ and EVB targets must be reservation-admitted, preventing HN-dependent
+  //    operations from converting another class's reserved TSHR into a long-lived waiter
+  //  - SNP and upstream EVT reuse stays reservation-exempt for snoop nesting and
+  //    upstream writeback/snoop ordering, which complete through local/upstream progress
   //  - Channel receivable (non-busy) by the active TSHR
   val can_reuse_vec = (0 until clusterCount).map(cIdx => io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
-    paddr_hit_vec(cIdx)(tIdx) && (resv_allow(cIdx)(tIdx) || !postcluster(cIdx).bits.target.REQ) && (
+    paddr_hit_vec(cIdx)(tIdx) && (resv_allow(cIdx)(tIdx) || postcluster(cIdx).bits.target.SNP || postcluster(cIdx).bits.target.EVT) && (
       !t.bits.busy.EVT && postcluster(cIdx).bits.target.EVT ||
       !t.bits.busy.SNP && postcluster(cIdx).bits.target.SNP ||
       !t.bits.busy.REQ && postcluster(cIdx).bits.target.REQ ||
