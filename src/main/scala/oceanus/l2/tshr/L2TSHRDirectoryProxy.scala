@@ -277,6 +277,14 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   // interactions with Directory
   io.toDir.TSHRID := io.tshrId
   io.toDir.PADDR := io.tshr_paddr
+  // The REQ vPipe registers a hit decision after consuming the Directory
+  // result. Its allocation already owns the physical address on that edge.
+  val hitSet = io.tshr_paddr(offsetBits + setBits - 1, offsetBits)
+  io.toDir.REPL_LOCK_SET_EARLY := hitSet
+  val previousHitSet = RegNext(hitSet)
+  when (io.repl_lock_candidate) {
+    assert(previousHitSet === hitSet, "Address changed across the deferred hit decision")
+  }
   io.toDir.WAY := io.meta_way
   io.toDir.META := io.meta
   io.toDir.META_WEN := io.meta_modified

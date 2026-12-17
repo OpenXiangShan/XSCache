@@ -242,6 +242,8 @@ object L2Directory {
     val META = new L2Directory.Meta // only applicable for DirWb
     val META_WEN = new L2Directory.MetaWriteMask // only applicable for DirWb
     val TAG_WEN = Bool()
+    // Set of the following cycle's registered hit candidate, if any.
+    val REPL_LOCK_SET_EARLY = UInt(setBits.W)
     val REPL_LOCK_WAY = UInt(wayBits.W)
     val REPL_LOCK_RELEASE = Bool()
   }
@@ -632,13 +634,17 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     }
     lockTable(i).valid && !refillThisEntryVec(i) && matched
   })
+  // A new pending refill carries exactly the preceding S4's set, and
+  // unlike a stored lock it is valid for only one cycle.
+  val pendingSetMatchS4 = RegNext(s3_set === s4_set)
+  when (s4_isRepl && refillPending_s4) {
+    assert(pendingSetMatchS4 === (refillPendingSet_s4 === s4_set))
+  }
   val currentLockMask_s4 = VecInit((0 until ways).map { w =>
     val tableMatch = balancedOr(lockTable.indices.map { i =>
       currentSetMatchS4(i) && lockTable(i).wayOH(w)
     })
-    val pendingMatch = refillPending_s4 &&
-      refillPendingSet_s4 === s4_set &&
-      refillPendingWayOH_s4(w)
+    val pendingMatch = refillPending_s4 && pendingSetMatchS4 && refillPendingWayOH_s4(w)
     tableMatch || pendingMatch
   }).asUInt
 
@@ -696,7 +702,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // A simultaneous ReplLock always wins its way against the engine victim read. Other existing
   // owners keep their earlier reservation and divert a later ReplLock to prefill.
   val rawLockSetMatchS4 = VecInit(io.toDir.map { req =>
-    req.ReplLockCandidate && requestSet(req) === s4_set
+    // Only set equality is staged. The simultaneous reservation still
+    // uses this cycle's candidate and way, including diverted conflicts.
+    val matches = RegNext(req.REPL_LOCK_SET_EARLY === s3_set)
+    when (s4_isRepl && req.ReplLockCandidate) {
+      assert(matches === (requestSet(req) === s4_set), "Stale simultaneous hit set")
+    }
+    req.ReplLockCandidate && matches
   })
   val replLockMask_s4 = VecInit((0 until ways).map { w =>
     VecInit(io.toDir.indices.map { i =>
