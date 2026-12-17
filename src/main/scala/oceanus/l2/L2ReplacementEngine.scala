@@ -370,7 +370,17 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   } else returnedOwner
   val s3Base = row(s3.bits)
   val olderAtS3 = predecessors(s3.bits) & mask(pending)
-  val direct = (olderAtS3 & owner).orR
+  // With fixed S1..S4 timing only adjacent grants can require same-edge
+  // bypass. Qualify by actual grants, not by presentation of a stalled head.
+  val matrixDirect = (olderAtS3 & owner).orR
+  val direct = if (config.enableSameSetLateForward) {
+    val port = io.replDirectoryRead
+    val previous = RegNext(port.bits.set)
+    val adjacent = port.fire && RegNext(port.fire, false.B) && previous === port.bits.set
+    val forward = RegNext(RegNext(adjacent, false.B), false.B)
+    when (s3.valid) { assert(forward === matrixDirect, "Grant order disagrees with S3 predecessor") }
+    forward
+  } else matrixDirect
   val nextBase = Wire(UInt((3*ways).W))
   val base = if (config.enableSameSetLateForward) {
     val staged = RegNext(nextBase)
@@ -393,12 +403,16 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     Mux(commit.hasInvalid, rrpv(i), rrpv(i) + age)))).asUInt
   // Form the full post-aging alternatives from the staged row. A late
   // committed way selects both the actual row and the matching next hint.
-  val alternatives = lanes.map { v =>
-    VecInit(lanes.map { i =>
-      if (i == v) Cat(false.B, prefetch)
-      else Mux(commit.hasInvalid, rrpv(i), rrpv(i) + ~rrpv(v))
-    }).asUInt
-  }
+  // Keep hasInvalid out of the age and rank cones. Both alternatives
+  // implement exactly the same two-bit wrap and lowest-index tie break.
+  def possibleRow(v: Int, invalid: Boolean): UInt = VecInit(lanes.map { i =>
+    if (i == v) Cat(false.B, prefetch)
+    else if (invalid) rrpv(i)
+    else rrpv(i) + ~rrpv(v)
+  }).asUInt
+  val onValid = lanes.map(v => possibleRow(v, invalid = false))
+  val onInvalid = lanes.map(v => possibleRow(v, invalid = true))
+  val alternatives = lanes.map(v => Mux(commit.hasInvalid, onInvalid(v), onValid(v)))
   val selected = Mux1H(commit.wayOH, alternatives)
   val committed = Mux(commit.retry, base, Cat(base.head(ways) & ~commit.wayOH, selected))
   when (response.fire) {
@@ -485,7 +499,8 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     when (s_update_done(i)) { assert(!active(i) && uop(i).DirRel) }
   }
   nextBase := Mux(direct, committed, s3Base)
-  val late = Mux1H(commit.wayOH, alternatives.map(candidate))
+  val late = Mux1H(commit.wayOH, lanes.map(v =>
+    Mux(commit.hasInvalid, candidate(onInvalid(v)), candidate(onValid(v)))))
   io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, candidate(s3Base))
   when (s3.valid) {
     assert(io.replDirectoryS3Candidate === candidate(nextBase), "Parallel refinement mismatch")
