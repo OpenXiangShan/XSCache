@@ -693,7 +693,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   io.UpTXSNP <> snoopAgent.io.txSnp
 
-  fastArb(Seq(vPipeEVT.io.UpTXRSP, vPipeREQ.io.UpTXRSP), io.UpTXRSP, Some("UpTXRSP"))
+  // Same FastArbiter and ordering as fastArb. Expose the local choice so
+  // release eligibility can be prepared before slice-wide response ready.
+  val UpTXRSP_arb = Module(new FastArbiter(chiselTypeOf(io.UpTXRSP.bits), 2))
+  UpTXRSP_arb.io.in(0) <> vPipeEVT.io.UpTXRSP
+  UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
+  io.UpTXRSP <> UpTXRSP_arb.io.out
 
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
   io.UpTXDAT.bits.Data := Mux(io.UpTXDAT.bits.DataID === 0.U, tshr_buffer_0, tshr_buffer_2)
@@ -738,6 +743,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.meta := meta
   proxyDir.io.meta_way := meta.way
   proxyDir.io.meta_modify := meta_modify
+  val fixedChange = !meta_drop && ((local_peer_writes &&
+    (meta_write_SA_mask.asUInt.orR || vPipeEVT.io.metaWithoutGrant || meta_write_SNP_mask.asUInt.orR)) ||
+    (local_req_writes && meta_write_REQ_mask.asUInt.orR))
+  val responseChange = !meta_drop && local_peer_writes && vPipeEVT.io.metaOnGrant && UpTXRSP_arb.io.chosenOH(0)
+  proxyDir.io.release_meta_fixed := fixedChange
+  proxyDir.io.release_meta_on_ready := responseChange
+  proxyDir.io.response_ready := io.UpTXRSP.ready
+  assert(meta_modify === (fixedChange || (responseChange && io.UpTXRSP.ready)))
   proxyDir.io.meta_modified := meta_modified
   proxyDir.io.tag_modify := tag_modify
   proxyDir.io.tag_modified := tag_modified
