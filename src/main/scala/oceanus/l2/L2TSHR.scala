@@ -743,14 +743,20 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.meta := meta
   proxyDir.io.meta_way := meta.way
   proxyDir.io.meta_modify := meta_modify
+  // The proxy blocks release unconditionally during snoops. Outside them,
+  // use event intent rather than waiting for the full set of write masks.
   val fixedChange = !meta_drop && ((local_peer_writes &&
-    (meta_write_SA_mask.asUInt.orR || vPipeEVT.io.metaWithoutGrant || meta_write_SNP_mask.asUInt.orR)) ||
-    (local_req_writes && meta_write_REQ_mask.asUInt.orR))
-  val responseChange = !meta_drop && local_peer_writes && vPipeEVT.io.metaOnGrant && UpTXRSP_arb.io.chosenOH(0)
+    (vPipeEVT.io.releaseIntentFixed || meta_write_SNP_mask.asUInt.orR)) || vPipeREQ.io.releaseMetaWhenQuiet)
+  val responseChange = !meta_drop && local_peer_writes && vPipeEVT.io.releaseIntentOnGrant && UpTXRSP_arb.io.chosenOH(0)
   proxyDir.io.release_meta_fixed := fixedChange
   proxyDir.io.release_meta_on_ready := responseChange
   proxyDir.io.response_ready := io.UpTXRSP.ready
-  assert(meta_modify === (fixedChange || (responseChange && io.UpTXRSP.ready)))
+  when (!snoopAgent.io.snoop_active) {
+    assert(!meta_write_SA_mask.asUInt.orR)
+    assert(vPipeREQ.io.releaseMetaWhenQuiet === (local_req_writes && meta_write_REQ_mask.asUInt.orR))
+  }
+  assert((snoopAgent.io.snoop_active || meta_modify) ===
+    (snoopAgent.io.snoop_active || fixedChange || (responseChange && io.UpTXRSP.ready)))
   proxyDir.io.meta_modified := meta_modified
   proxyDir.io.tag_modify := tag_modify
   proxyDir.io.tag_modified := tag_modified

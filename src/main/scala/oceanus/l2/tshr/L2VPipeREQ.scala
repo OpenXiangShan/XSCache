@@ -80,6 +80,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val tshr_tag_write_en = Output(Bool())
     val tshr_meta_write_en = Output(new L2Directory.MetaWriteMask)
+    val releaseMetaWhenQuiet = Output(Bool())
     val tshr_meta_write_meta = Output(new L2Directory.Meta)
     val tshr_meta_modified = Input(Bool())
     val tshr_tag_modified = Input(Bool())
@@ -491,9 +492,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                          sa_snprespdata0 && w_snpresp0 && w_snpresp2 ||
                          sa_snprespdata2 && w_snpresp0 && w_snpresp2
 
+  val delayedSnpNone = if (paramL2.hitFastPathDirRespFlow) RegNext(sa_snpnone, false.B) else false.B
   val sa_resp_decision_nonflow = if (paramL2.hitFastPathDirRespFlow) {
     sa_snpresp ||
-    RegNext(sa_snpnone, false.B) ||
+    delayedSnpNone ||
     sa_snprespdata0 && w_snpresp0 && w_snpresp2 ||
     sa_snprespdata2 && w_snpresp0 && w_snpresp2
   } else {
@@ -1575,6 +1577,23 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val tshr_tag_wr = repl_tshr_meta_wr
 
   io.tshr_tag_write_en := tshr_tag_wr
+
+  // A live snoop independently blocks lock release. Only a delayed SnpNone
+  // can still change state when the agent is quiet (RESP=I, PASSDIRTY=0).
+  // Dirty changes are covered by state writes; client writes by alias.
+  val delayedChange = delayedSnpNone && (
+    (dirResult.state === MetaState.US && (p_rxreq_makeunique || p_rxreq_readunique ||
+      (p_rxreq_readshared && !p_rxreq_peer_present && configReadSharedPromotionFromUS))) ||
+    (dirResult.state === MetaState.UU && (
+      (p_rxreq_readshared && (configReadSharedDemotionFromUU || p_rxreq_peer_present)) ||
+      (p_rxreq_readonce && dirResult.clients.asUInt.orR))))
+  val sharedResponse = (p_rxreq_readshared || p_rxreq_stashshared ||
+    (p_rxreq_readonce && configInclusiveReadOnce.B)) && (
+    dn_rxdat_compdata_first_UC || dn_rxdat_compdata_first_UD_PD || dn_rxdat_compdata_first_SC ||
+    dn_rxdat_datasepresp_first_UC || dn_rxdat_datasepresp_first_UD_PD || dn_rxdat_datasepresp_first_SC)
+  io.releaseMetaWhenQuiet := repl_tshr_meta_wr || (!p_prefill_any && (
+    meta_wr_state_evictback_I || meta_wr_alias ||
+    (active && (delayedChange || hit_lock_allocating_response || sharedResponse))))
 
   io.tshr_meta_write_en.state := tshr_meta_wr_state
   io.tshr_meta_write_meta.state := Mux(

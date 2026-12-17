@@ -39,8 +39,8 @@ class L2VPipeEVT(
     val peer_meta_write_state = Input(Bool())
 
     val tshr_meta_write_en = Output(new L2Directory.MetaWriteMask)
-    val metaWithoutGrant = Output(Bool())
-    val metaOnGrant = Output(Bool())
+    val releaseIntentFixed = Output(Bool())
+    val releaseIntentOnGrant = Output(Bool())
     val tshr_meta_write_meta = Output(new L2Directory.Meta)
 
     val EVT_active = Output(Bool())
@@ -244,12 +244,13 @@ class L2VPipeEVT(
     }
   }
 
-  // Separate unconditional changes from the writeback that depends on
-  // this cycle's response grant. Only the lock release uses the split.
-  io.metaWithoutGrant := evtRelease || (!commitStall &&
-    ((pIsWbFull && commitPending) || (!pIsWbFull && state === sWaitCommit && dirHit)))
-  io.metaOnGrant := pIsWbFull && state === sSendCompDBIDResp && !commitStall
-  assert(metaMask.asUInt.orR === (io.metaWithoutGrant || (io.metaOnGrant && io.UpTXRSP.ready)))
+  // For release only: a peer stalling this commit already writes metadata,
+  // so the aggregate write intent need not wait for the peer decision.
+  io.releaseIntentFixed := evtRelease || (pIsWbFull && commitPending) ||
+    (!pIsWbFull && state === sWaitCommit && dirHit)
+  io.releaseIntentOnGrant := pIsWbFull && state === sSendCompDBIDResp
+  assert(metaMask.asUInt.orR === (evtRelease || (!commitStall &&
+    (io.releaseIntentFixed || (io.releaseIntentOnGrant && io.UpTXRSP.ready)))))
   io.tshr_meta_write_en := metaMask
   io.tshr_meta_write_meta := newMeta
 
