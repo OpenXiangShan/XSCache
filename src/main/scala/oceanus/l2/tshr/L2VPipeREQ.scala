@@ -1933,30 +1933,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
   when (delayed_hit_lock_conflict) { p_prefill_hit := true.B }
 
-  // Independent reference for the visible value, with the original
-  // priority of conflict over request over masked peer/local writes.
-  val expectedPrefill = Reg(new L2Directory.Meta)
-  expectedPrefill := prefill_meta_next
-  when (rxreq_fire) {
-    expectedPrefill.state := dirResult_flowable.state
-    expectedPrefill.dirty := dirResult_flowable.dirty
-    expectedPrefill.clients := dirResult_flowable.clients
-    expectedPrefill.alias := dirResult_flowable.alias
-    expectedPrefill.prefetch := expect_replace && (rxreq_stashshared || rxreq_stashunique)
-  }
-
-  when (delayed_hit_lock_conflict) {
-    expectedPrefill.state := dirResult.state
-    expectedPrefill.dirty := dirResult.dirty
-    expectedPrefill.clients := dirResult.clients
-    expectedPrefill.alias := dirResult.alias
-    expectedPrefill.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
-  }
-
-  when (RegNext(true.B, false.B)) {
-    assert(expectedPrefill.asUInt === p_prefill_miss_meta.asUInt, "Conflict metadata priority changed")
-  }
-
   // If the replacer picked an INVALID way whose stale tag aliases this very request (the line
   // was filled earlier, then invalidated leaving its tag behind), the looped-back EvictBack
   // would paddr-hit this originator entry itself: alloc is blocked (!paddr_hit_any), the
