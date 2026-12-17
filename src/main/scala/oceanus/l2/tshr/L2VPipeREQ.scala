@@ -492,10 +492,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                          sa_snprespdata0 && w_snpresp0 && w_snpresp2 ||
                          sa_snprespdata2 && w_snpresp0 && w_snpresp2
 
-  val delayedSnpNone = if (paramL2.hitFastPathDirRespFlow) RegNext(sa_snpnone, false.B) else false.B
+  val delayed_sa_snpnone = if (paramL2.hitFastPathDirRespFlow) RegNext(sa_snpnone, false.B) else false.B
   val sa_resp_decision_nonflow = if (paramL2.hitFastPathDirRespFlow) {
     sa_snpresp ||
-    delayedSnpNone ||
+    delayed_sa_snpnone ||
     sa_snprespdata0 && w_snpresp0 && w_snpresp2 ||
     sa_snprespdata2 && w_snpresp0 && w_snpresp2
   } else {
@@ -1581,7 +1581,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // A live snoop independently blocks lock release. Only a delayed SnpNone
   // can still change state when the agent is quiet (RESP=I, PASSDIRTY=0).
   // Dirty changes are covered by state writes; client writes by alias.
-  val delayedChange = delayedSnpNone && (
+  val delayedChange = delayed_sa_snpnone && (
     (dirResult.state === MetaState.US && (p_rxreq_makeunique || p_rxreq_readunique ||
       (p_rxreq_readshared && !p_rxreq_peer_present && configReadSharedPromotionFromUS))) ||
     (dirResult.state === MetaState.UU && (
