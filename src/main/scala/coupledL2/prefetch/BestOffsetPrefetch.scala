@@ -26,56 +26,42 @@
 
 package xscache.coupledL2.prefetch
 
-import utility.{ChiselDB, Constantin, MemReqSource, ParallelPriorityMux, SelectByFn, XSPerfAccumulate, XSPerfHistogram, TwoLevelRRArbiter, ArbPerf}
-import utility.sram.SRAMTemplate
+import utility.{
+  ArbPerf, ChiselDB, Constantin, MemReqSource, SelectByFn, TwoLevelRRArbiter, XSPerfAccumulate, XSPerfHistogram
+}
 import org.chipsalliance.cde.config.Parameters
-import chisel3.DontCare.:=
 import chisel3._
 import chisel3.util._
-import xscache.coupledL2.{HasCoupledL2Parameters, L2TlbReq, L2ToL1TlbIO, TlbCmd, Pbmt}
-import xscache.coupledL2.utils.ReplacementPolicy
-import scopt.Read
 import freechips.rocketchip.util.SeqToAugmentedSeq
+import xscache.coupledL2.{L2TlbReq, L2ToL1TlbIO, Pbmt, TlbCmd}
 import xscache.coupledL2.utils._
 
 case class BOPParameters(
-  virtualTrain: Boolean = true,
-  rrTableEntries: Int = 256,
-  rrTagBits:      Int = 12,
   scoreBits:      Int = 5,
   roundMax:       Int = 50,
   badScore:       Int = 2,
   tlbReplayCnt:   Int = 10,
-  dQEntries: Int = 16,
+  dQEntries: Int = 64,
   dQLatency: Int = 300,
   dQMaxLatency: Int = 1024,
-  crossPage: Boolean = true,
-  useDelayOut: Boolean = false,
-  enableStudentCover: Boolean = false,
-  studentPoolSize: Int = 4,
-  studentFilterTableBits: Int = 1024,
-  studentFilterEntryBits: Int = 64,
-  studentHashMode: String = "bop_rr",
+  studentPoolSize: Int = 8,
   studentCovThreshold: Int = 0,
-  issueGateEnable: Boolean = false,
+  issueGateEnable: Boolean = true,
   issueConfThreshold: Int = 14,
   offsetList: Seq[Int] = Seq(
-    -256, -250, -243, -240, -225, -216, -200,
-    -192, -180, -162, -160, -150, -144, -135, -128,
-    -125, -120, -108, -100, -96, -90, -81, -80,
-    -75, -72, -64, -60, -54, -50, -48, -45,
-    -40, -36, -32, -30, -27, -25, -24, -20,
-    -18, -16, -15, -12, -10, -9, -8, -6,
-    -5, -4, -3, -2, -1,
-    1, 2, 3, 4, 5, 6, 8,
-    9, 10, 12, 15, 16, 18, 20, 24,
-    25, 27, 30, 32, 36, 40, 45, 48,
-    50, 54, 60, 64, 72, 75, 80, 81,
-    90, 96, 100, 108, 120, 125, 128, 135,
-    144, 150, 160, 162, 180, 192, 200, 216,
-    225, 240, 243, 250/*, 256*/
+    -256, -250, -243, -240, -225, -216, -200, -192, -180, -162,
+    -160, -150, -147, -144, -135, -128, -125, -120, -117, -108,
+    -100, -96, -91, -90, -81, -80, -75, -72, -64, -60,
+    -54, -50, -48, -45, -40, -36, -32, -30, -27, -25,
+    -24, -20, -18, -16, -15, -12, -10, -9, -8, -6,
+    -5, -4, -3, -2, -1, 1, 2, 3, 4, 5,
+    6, 8, 9, 10, 12, 15, 16, 18, 20, 24,
+    25, 27, 30, 32, 36, 40, 45, 48, 50, 54,
+    60, 64, 72, 75, 80, 81, 90, 91, 96, 100,
+    108, 117, 120, 125, 128, 135, 144, 147, 150, 160,
+    162, 180, 192, 200, 216, 225, 240, 243, 250
   )
-  )
+)
     extends PrefetchParameters {
   override val hasPrefetchBit:  Boolean = true
   override val hasPrefetchSrc:  Boolean = true
@@ -88,19 +74,10 @@ trait HasBOPParams extends HasPrefetcherHelper {
       case _ => false
     }.get.asInstanceOf[BOPParameters]
 
-  // train address space: virtual or physical
-  def virtualTrain = bopParams.virtualTrain
-  def fullAddrBits = if(virtualTrain) fullVAddrBits else fullAddressBits
+  def fullAddrBits = fullVAddrBits
   def noOffsetAddrBits = fullAddrBits - offsetBits
   override val REQ_FILTER_SIZE = 16
 
-  // Best offset
-  def defaultMinAddrBits = offsetBits + log2Up(bopParams.rrTableEntries) + bopParams.rrTagBits
-  def defaultConfig = fullAddrBits >= defaultMinAddrBits
-
-  def rrTableEntries = if (defaultConfig) bopParams.rrTableEntries else 2
-  def rrIdxBits = log2Up(rrTableEntries)
-  def rrTagBits = if (defaultConfig) bopParams.rrTagBits else (fullAddrBits - offsetBits - rrIdxBits)
   def scoreBits = bopParams.scoreBits
   def roundMax = bopParams.roundMax
   def badScore = bopParams.badScore
@@ -109,32 +86,19 @@ trait HasBOPParams extends HasPrefetcherHelper {
   def dQEntries = bopParams.dQEntries
   def dQLatency = bopParams.dQLatency
   def dQMaxLatency = bopParams.dQMaxLatency
-  def crossPage = bopParams.crossPage
-  def useDelayOut = bopParams.useDelayOut
-  def enableStudentCover = bopParams.enableStudentCover
   def studentPoolSize = bopParams.studentPoolSize
-  def studentFilterTableBits = bopParams.studentFilterTableBits
-  def studentFilterEntryBits = bopParams.studentFilterEntryBits
-  def studentFilterTableEntries = studentFilterTableBits / studentFilterEntryBits
-  def studentFilterEntryOffsetBits = log2Ceil(studentFilterEntryBits)
-  def studentFilterEntryIdxBits = log2Ceil(studentFilterTableEntries)
-  def studentHashMode = bopParams.studentHashMode
   def studentCovThreshold = bopParams.studentCovThreshold
   def issueGateEnable = bopParams.issueGateEnable
   def issueConfThreshold = bopParams.issueConfThreshold
 
   def scores = offsetList.length
-  def offsetWidth = log2Up(offsetList.max) + 2 // -32 <= offset <= 31
-  def roundBits = log2Up(roundMax)
+  def offsetWidth = log2Ceil(offsetList.map(math.abs).max + 1) + 1
   def scoreMax = (1 << scoreBits) - 1
   def scoreTableIdxBits = log2Up(scores)
   def studentPoolIdxBits = log2Up(studentPoolSize)
-  def studentFilterIdxBits = log2Up(studentFilterTableBits)
   // Signed confidence values are -1, 0, or +1.
   def studentConfBits = 2
-  def studentPhaseTrainBits = log2Up(scores * (roundMax + 2) + 1)
-  def studentPhaseTrainMax = scores * (roundMax + 2)
-  // val prefetchIdWidth = log2Up(inflightEntries)
+  def studentPhaseTrainBits = log2Up(scores * roundMax / 2 + 1)
 
   def signedExtend(x: UInt, width: Int): UInt = {
     if (x.getWidth >= width) {
@@ -168,244 +132,82 @@ abstract class BOPModule(implicit val p: Parameters) extends Module with HasBOPP
   }
 }
 
-class ScoreTableEntry(implicit p: Parameters) extends BOPBundle {
-  // val offset = UInt(offsetWidth.W)
-  val score = UInt(scoreBits.W)
-
-  def apply(score: UInt) = {
-    val entry = Wire(this)
-    // entry.offset := offset
-    entry.score := score
-    entry
-  }
-}
-
-class TestOffsetReq(implicit p: Parameters) extends BOPBundle {
-  // find whether (X-d) is in recent request table
-  val addr = UInt(fullAddrBits.W)
-  val testOffset = UInt(offsetWidth.W)
-  val ptr = UInt(scoreTableIdxBits.W)
-}
-
-class TestOffsetResp(implicit p: Parameters) extends BOPBundle {
-  // val testOffset = UInt(offsetWidth.W)
-  val ptr = UInt(scoreTableIdxBits.W)
-  val hit = Bool()
-}
-
-class TestOffsetBundle(implicit p: Parameters) extends BOPBundle {
-  val req = DecoupledIO(new TestOffsetReq)
-  val resp = Flipped(ValidIO(new TestOffsetResp))
-}
-
-class RecentRequestTable(name: String)(implicit p: Parameters) extends BOPModule {
+// Two lanes consume a circular list in order. With 109 offsets the second lane
+// of pair 54 starts the next round. Stop accepting queries on the final response.
+class OneBopTeacher(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
-    val w = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
-    val r = Flipped(new TestOffsetBundle)
-  })
-
-  // RR table is direct mapped, accessed through a hash function, each entry holding a partial tag.
-  //        +----------+---------------+---------------+----------------------+
-  // paddr: |  ......  |  8-bit hash2  |  8-bit hash1  |  6-bit cache offset  |
-  //        +----------+---------------+---------------+----------------------+
-  //        +-------+------------------+---------------+----------------------+
-  //    or: |  ...  |    12-bit tag    |  8-bit hash1  |  6-bit cache offset  |
-  //        +-------+------------------+---------------+----------------------+
-  def lineAddr(addr: UInt) = addr(fullAddrBits - 1, offsetBits)
-  def hash1(addr:    UInt) = lineAddr(addr)(rrIdxBits - 1, 0)
-  def hash2(addr:    UInt) = lineAddr(addr)(2 * rrIdxBits - 1, rrIdxBits)
-  def idx(addr:      UInt) = hash1(addr) ^ hash2(addr)
-  def tag(addr:      UInt) = lineAddr(addr)(rrTagBits + rrIdxBits - 1, rrIdxBits)
-  def rrTableEntry() = new Bundle {
-    val valid = Bool()
-    val tag = UInt(rrTagBits.W)
-  }
-
-  val rrTable = Module(
-    new SRAMTemplate(
-      rrTableEntry(),
-      set = rrTableEntries,
-      way = 1,
-      shouldReset = true,
-      singlePort = true,
-      hasMbist = cacheParams.hasMbist,
-      hasSramCtl = cacheParams.hasSramCtl
-    )
-  )
-
-  val wAddr = io.w.bits
-  rrTable.io.w.req.valid := io.w.valid && !io.r.req.valid
-  rrTable.io.w.req.bits.setIdx := idx(wAddr)
-  rrTable.io.w.req.bits.data(0).valid := true.B
-  rrTable.io.w.req.bits.data(0).tag := tag(wAddr)
-
-  val rAddr = io.r.req.bits.addr - signedExtend((io.r.req.bits.testOffset << offsetBits), fullAddrBits)
-  val rData = Wire(rrTableEntry())
-  rrTable.io.r.req.valid := io.r.req.fire
-  rrTable.io.r.req.bits.setIdx := idx(rAddr)
-  rData := rrTable.io.r.resp.data(0)
-
-  assert(!RegNext(io.w.fire && io.r.req.fire), "single port SRAM should not read and write at the same time")
-
-  /** s0: req handshake */
-  val s0_valid = rrTable.io.r.req.fire
-  /** s1: rrTable read result */
-  val s1_valid = RegNext(s0_valid, false.B)
-  val s1_ptr = RegNext(io.r.req.bits.ptr)
-  val s1_hit = rData.valid && rData.tag === RegNext(tag(rAddr))
-  /** s2: return resp to ScoreTable */
-  val s2_valid = RegNext(s1_valid, false.B)
-
-  io.w.ready := rrTable.io.w.req.ready && !io.r.req.valid
-  io.r.req.ready := true.B
-  io.r.resp.valid := s2_valid
-  io.r.resp.bits.ptr := RegEnable(s1_ptr, s1_valid)
-  io.r.resp.bits.hit := RegEnable(s1_hit, s1_valid)
-
-  class WRRTEntry extends Bundle{
-    val addr = UInt(fullAddrBits.W)
-  }
-  val wrrt = ChiselDB.createTable(name+"WriteRecentRequestTable", new WRRTEntry, basicDB = false)
-  val e = Wire(new WRRTEntry)
-  e.addr := wAddr
-  wrrt.log(e, io.w.valid && !io.r.req.valid, site = "RecentRequestTable", clock, reset)
-
-}
-
-class OffsetScoreTable(name: String = "")(implicit p: Parameters) extends BOPModule {
-  val io = IO(new Bundle {
-    val req = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
+    val query = Input(Bool())
+    val ready = Output(Bool())
+    val offsets = Output(Vec(2, SInt(offsetWidth.W)))
+    val hits = Input(UInt(2.W))
     val prefetchOffset = Output(UInt(offsetWidth.W))
     val prefetchDisable = Output(Bool())
     val phaseEndPulse = Output(Bool())
     val phaseBestOffsetCommitted = Output(UInt(offsetWidth.W))
     val phaseIssueEnable = Output(Bool())
-    val test = new TestOffsetBundle
   })
 
-  private val badscoreConstant = Constantin.createRecord(name+"_badScore", bopParams.badScore)
-  private val roundMaxConstant = Constantin.createRecord(name+"_roundMax", roundMax)
+  private val pairsPerPhase = scores * roundMax / 2
+  private val offsets = VecInit(offsetList.map(_.S(offsetWidth.W)))
+  private val table = RegInit(VecInit(Seq.fill(scores)(0.U(scoreBits.W))))
+  private val ptr = RegInit(0.U(scoreTableIdxBits.W))
+  private val pairs = RegInit(0.U(log2Ceil(pairsPerPhase + 1).W))
+  private val bestScore = RegInit(0.U(scoreBits.W))
+  private val bestOffset = RegInit(2.S(offsetWidth.W))
+  private val phaseEnd = RegInit(false.B)
 
-  val prefetchOffset = RegInit(2.U(offsetWidth.W))
-  val prefetchDisable = RegInit(false.B)
-  // score table
-  // val st = RegInit(VecInit(offsetList.map(off => (new ScoreTableEntry).apply(off.U, 0.U))))
-  val st = RegInit(VecInit(Seq.fill(scores)((new ScoreTableEntry).apply(0.U))))
-  val offList = WireInit(VecInit(offsetList.map(off => off.S(offsetWidth.W).asUInt)))
-  val ptr = RegInit(0.U(scoreTableIdxBits.W))
-  val round = RegInit(0.U(roundBits.W))
+  private def nextIndex(i: UInt): UInt = Mux(i === (scores - 1).U, 0.U, i + 1.U)
+  private val indices = VecInit(ptr, nextIndex(ptr))
+  io.offsets := VecInit(indices.map(i => offsets(i)))
+  when(io.query) {
+    ptr := nextIndex(indices(1))
+    pairs := pairs + 1.U
+  }
 
-  val bestOffset = RegInit(2.U(offsetWidth.W)) // the entry with the highest score while traversing
-  val bestScore = RegInit(0.U(scoreBits.W))
-  val testOffset = offList(ptr)
-  val phaseEndCommit = WireDefault(false.B)
-  val phaseBestOffset = RegInit(2.U(offsetWidth.W))
-  val phaseIssueEnable = RegInit(false.B)
-  val respHit = io.test.resp.valid && io.test.resp.bits.hit
-  val respPtr = io.test.resp.bits.ptr
-  val oldScore = st(respPtr).score
-  val newScore = Mux(oldScore === scoreMax.U, oldScore, oldScore + 1.U)
-  val respOffset = offList(respPtr)
-  val renewOffset = respHit && newScore > bestScore
-  val committedBestOffset = Mux(renewOffset, respOffset, bestOffset)
-  val committedBestScore = Mux(renewOffset, newScore, bestScore)
-  val committedIsBad = committedBestScore < badscoreConstant
-  // def winner(e1: ScoreTableEntry, e2: ScoreTableEntry): ScoreTableEntry = {
-  //   val w = Wire(new ScoreTableEntry)
-  //   w := Mux(e1.score > e2.score, e1, e2)
-  //   w
-  // }
+  private val valid = RegNext(io.query, false.B)
+  private val tested = RegEnable(indices, io.query)
+  private val updated = VecInit(tested.zipWithIndex.map { case (i, lane) =>
+    val score = table(i)
+    Mux(io.hits(lane) && score < scoreMax.U, score + 1.U, score)
+  })
+  // First in traversal order wins ties, including simultaneous score saturation.
+  private val lane = updated(1) > updated(0)
+  private val winner = Mux(lane, updated(1), updated(0))
+  private val finish = valid && (winner === scoreMax.U || pairs === pairsPerPhase.U)
+  phaseEnd := finish
+  when(valid) {
+    for (i <- 0 until 2) {
+      when(io.hits(i)) { table(tested(i)) := updated(i) }
+    }
+    when(winner > bestScore) {
+      bestScore := winner
+      bestOffset := offsets(Mux(lane, tested(1), tested(0)))
+    }
+  }
 
-  val s_idle :: s_learn :: Nil = Enum(2)
-  val state = RegInit(s_idle)
-
-  // 1. At the start of a learning phase
-  // All the scores are reset to 0.
-  // At the end of every learning phase, the prefetch offset is updated as the one with the highest score.
-  val isBad = bestScore < badscoreConstant
-  when(state === s_idle) {
-    st.foreach(_.score := 0.U)
-    ptr := 0.U
-    round := 0.U
+  private val activeOffset = RegInit(2.U(offsetWidth.W))
+  private val disabled = RegInit(false.B)
+  when(phaseEnd) {
+    table.foreach(_ := 0.U)
     bestScore := 0.U
-    prefetchOffset := bestOffset
-    prefetchDisable := isBad
-    state := s_learn
+    ptr := 0.U
+    pairs := 0.U
+    activeOffset := bestOffset.asUInt
+    disabled := bestScore < badScore.U
   }
+  io.ready := !finish && !phaseEnd
+  io.phaseEndPulse := phaseEnd
+  io.phaseBestOffsetCommitted := bestOffset.asUInt
+  io.phaseIssueEnable := bestScore >= badScore.U
+  io.prefetchOffset := activeOffset
+  io.prefetchDisable := disabled
 
-  // 2. During a learning phase
-  // On every eligible L2 read access (miss or prefetched hit), we test an offset d_i from the list.
-  // If X-d_i hits in the RR table, the score of offset d_i is incremented. During a round, each offset
-  // in the list is test once. When all the offsets in the list have been tested, the current round is
-  // finished, and a new round begins from offset d_1 again.
-  // The current learning phase finishes at the end of a round when:
-  // (1) one of the score equals SCOREMAX, or
-  // (2) the number of rounds equals ROUNDMAX.
-  when(state === s_learn) {
-    when(io.test.req.fire) {
-      val roundFinish = ptr === (scores - 1).U
-      ptr := Mux(roundFinish, 0.U, ptr + 1.U)
-      round := Mux(roundFinish, round + 1.U, round)
-    }
-
-    // (2) the number of rounds equals ROUNDMAX.
-    when(round >= roundMaxConstant) {
-      state := s_idle
-      phaseEndCommit := true.B
-    }
-
-    when(respHit) {
-      st(respPtr).score := newScore
-      // bestOffset := winner((new ScoreTableEntry).apply(offset, newScore), bestOffset)
-      bestOffset := committedBestOffset
-      bestScore := Mux(renewOffset, newScore, bestScore)
-      // (1) one of the score equals SCOREMAX
-      when(newScore >= scoreMax.U) {
-        state := s_idle
-        phaseEndCommit := true.B
-      }
-    }
-  }
-
-  when(phaseEndCommit) {
-    phaseBestOffset := committedBestOffset
-    phaseIssueEnable := !committedIsBad
-  }
-
-  io.req.ready := state === s_learn
-  io.prefetchOffset := prefetchOffset
-  io.prefetchDisable := prefetchDisable
-  io.phaseEndPulse := RegNext(phaseEndCommit, false.B)
-  io.phaseBestOffsetCommitted := phaseBestOffset
-  io.phaseIssueEnable := phaseIssueEnable
-  io.test.req.valid := state === s_learn && io.req.valid
-  io.test.req.bits.addr := io.req.bits
-  io.test.req.bits.testOffset := testOffset
-  io.test.req.bits.ptr := ptr
-
-  XSPerfAccumulate("total_learn_phase", state === s_idle)
-  XSPerfAccumulate("total_bop_disable", state === s_idle && isBad)
-  XSPerfAccumulate("total_bop_high_confidence", state === s_idle && bestScore === scoreMax.U)
-  emitOffsetDistCounters("teacher_best_offset", io.phaseBestOffsetCommitted.asSInt, io.phaseEndPulse)
-
-  // FIXME lyq: set basicDB false
-  // TODO lyq: How to record the offset to the variable name so that the offset is not recorded separately
-  class BopTrainEntry extends Bundle {
-    val bestOffset = UInt(offsetWidth.W)
-    val bestScore = UInt(scoreBits.W)
-    val offsets = Vec(offsetList.length, UInt(offsetWidth.W))
-    val scores = Vec(offsetList.length, UInt(scoreBits.W))
-  }
-  val l2BopTrainTable = ChiselDB.createTable(name+"OffsetScoreTable", new BopTrainEntry, basicDB = false)
-  val data = Wire(new BopTrainEntry)
-  data.bestOffset := bestOffset
-  data.bestScore := bestScore
-  for (i <- 0 until offsetList.length){
-    data.offsets(i) := offList(i)
-    data.scores(i) := st(i).score
-  }
-  // l2BopTrainTable.log(data = data, en = (state === s_idle) && !isBad, site = name+"OffsetScoreTable", clock, reset)
-  l2BopTrainTable.log(data = data, en = (state === s_idle) && !isBad, site = name+"OffsetScoreTable", clock, reset)
+  XSPerfAccumulate("total_learn_phase", phaseEnd)
+  XSPerfAccumulate("total_bop_disable", phaseEnd && !io.phaseIssueEnable)
+  XSPerfAccumulate("total_bop_high_confidence", phaseEnd && bestScore === scoreMax.U)
+  XSPerfAccumulate("teacher_tests", Mux(valid, 2.U, 0.U))
+  XSPerfAccumulate("teacher_hits", Mux(valid, PopCount(io.hits), 0.U))
+  emitOffsetDistCounters("teacher_best_offset", bestOffset, phaseEnd)
 }
 
 class StudentPoolEntry(implicit p: Parameters) extends BOPBundle {
@@ -417,150 +219,15 @@ class StudentPoolEntry(implicit p: Parameters) extends BOPBundle {
   val curPhaseCov = UInt(studentPhaseTrainBits.W)
 }
 
-class StudentFilterUpdateReq(implicit p: Parameters) extends BOPBundle {
-  val baseAddr = UInt(fullAddrBits.W)
-  val offsets = Vec(studentPoolSize, SInt(offsetWidth.W))
-  val valids = Vec(studentPoolSize, Bool())
-}
-
-class StudentFilterWriteCmd(implicit p: Parameters) extends BOPBundle {
-  val setIdxs = Vec(studentPoolSize, UInt(studentFilterEntryIdxBits.W))
-  val data = Vec(studentPoolSize, UInt(studentFilterEntryBits.W))
-  val valids = Vec(studentPoolSize, Bool())
-}
-
-class StudentFilterTable(name: String = "")(implicit p: Parameters) extends BOPModule {
-  require(studentHashMode == "bop_rr" ||
-    (studentHashMode == "pairs_low9" && studentFilterTableBits >= 1024),
-    s"$name studentHashMode must be bop_rr, or pairs_low9 with at least 1024 table bits")
-
-  private def hashBitPairs(addr: UInt, hi: Int, lo: Int, step: Int = 2): UInt = {
-    require(hi >= lo)
-    require(step > 0)
-    if (hi - lo + 1 <= step) {
-      addr(hi, lo)
-    } else {
-      val remain = (hi - lo + 1) % step
-      val xortmp = (lo to (hi - remain) by step).map(i => addr(i + step - 1, i)).reduce(_ ^ _)
-      if (remain == 0) {
-        xortmp
-      } else {
-        Cat(xortmp(step - 1, remain), xortmp(remain - 1, 0) ^ addr(hi, hi - remain + 1))
-      }
-    }
-  }
-
-  private def filterIndex(addr: UInt): UInt = {
-    val lineAddr = addr(fullAddrBits - 1, offsetBits)
-    studentHashMode match {
-      case "bop_rr" => (lineAddr ^ (lineAddr >> studentFilterIdxBits))(studentFilterIdxBits - 1, 0)
-      case "pairs_low9" =>
-        val rawLowBits = 9
-        val hashBits = studentFilterIdxBits - rawLowBits
-        val hashStartBit = 6
-        val foldedHigh = hashBitPairs(lineAddr, lineAddr.getWidth - 1, hashStartBit, hashBits)
-        Cat(foldedHigh, lineAddr(rawLowBits - 1, 0))
-    }
-  }
-
-  private def addOffset(addr: UInt, offset: SInt): UInt = {
-    val offsetBytes = signedExtend(offset.asUInt << offsetBits, fullAddrBits)
-    (addr + offsetBytes)(fullAddrBits - 1, 0)
-  }
-
-  val io = IO(new Bundle {
-    val queryReq = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
-    val queryResp = ValidIO(Vec(studentPoolSize, Bool()))
-    val updateReq = Flipped(ValidIO(new StudentFilterUpdateReq))
-    val clear = Input(Bool())
-  })
-
-  val tables = Seq.tabulate(studentPoolSize) { i =>
-    Module(new SRAMTemplate(
-      UInt(studentFilterEntryBits.W),
-      set = studentFilterTableEntries,
-      way = 1,
-      singlePort = true,
-      useBitmask = true,
-      hasMbist = cacheParams.hasMbist,
-      hasSramCtl = cacheParams.hasSramCtl
-    )).suggestName(s"table_$i")
-  }
-  val entryValids = RegInit(VecInit(Seq.fill(studentPoolSize)(0.U(studentFilterTableEntries.W))))
-
-  val s0_queryIdx = filterIndex(io.queryReq.bits)
-  val s0_queryEntryIdx = s0_queryIdx(studentFilterIdxBits - 1, studentFilterEntryOffsetBits)
-  val s0_queryBitIdx = s0_queryIdx(studentFilterEntryOffsetBits - 1, 0)
-  val s0_queryEntryValids = Wire(Vec(studentPoolSize, Bool()))
-  val s0_queryFire = io.queryReq.fire
-  for (i <- 0 until studentPoolSize) {
-    s0_queryEntryValids(i) := entryValids(i)(s0_queryEntryIdx)
-    tables(i).io.r.req.valid := s0_queryFire
-    tables(i).io.r.req.bits.apply(setIdx = s0_queryEntryIdx)
-  }
-
-  val s1_queryValid = RegNext(s0_queryFire, false.B)
-  val s1_queryBitIdx = RegEnable(s0_queryBitIdx, s0_queryFire)
-  val s1_queryEntryValids = RegEnable(s0_queryEntryValids, s0_queryFire)
-  io.queryResp.valid := s1_queryValid
-  for (i <- 0 until studentPoolSize) {
-    io.queryResp.bits(i) := s1_queryEntryValids(i) && tables(i).io.r.resp.data(0)(s1_queryBitIdx)
-  }
-
-  val s0_updateEnable = io.updateReq.valid && !io.clear
-  val s0_predictedAddrs = Wire(Vec(studentPoolSize, UInt(fullAddrBits.W)))
-  for (i <- 0 until studentPoolSize) {
-    s0_predictedAddrs(i) := addOffset(io.updateReq.bits.baseAddr, io.updateReq.bits.offsets(i))
-  }
-
-  val s1_updateEnable = RegNext(s0_updateEnable, false.B)
-  val s1_basePPN = RegEnable(getPPN(io.updateReq.bits.baseAddr), s0_updateEnable)
-  val s1_predictedAddrs = RegEnable(s0_predictedAddrs, s0_updateEnable)
-  val s1_poolValids = RegEnable(io.updateReq.bits.valids, s0_updateEnable)
-  val s1_writeCmd = Wire(new StudentFilterWriteCmd)
-  for (i <- 0 until studentPoolSize) {
-    val predictedAddr = s1_predictedAddrs(i)
-    val samePage = getPPN(predictedAddr) === s1_basePPN
-    val writeIdx = filterIndex(predictedAddr)
-    val writeBitIdx = writeIdx(studentFilterEntryOffsetBits - 1, 0)
-    s1_writeCmd.setIdxs(i) := writeIdx(studentFilterIdxBits - 1, studentFilterEntryOffsetBits)
-    s1_writeCmd.data(i) := UIntToOH(writeBitIdx, studentFilterEntryBits)
-    s1_writeCmd.valids(i) := s1_poolValids(i) && (crossPage.B || samePage)
-  }
-
-  val s1_writeEnable = s1_updateEnable && !io.clear
-  val s2_writeEnable = RegNext(s1_writeEnable, false.B)
-  val s2_writeCmd = RegEnable(s1_writeCmd, s1_writeEnable)
-  for (i <- 0 until studentPoolSize) {
-    val entryValid = entryValids(i)(s2_writeCmd.setIdxs(i))
-    val bitMask = Mux(entryValid, s2_writeCmd.data(i), Fill(studentFilterEntryBits, true.B))
-    tables(i).io.w.req.valid := !io.clear && s2_writeEnable && s2_writeCmd.valids(i)
-    tables(i).io.w.req.bits.apply(
-      data = s2_writeCmd.data(i),
-      setIdx = s2_writeCmd.setIdxs(i),
-      waymask = 1.U,
-      bitmask = bitMask
-    )
-    when(tables(i).io.w.req.fire) {
-      entryValids(i) := entryValids(i).bitSet(s2_writeCmd.setIdxs(i), true.B)
-    }
-    assert(!(tables(i).io.r.req.valid && tables(i).io.w.req.valid),
-      s"$name table $i cannot read and write in the same cycle")
-  }
-
-  io.queryReq.ready := !io.clear && !s2_writeEnable
-
-  when(io.clear) {
-    entryValids.foreach(_ := 0.U)
-  }
-}
-
 class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends BOPModule {
   require(studentCovThreshold >= 0 && studentCovThreshold <= 5, s"$name studentCovThreshold must be in [0, 5]")
 
   val io = IO(new Bundle {
-    val train = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
-    val delayOut = Flipped(ValidIO(UInt(fullAddrBits.W)))
+    val query = Input(Bool())
+    val ready = Output(Bool())
+    val hits = Input(UInt(studentPoolSize.W))
+    val offsets = Output(Vec(studentPoolSize, SInt(offsetWidth.W)))
+    val valids = Output(UInt(studentPoolSize.W))
     val teacherPhaseEnd = Input(Bool())
     val teacherBestOffset = Input(UInt(offsetWidth.W))
     val teacherIssueEnable = Input(Bool())
@@ -616,7 +283,6 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   }
 
   val pool = RegInit(VecInit(Seq.fill(studentPoolSize)(0.U.asTypeOf(new StudentPoolEntry))))
-  val filterTable = Module(new StudentFilterTable(name))
   val selectedOffset = RegInit(1.S(offsetWidth.W))
   val selectedValid = RegInit(false.B)
   val selectedEnable = RegInit(false.B)
@@ -633,27 +299,11 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
 
   val s_training :: s_phaseEnd :: Nil = Enum(2)
   val state = RegInit(s_training)
-  filterTable.io.clear := io.teacherPhaseEnd || state === s_phaseEnd
-
-  // Query one 64-bit entry from every per-offset filter table.
-  val s0_queryEnable = state === s_training && !io.teacherPhaseEnd
-  filterTable.io.queryReq.valid := io.train.valid && s0_queryEnable
-  filterTable.io.queryReq.bits := io.train.bits
-  val s0_queryReady = s0_queryEnable && filterTable.io.queryReq.ready
-  val s0_queryFire = filterTable.io.queryReq.fire
-  val s1_queryValid = filterTable.io.queryResp.valid
-  val s1_hitMask = filterTable.io.queryResp.bits
-
-  // Generate filter-table writes for pool offsets
-  val s0_writeAddr = if (useDelayOut) io.delayOut.bits else io.train.bits
-  val s0_writeSourceValid = if (useDelayOut) io.delayOut.valid else s0_queryFire
-  val s0_writeEnable = s0_writeSourceValid && state === s_training && !io.teacherPhaseEnd
-  filterTable.io.updateReq.valid := s0_writeEnable
-  filterTable.io.updateReq.bits.baseAddr := s0_writeAddr
-  for (i <- 0 until studentPoolSize) {
-    filterTable.io.updateReq.bits.offsets(i) := pool(i).offset
-    filterTable.io.updateReq.bits.valids(i) := pool(i).valid
-  }
+  io.ready := state === s_training && !io.teacherPhaseEnd
+  io.offsets := VecInit(pool.map(_.offset))
+  io.valids := VecInit(pool.map(_.valid)).asUInt
+  val s1_queryValid = RegNext(io.query, false.B)
+  val s1_hitMask = io.hits
 
   val selectInputs = (0 until studentPoolSize).map { i =>
     val in = Wire(Valid(UInt(studentPoolIdxBits.W)))
@@ -661,11 +311,37 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
     in.bits := i.U
     in
   }
-  val bestIdx = SelectByFn(selectInputs, pool.toSeq, isBetter, Some("bestSelect"), pipe = true)
-  val worstIdx = SelectByFn(selectInputs, pool.toSeq, isWorse, Some("worstSelect"), pipe = true)
+  // The last response has updated the counters when phaseEnd is asserted.
+  val bestIdx = SelectByFn(selectInputs, pool.toSeq, isBetter, Some("bestSelect"))
+  val worstIdx = SelectByFn(selectInputs, pool.toSeq, isWorse, Some("worstSelect"))
+  val victimIdx = SelectByFn(selectInputs, pool.toSeq, isVictim, Some("victimSelect"))
+  // Count the runner-up's extra coverage on the same training events as the winner.
+  val runnerInputs = selectInputs.zipWithIndex.map { case (in, i) =>
+    val item = WireInit(in)
+    item.valid := in.valid && bestIdx.bits =/= i.U
+    item
+  }
+  val runner = SelectByFn(runnerInputs, pool.toSeq, isBetter, Some("runnerSelect"))
+  val overlap = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(studentPhaseTrainBits.W))))
+  for (i <- pool.indices) {
+    overlap(i)(i) := pool(i).curPhaseCov
+    for (j <- 0 until i) {
+      val both = RegInit(0.U(studentPhaseTrainBits.W))
+      when(io.teacherPhaseEnd) {
+        both := 0.U
+      }.elsewhen(s1_queryValid && s1_hitMask(i) && s1_hitMask(j)) {
+        both := both + 1.U
+      }
+      overlap(i)(j) := both
+      overlap(j)(i) := both
+    }
+  }
+  val extra = pool(runner.bits).curPhaseCov - overlap(bestIdx.bits)(runner.bits)
+  XSPerfAccumulate("student_second_phases", io.teacherPhaseEnd && runner.valid)
+  XSPerfAccumulate("student_second_extra", Mux(io.teacherPhaseEnd && runner.valid, extra, 0.U))
+  XSPerfAccumulate("student_top_coverage", Mux(io.teacherPhaseEnd && bestIdx.valid, pool(bestIdx.bits).curPhaseCov, 0.U))
+  emitOffsetDistCounters("student_second_offset", pool(runner.bits).offset, io.teacherPhaseEnd && runner.valid)
 
-  // Compute teacher match and phase-end injection inputs
-  val victimIdx = SelectByFn(selectInputs, pool.toSeq, isVictim, Some("victimSelect"), pipe = true)
   val matchVec = VecInit(pool.map { t =>
     t.valid && io.teacherIssueEnable && (io.teacherBestOffset.asSInt === t.offset)
   }).asUInt
@@ -749,12 +425,19 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
     state := s_training
   }
 
-  io.train.ready := s0_queryReady
   io.selectedOffset := selectedOffset.asUInt
   io.selectedValid := selectedValid
   io.selectedEnable := selectedEnable
 
   XSPerfAccumulate("student_phase_end", state === s_phaseEnd)
+  XSPerfAccumulate("student_injected", state === s_phaseEnd && endIssueEn && !endHasMatch)
+  XSPerfAccumulate("student_teacher_retained", state === s_phaseEnd && endIssueEn && endHasMatch)
+  for (off <- offsetList) {
+    val suffix = if (off < 0) s"neg_${-off}" else s"pos_$off"
+    val lanes = VecInit(pool.map(t => t.valid && t.offset === off.S(offsetWidth.W))).asUInt
+    XSPerfAccumulate(s"student_trials_$suffix", s1_queryValid && lanes.orR)
+    XSPerfAccumulate(s"student_hit_$suffix", s1_queryValid && (s1_hitMask & lanes).orR)
+  }
   XSPerfAccumulate("student_fallback", state === s_phaseEnd && !endSelectedEnable)
   val studentMetricEnable = state === s_phaseEnd && endSelectedValid
   emitOffsetDistCounters("student_best_offset", endSelectedOffset, studentMetricEnable)
@@ -841,7 +524,6 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   // if full then drop new req, so there is no need to use s1_evicted_oh & replacement
   val valids = Seq.fill(REQ_FILTER_SIZE)(RegInit(false.B))
   val entries = Seq.fill(REQ_FILTER_SIZE)(Reg(new BopReqBufferEntry))
-  //val replacement = ReplacementPolicy.fromString("plru", REQ_FILTER_SIZE)
   val tlb_req_arb = Module(new TwoLevelRRArbiter(new L2TlbReq, REQ_FILTER_SIZE))
   val pf_req_arb = Module(new TwoLevelRRArbiter(new PrefetchReq, REQ_FILTER_SIZE))
   ArbPerf(tlb_req_arb, "bop_tlb_req_arb")
@@ -1093,12 +775,16 @@ class DelayQueue(name: String = "")(implicit p: Parameters) extends  BOPModule{
   XSPerfAccumulate("full", full)
   XSPerfAccumulate("empty", empty)
   XSPerfAccumulate("entryNumber", PopCount(valids.asUInt))
+  XSPerfAccumulate("enqueued", io.in.valid && !full)
+  XSPerfAccumulate("dropped", io.in.valid && full)
+  XSPerfAccumulate("dequeued", io.out.fire)
+  XSPerfAccumulate("write_blocked", io.out.valid && !io.out.ready)
   XSPerfAccumulate("inNumber", io.in.valid)
   XSPerfAccumulate("outNumber", io.out.valid)
 
 }
 
-class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
+class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle() {
     val enable = Input(Bool())
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
@@ -1114,11 +800,10 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val enable = io.enable && cstEnable.orR
 
   val delayQueue = Module(new DelayQueue("vbop"))
-  val rrTable = Module(new RecentRequestTable("vbop"))
-  val scoreTable = Module(new OffsetScoreTable("vbop"))
+  val scoreTable = Module(new OneBopTeacher)
   val reqFilter = Module(new PrefetchReqBuffer)
-  val student = if (enableStudentCover) Some(Module(new StudentCoverageLearner("vbop"))) else None
-  val studentTrainReady = student.map(_.io.train.ready).getOrElse(true.B)
+  val student = Module(new StudentCoverageLearner("vbop"))
+  val studentTrainReady = student.io.ready
 
   val s1_req_valid = RegInit(false.B)
   val s0_ready, s1_ready = WireInit(false.B)
@@ -1129,8 +814,8 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val phaseEnd = scoreTable.io.phaseEndPulse
   val teacherOffset = scoreTable.io.prefetchOffset
   val teacherDisable = scoreTable.io.prefetchDisable
-  val studentSelectedOffset = student.map(_.io.selectedOffset).getOrElse(teacherOffset)
-  val studentSelectedEnable = student.map(_.io.selectedEnable).getOrElse(false.B)
+  val studentSelectedOffset = student.io.selectedOffset
+  val studentSelectedEnable = student.io.selectedEnable
   val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset, teacherOffset)
   val issueGate = if (issueGateEnable) issueConf(phaseEnd, teacherDisable) else true.B
   val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate
@@ -1141,22 +826,46 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val s0_newPaddr = io.train.bits.addr + signedExtend((issueOffset << offsetBits), fullAddressBits)
   val s0_crossPage = getPPN(s0_newFullAddr) =/= getPPN(s0_oldFullAddr) // unequal tags
 
-  rrTable.io.r <> scoreTable.io.test
-  rrTable.io.w <> delayQueue.io.out
+  // All lookups use the same accepted VA. Queries have priority over delay writes.
   delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
-  delayQueue.io.in.valid := io.train.valid && studentTrainReady && scoreTable.io.req.ready && s1_ready
+  delayQueue.io.in.valid := s0_fire
   delayQueue.io.in.bits := s0_oldFullAddrNoOff
-  scoreTable.io.req.valid := io.train.valid && delayQueue.io.in.ready && studentTrainReady && s1_ready
-  scoreTable.io.req.bits := s0_oldFullAddr
-  student.foreach { learner =>
-    learner.io.train.valid := io.train.valid && delayQueue.io.in.ready && scoreTable.io.req.ready && s1_ready
-    learner.io.train.bits := s0_oldFullAddr
-    learner.io.delayOut.valid := delayQueue.io.out.fire
-    learner.io.delayOut.bits := delayQueue.io.out.bits
-    learner.io.teacherPhaseEnd := scoreTable.io.phaseEndPulse
-    learner.io.teacherBestOffset := scoreTable.io.phaseBestOffsetCommitted
-    learner.io.teacherIssueEnable := scoreTable.io.phaseIssueEnable
+  delayQueue.io.out.ready := !s0_fire
+  scoreTable.io.query := s0_fire
+  student.io.query := s0_fire
+  student.io.teacherPhaseEnd := phaseEnd
+  student.io.teacherBestOffset := scoreTable.io.phaseBestOffsetCommitted
+  student.io.teacherIssueEnable := scoreTable.io.phaseIssueEnable
+
+  val bitmap = Module(new OneBopBitmap)
+  bitmap.clock := clock
+  bitmap.hart := cacheParams.hartId.U
+  bitmap.clear := reset.asBool
+  bitmap.phase := phaseEnd
+  bitmap.write := delayQueue.io.out.fire
+  bitmap.line := delayQueue.io.out.bits >> offsetBits
+  bitmap.valid := Mux(s0_fire, Cat(student.io.valids, 3.U(2.W)), 0.U)
+  val offsets = scoreTable.io.offsets.toSeq ++ student.io.offsets.toSeq
+  for ((offset, i) <- offsets.zipWithIndex) {
+    bitmap.lookup(i) := s0_oldFullAddrNoOff - signedExtend(offset.asUInt, noOffsetAddrBits)
   }
+  assert(!(delayQueue.io.out.fire && s0_fire))
+  val response = RegNext(bitmap.result)
+  scoreTable.io.hits := response(1, 0)
+  student.io.hits := response(9, 2)
+  val readResp = RegNext(s0_fire, false.B)
+  val writeResp = RegNext(delayQueue.io.out.fire, false.B)
+  XSPerfAccumulate("bitmap_read", readResp)
+  XSPerfAccumulate("bitmap_write", writeResp)
+  XSPerfAccumulate("bitmap_evicted_page", writeResp && response(31))
+  XSPerfAccumulate("bitmap_bank_conflict", readResp && response(30))
+  XSPerfAccumulate("bitmap_write_conflict", s0_fire && delayQueue.io.out.valid)
+  XSPerfAccumulate("bitmap_teacher_replaced", Mux(readResp, PopCount(response(21, 20)), 0.U))
+  XSPerfAccumulate("bitmap_student_replaced", Mux(readResp, PopCount(response(29, 22)), 0.U))
+  XSPerfAccumulate("bitmap_teacher_old_hit", Mux(readResp, PopCount(response(11, 10)), 0.U))
+  XSPerfAccumulate("bitmap_student_old_hit", Mux(readResp, PopCount(response(19, 12)), 0.U))
+  XSPerfAccumulate("bitmap_student_hits", Mux(readResp, PopCount(response(9, 2)), 0.U))
+  XSPerfAccumulate("bitmap_student_trials", Mux(s0_fire, PopCount(student.io.valids), 0.U))
 
   /* s1 get or send req */
   val s1_needT = RegEnable(io.train.bits.needT, s0_fire)
@@ -1166,7 +875,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val s1_issueOffset = RegEnable(issueOffset.asSInt, s0_fire)
   val s1_samePagePaddrValid = RegEnable(!s0_crossPage, s0_fire)
 
-  s0_ready := delayQueue.io.in.ready && scoreTable.io.req.ready && studentTrainReady && s1_ready
+  s0_ready := delayQueue.io.in.ready && scoreTable.io.ready && studentTrainReady && s1_ready
   s1_ready := reqFilter.io.in_req.ready || !s1_req_valid
 
   when(s0_fire) {
@@ -1196,116 +905,12 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqFilter.io.out_issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
   XSPerfAccumulate("bop_resp", io.resp.fire)
-  XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.req.ready)
+  XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.ready)
   XSPerfAccumulate("bop_train_stall_for_stu_not_ready", io.train.valid && !studentTrainReady)
   XSPerfAccumulate("bop_train_stall_for_tlb_not_ready", io.train.valid && !io.tlb_req.req.ready)
-  XSPerfAccumulate("bop_drop_for_external_disable", scoreTable.io.req.fire && !enable)
-  XSPerfAccumulate("bop_drop_for_auto_disable", scoreTable.io.req.fire && enable && !issueEnable)
+  XSPerfAccumulate("bop_drop_for_external_disable", s0_fire && !enable)
+  XSPerfAccumulate("bop_drop_for_auto_disable", s0_fire && enable && !issueEnable)
   XSPerfAccumulate("bop_phase_auto_disable", phaseEnd && !issueEnable)
-  XSPerfAccumulate("bop_student_takeover", scoreTable.io.req.fire && studentSelectedEnable)
-  XSPerfAccumulate("bop_l2_feedback_control_drop", enable && s1_req_valid && io.fdbkDegree === 0.U)
-}
-
-class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
-  val io = IO(new Bundle() {
-    val enable = Input(Bool())
-    val pfCtrlOfDelayLatency = Input(UInt(10.W))
-    val fdbkDegree = Input(UInt(degreeBits.W))
-    val train = Flipped(DecoupledIO(new PrefetchTrain))
-    val req = DecoupledIO(new PrefetchReq)
-    val resp = Flipped(DecoupledIO(new PrefetchResp))
-  })
-
-  // 0 / 1: whether to enable
-  private val cstEnable = Constantin.createRecord("pbop_enable"+cacheParams.hartId.toString, initValue = 1)
-  val enable = io.enable && cstEnable.orR
-
-  val delayQueue = Module(new DelayQueue("pbop"))
-  val rrTable = Module(new RecentRequestTable("pbop"))
-  val scoreTable = Module(new OffsetScoreTable("pbop"))
-  val student = if (enableStudentCover) Some(Module(new StudentCoverageLearner("pbop"))) else None
-  val studentTrainReady = student.map(_.io.train.ready).getOrElse(true.B)
-
-  val s1_req_valid = RegInit(false.B)
-  val s0_ready, s1_ready = WireInit(false.B)
-  val s0_fire = s0_ready && io.train.valid
-  val s1_fire = s1_ready && s1_req_valid
-
-  /* s0 train */
-  val phaseEnd = scoreTable.io.phaseEndPulse
-  val teacherOffset = scoreTable.io.prefetchOffset
-  val teacherDisable = scoreTable.io.prefetchDisable
-  val studentSelectedOffset = student.map(_.io.selectedOffset).getOrElse(teacherOffset)
-  val studentSelectedEnable = student.map(_.io.selectedEnable).getOrElse(false.B)
-  val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset, teacherOffset)
-  val issueGate = if (issueGateEnable) issueConf(phaseEnd, teacherDisable) else true.B
-  val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate
-  val s0_oldAddr = io.train.bits.addr
-  val s0_oldAddrNoOff = s0_oldAddr(s0_oldAddr.getWidth-1, offsetBits)
-  val s0_newAddr = s0_oldAddr + signedExtend((issueOffset << offsetBits), fullAddressBits)
-  val s0_crossPage = getPPN(s0_newAddr) =/= getPPN(s0_oldAddr) // unequal tags
-
-  rrTable.io.r <> scoreTable.io.test
-  rrTable.io.w <> delayQueue.io.out
-  delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
-  delayQueue.io.in.valid := io.train.valid && scoreTable.io.req.ready && studentTrainReady && s1_ready
-  delayQueue.io.in.bits := s0_oldAddrNoOff
-  scoreTable.io.req.valid := io.train.valid && delayQueue.io.in.ready && studentTrainReady && s1_ready
-  scoreTable.io.req.bits := s0_oldAddr
-  student.foreach { learner =>
-    learner.io.train.valid := io.train.valid && delayQueue.io.in.ready && scoreTable.io.req.ready && s1_ready
-    learner.io.train.bits := s0_oldAddr
-    learner.io.delayOut.valid := delayQueue.io.out.fire
-    learner.io.delayOut.bits := delayQueue.io.out.bits
-    learner.io.teacherPhaseEnd := scoreTable.io.phaseEndPulse
-    learner.io.teacherBestOffset := scoreTable.io.phaseBestOffsetCommitted
-    learner.io.teacherIssueEnable := scoreTable.io.phaseIssueEnable
-  }
-
-  /* s1 send req */
-  class PBestOffsetReq extends Bundle {
-    val req = new PrefetchReq
-    val issueOffset = SInt(offsetWidth.W)
-  }
-  val s1_req = Reg(new PrefetchReq)
-  val s1_issueOffset = RegInit(0.S(offsetWidth.W))
-  // Flow through while empty, but do not propagate downstream ready back to s1.
-  val reqSkidBuffer = Module(new Queue(new PBestOffsetReq, entries = 1, pipe = false, flow = true))
-
-  s0_ready := delayQueue.io.in.ready && scoreTable.io.req.ready && studentTrainReady && s1_ready
-  s1_ready := reqSkidBuffer.io.enq.ready || !s1_req_valid
-
-  when(s0_fire) {
-    s1_req.tag := parseFullAddress(s0_newAddr)._1
-    s1_req.set := parseFullAddress(s0_newAddr)._2
-    s1_req.needT := io.train.bits.needT
-    s1_req.source := io.train.bits.source
-    s1_issueOffset := issueOffset.asSInt
-    s1_req_valid := enable && !s0_crossPage && issueEnable // stop prefetch when prefetch req crosses pages
-  }.elsewhen(s1_fire) {
-    s1_req_valid := false.B
-  }
-
-  reqSkidBuffer.io.enq.valid := s1_req_valid
-  reqSkidBuffer.io.enq.bits.req := s1_req
-  reqSkidBuffer.io.enq.bits.req.pfSource := MemReqSource.Prefetch2L2PBOP.id.U
-  reqSkidBuffer.io.enq.bits.issueOffset := s1_issueOffset
-  io.req.valid := enable && reqSkidBuffer.io.deq.valid && io.fdbkDegree > 0.U
-  io.req.bits := reqSkidBuffer.io.deq.bits.req
-  reqSkidBuffer.io.deq.ready := io.req.ready
-  io.train.ready := s0_ready
-  io.resp.ready := true.B
-
-  XSPerfAccumulate("bop_req", io.req.fire)
-  emitOffsetDistCounters("prefetch_sent_issue_offset", reqSkidBuffer.io.deq.bits.issueOffset, io.req.fire)
-  XSPerfAccumulate("bop_train", io.train.fire)
-  XSPerfAccumulate("bop_resp", io.resp.fire)
-  XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.req.ready)
-  XSPerfAccumulate("bop_train_stall_for_stu_not_ready", io.train.valid && !studentTrainReady)
-  XSPerfAccumulate("bop_drop_for_cross_page", scoreTable.io.req.fire && s0_crossPage)
-  XSPerfAccumulate("bop_drop_for_external_disable", scoreTable.io.req.fire && !enable)
-  XSPerfAccumulate("bop_drop_for_auto_disable", scoreTable.io.req.fire && enable && !issueEnable)
-  XSPerfAccumulate("bop_phase_auto_disable", phaseEnd && !issueEnable)
-  XSPerfAccumulate("bop_student_takeover", scoreTable.io.req.fire && studentSelectedEnable)
+  XSPerfAccumulate("bop_student_takeover", s0_fire && studentSelectedEnable)
   XSPerfAccumulate("bop_l2_feedback_control_drop", enable && s1_req_valid && io.fdbkDegree === 0.U)
 }
