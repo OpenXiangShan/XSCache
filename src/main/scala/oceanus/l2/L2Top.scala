@@ -937,4 +937,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   pCreditPool.io.mshrGrant.zip(slices.map(_.io.fromPCreditPool)).foreach { case (sources, sinks) => {
     sinks.zip(sources).foreach { case (sink, source) => sink := source }
   }}
+  if (L2PrefetchObservation.enabled && paramL2.prefetchBufferEntries == 0) {
+    L2CoordObservation(this)
+  }
 }
