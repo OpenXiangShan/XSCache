@@ -245,6 +245,7 @@ object L2Directory {
     // Set of the following cycle's registered hit candidate, if any.
     val REPL_LOCK_SET_EARLY = UInt(setBits.W)
     val REPL_LOCK_WAY = UInt(wayBits.W)
+    val REPL_LOCK_S4_OH = UInt(paramL2.ways.W) // Candidate-qualified S4 exclusion only
     val REPL_LOCK_RELEASE = Bool()
   }
 
@@ -715,8 +716,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // A simultaneous ReplLock always wins its way against the engine victim read. Other existing
   // owners keep their earlier reservation and divert a later ReplLock to prefill.
   val rawLockSetMatchS4 = VecInit(io.toDir.map { req =>
-    // Only set equality is staged. The simultaneous reservation still
-    // uses this cycle's candidate and way, including diverted conflicts.
+    // Match the staged set and the independent way copy only when the
+    // live deferred decision requests a reservation (even if diverted).
+    when (req.ReplLockCandidate) {
+      assert(req.REPL_LOCK_S4_OH === UIntToOH(req.REPL_LOCK_WAY, ways), "Stale S4 hit way")
+    }
     val matches = RegNext(req.REPL_LOCK_SET_EARLY === s3_set)
     when (s4_isRepl && req.ReplLockCandidate) {
       assert(matches === (requestSet(req) === s4_set), "Stale simultaneous hit set")
@@ -725,7 +729,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   })
   val replLockMask_s4 = VecInit((0 until ways).map { w =>
     VecInit(io.toDir.indices.map { i =>
-      rawLockSetMatchS4(i) && io.toDir(i).REPL_LOCK_WAY === w.U
+      rawLockSetMatchS4(i) && io.toDir(i).REPL_LOCK_S4_OH(w)
     }).asUInt.orR
   }).asUInt
 
