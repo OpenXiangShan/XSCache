@@ -615,8 +615,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
 
   val invalidVec = VecInit(dirData_s4.map(_.meta.state === L2Directory.MetaState.I))
   val hasInvalid = invalidVec.asUInt.orR
-  val invalidWay = PriorityEncoder(invalidVec)
-  val chosenWay  = Mux(hasInvalid, invalidWay, replWay)
+  val preferredOH = Mux(hasInvalid, L2Common.parallelFirstOne(invalidVec.asUInt)._1,
+    UIntToOH(replWay, ways))
 
   val currentSetMatchS4 = VecInit(lockTable.indices.map { i =>
     lockTable(i).valid && !refillThisEntryVec(i) && lockTable(i).set === s4_set
@@ -704,11 +704,16 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     probe.hitReservations := replLockMask_s4
     probe.eligible := victimMask_s4
   }
-  val victimWay  = Mux(victimMask_s4(chosenWay), chosenWay, PriorityEncoder(victimMask_s4))
+  // Resolve and forward a one-hot victim directly. Keep the original
+  // invalid-first preference and fall back to the first eligible way.
+  val preferredFree = preferredOH & victimMask_s4
+  val fallbackOH = L2Common.parallelFirstOne(victimMask_s4)._1
+  val victimOH = Mux(preferredFree.orR, preferredFree, fallbackOH)
+  val victimWay = OHToUInt(victimOH)
   val replRetry = s4_isRepl && !victimMask_s4.orR
 
   val way_s4   = Mux(s4_isRepl, victimWay, Mux(hit_s4, hitWay, 0.U))
-  val entry_s4 = dirData_s4(way_s4)
+  val entry_s4 = Mux1H(Mux(s4_isRepl, victimOH, hitVec.asUInt), dirData_s4)
   val metaValid = (s4_isDirRd && hit_s4) || (s4_isRepl && !replRetry)
 
   // An Invalid entry must never carry client presence: (I, clients!=0) means a live client
@@ -725,7 +730,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   out.valid := s4_isRepl
   out.bits.tracker := s4_tshr
   out.bits.retry := replRetry
-  out.bits.wayOH := Mux(replRetry, 0.U, UIntToOH(victimWay, ways))
+  out.bits.wayOH := victimOH
   out.bits.hasInvalid := hasInvalid
   out.bits.trainPsel := !hit_s4
   out.bits.tag := entry_s4.tag

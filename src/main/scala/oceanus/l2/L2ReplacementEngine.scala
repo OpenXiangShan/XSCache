@@ -348,7 +348,24 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   when (response.valid) { assert(io.ready, "No Directory return before memory initialization") }
   val commit = response.bits
   val owner = UIntToOH(commit.tracker, n) & Fill(n, response.fire)
-  val base = Mux1H(owner, row)
+  // S3 selects the next owner's full row. If S4 publishes its immediate
+  // predecessor on this edge the bypass below also captures that new row.
+  val s3 = io.replDirectoryS3
+  val s3Base = row(s3.bits)
+  val olderAtS3 = predecessors(s3.bits) & mask(pending)
+  val direct = (olderAtS3 & owner).orR
+  val nextBase = Wire(UInt((3*ways).W))
+  val base = if (config.enableSameSetLateForward) {
+    val staged = RegNext(nextBase)
+    val expected = RegNext(s3.bits)
+    val expectedValid = RegNext(s3.valid, false.B)
+    when (response.fire) {
+      assert(expectedValid && expected === commit.tracker,
+        "S4 does not follow the same S3 owner")
+      assert(staged === Mux1H(owner, row), "S3 captured stale row for S4")
+    }
+    staged
+  } else Mux1H(owner, row)
   val set = Mux1H(owner, uop.map(_.set))
   val prefetch = (owner & mask(uop.map(_.prefetch))).orR
   val rrpv = lanes.map(i => base(2*i+1,2*i))
@@ -417,11 +434,21 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     when (w_response(i)) { assert(!pending(i) && uop(i).ReplRd) }
     when (s_update_done(i)) { assert(!active(i) && uop(i).DirRel) }
   }
-  val s3 = io.replDirectoryS3
-  val olderAtS3 = predecessors(s3.bits) & mask(pending)
-  val direct = (olderAtS3 & owner).orR
-  io.replDirectoryS3Candidate := candidate(Mux(direct, committed, row(s3.bits)))
+  nextBase := Mux(direct, committed, s3Base)
+  // A late committed way must not feed an age add followed by ranking.
+  // Compute the exact row for each possible committed way in parallel,
+  // including wrapped two-bit aging of all other ways. Retry keeps the base.
+  val alternatives = lanes.map { v =>
+    val hypothetical = VecInit(lanes.map { i =>
+      if (i == v) Cat(false.B, prefetch)
+      else Mux(commit.hasInvalid, rrpv(i), rrpv(i) + ~rrpv(v))
+    }).asUInt
+    candidate(hypothetical)
+  }
+  val late = Mux1H(commit.wayOH, alternatives)
+  io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, candidate(s3Base))
   when (s3.valid) {
+    assert(io.replDirectoryS3Candidate === candidate(nextBase), "Parallel refinement mismatch")
     assert(mask(pending)(s3.bits) && mask(w_dir_rd)(s3.bits) && mask(haveBase)(s3.bits), "S3 has no candidate owner")
     assert(!(olderAtS3 & ~owner).orR,
       "Directory S3 candidate was not resolved by its older same-set response")
