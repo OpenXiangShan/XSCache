@@ -73,12 +73,14 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     // earlier eligible lane exists in its own or the preceding interval.
     def prefix(bits: UInt) = mask((0 until request.getWidth).map(i =>
       if (i == 0) false.B else bits(i-1,0).orR))
-    val ahead = prefix(request & upper)
+    val high = request & upper
+    val ahead = prefix(high)
     val wrapped = prefix(request)
-    val hit = (request & upper).orR
-    val blocked = ahead | (~upper & (wrapped | Fill(request.getWidth,hit)))
-    when (request.orR && advance) { upper := Mux(hit, ahead, wrapped) }
-    request & ~blocked
+    val wrap = !high.orR
+    when (request.orR && advance) { upper := ahead | (wrapped & Fill(n, wrap)) }
+    // Compute the first request in both intervals independently. Only the
+    // fallback term depends on whether the whole upper interval was empty.
+    (high & ~ahead) | (request & ~wrapped & Fill(n, wrap))
   }
   private def candidate(row: UInt): UInt = {
     val r = lanes.map(i => row(2*i+1,2*i))
@@ -111,7 +113,11 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val activeNext = Wire(UInt(n.W))
   val active = trackerBits(activeNext)
   assert(!((mask(pending) | mask(s_write)) & ~active).orR)
-  val busy = active | mask(w_response) | mask(s_update_done)
+  // The arbiter consumes a private registered busy view. Keep abort, write
+  // completion and response lifetime explicit and check the view every cycle.
+  val busyNext = Wire(UInt(n.W))
+  val busy = trackerBits(busyNext)
+  assert(busy === (active | mask(w_response) | mask(s_update_done)))
 
   // Direct requests reserve their own free slot immediately. Fair admission chooses
   // one normal hint among eligible targets, alternating classes under contention.
@@ -124,8 +130,9 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val reads = mask(io.dirRd.map(_.valid)) & eligible
   val releases = mask(io.dirRel.map(_.valid)) & eligible
   val doRelease = releases.orR && (!reads.orR || preferRelease)
-  val normalSel = Mux(doRelease, choose(releases, io.ready && doRelease),
-    choose(reads, io.ready && !doRelease)) & Fill(n, io.ready)
+  val readSel = choose(reads, io.ready && !doRelease) & Fill(n, io.ready && !doRelease)
+  val relSel = choose(releases, io.ready && doRelease) & Fill(n, io.ready && doRelease)
+  val normalSel = readSel | relSel
   when (io.ready && (reads.orR || releases.orR)) { preferRelease := !doRelease }
   val normals = normalSel & available
   val alloc = normals | replacements
@@ -136,8 +143,8 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val req = io.replRd(i)
     req.ready := io.ready
     io.replRdRetry(i) := req.fire && busy(i)
-    io.dirRd(i).ready := normalSel(i) && !doRelease
-    io.dirRel(i).ready := normalSel(i) && doRelease
+    io.dirRd(i).ready := readSel(i)
+    io.dirRel(i).ready := relSel(i)
     io.dirRdUpdateFire(i) := config.enableUpdateDirectFire.B && io.dirRd(i).fire
     io.dirRelUpdateFire(i) := config.enableUpdateDirectFire.B && io.dirRel(i).fire
     val hint = Mux(doRelease, io.dirRel(i).bits, io.dirRd(i).bits)
@@ -169,6 +176,9 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   // younger(i)(j) means i must follow j. A held external response alone is
   // outside the ordering domain. The column is invalid before j can be reused.
   val younger = ids.map(i => trackerReg(i, 0.U(n.W)))
+  // One common population snapshot replaces 32 identical copies captured
+  // under the late admission enables. Narrow on the existing query cycle.
+  val priorActive = RegNext(active, 0.U(n.W))
   val justAccepted = RegNext(alloc, 0.U(n.W))
   val admittedHints = RegNext(normals, 0.U(n.W))
   val predecessors = Wire(Vec(n, UInt(n.W)))
@@ -180,12 +190,11 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val simultaneous = Mux(admittedHints(i), 0.U(n.W), peers)
     val same = mask(ids.map(j => uop(i).set === uop(j).set))
     val keep = younger(i) & active
-    younger(i) := Mux(alloc(i), active,
-      Mux(justAccepted(i), (keep | simultaneous) & same, keep))
+    younger(i) := Mux(justAccepted(i), ((priorActive & active) | simultaneous) & same, keep)
     predecessors(i) := keep & Fill(n,!justAccepted(i))
     when (active(i)) {
       assert(!predecessors(i)(i))
-      assert(!(predecessors(i) & mask(ids.map(j => younger(j)(i)))).orR,
+      assert(!(predecessors(i) & mask(ids.map(j => Mux(justAccepted(j), priorActive(i), younger(j)(i))))).orR,
         "Two live generations form a dependency cycle")
     }
   }
@@ -276,7 +285,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     }
     // The first compare cycle precedes the narrowed age row. Do not
     // forward a physical write if a later older write is still in flight.
-    val ahead = Mux(justAccepted(i), younger(i) & mask(uop.map(_.set === uop(i).set)), predecessors(i))
+    val ahead = Mux(justAccepted(i), priorActive & mask(uop.map(_.set === uop(i).set)), predecessors(i))
     val latest = !(ahead & mask(s_write)).orR
     val fromRead = banks.map(b => returns(b).orR && readSets(b) === uop(i).set)
     val fromWrite = banks.map(b => (ahead & committing(b)).orR && latest)
@@ -306,8 +315,9 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   // Candidate work may overlap Directory initialization. Keep the head
   // reserved and invisible to S1 until the independent tag/meta sweep ends.
   io.replDirectoryRead.bits := dirQueue.io.deq.bits
-  io.replDirectoryRead.valid := dirQueue.io.deq.valid && io.directoryInitialized && io.ready
-  dirQueue.io.deq.ready := io.replDirectoryRead.ready && io.directoryInitialized && io.ready
+  io.replDirectoryRead.valid := dirQueue.io.deq.valid && io.directoryInitialized
+  dirQueue.io.deq.ready := io.replDirectoryRead.ready && io.directoryInitialized
+  when (io.replDirectoryRead.valid) { assert(io.ready) }
   assert(!io.ready || memory.io.ready)
   // A reserved tracker is already ordered, even if the queue stops accepting
   // work. Its payload remains live until S4, including intervening forwards.
@@ -391,6 +401,9 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   io.debug.published := update | owner
   val retrying = owner & Fill(n,commit.retry)
   activeNext := (active & ~io.debug.write & ~retrying) | alloc
+  val heldResponses = mask(io.replResp.map(r => r.valid && !r.ready))
+  val notifying = io.debug.write & mask(uop.map(h => h.DirRel && h.wOnly && !config.enableUpdateDirectFire.B))
+  busyNext := activeNext | owner | heldResponses | notifying
   // Retain exactly one cycle of publication by value for admission on the
   // publishing edge. Same-set publication this cycle wins over this bypass.
   val prevReplValid = RegNext(response.fire, false.B)

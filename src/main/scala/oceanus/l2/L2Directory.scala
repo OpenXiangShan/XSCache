@@ -618,8 +618,19 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val preferredOH = Mux(hasInvalid, L2Common.parallelFirstOne(invalidVec.asUInt)._1,
     UIntToOH(replWay, ways))
 
+  // Compare the S3 address in parallel with lock-table changes. The stored
+  // set can change only on refill transfer or a higher-priority hit handoff.
+  // Valid and way still come from the live S4 table, including unlocks.
+  val pendingMatchS3 = refillPendingSet_s4 === s3_set
   val currentSetMatchS4 = VecInit(lockTable.indices.map { i =>
-    lockTable(i).valid && !refillThisEntryVec(i) && lockTable(i).set === s4_set
+    val req = io.toDir(i)
+    val nextMatch = Mux(req.ReplLock, requestSet(req) === s3_set,
+      Mux(refillThisEntryVec(i), pendingMatchS3, lockTable(i).set === s3_set))
+    val matched = RegNext(nextMatch)
+    when (s4_isRepl && lockTable(i).valid) {
+      assert(matched === (lockTable(i).set === s4_set), "Stale S3 lock match")
+    }
+    lockTable(i).valid && !refillThisEntryVec(i) && matched
   })
   val currentLockMask_s4 = VecInit((0 until ways).map { w =>
     val tableMatch = balancedOr(lockTable.indices.map { i =>
@@ -713,14 +724,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val replRetry = s4_isRepl && !victimMask_s4.orR
 
   val way_s4   = Mux(s4_isRepl, victimWay, Mux(hit_s4, hitWay, 0.U))
-  val entry_s4 = Mux1H(Mux(s4_isRepl, victimOH, hitVec.asUInt), dirData_s4)
+  // The normal hit response must not wait for any part of S4 victim
+  // eligibility. Use the one-hot tag comparison directly on this path.
+  val hitMeta = Mux1H(hitVec, dirData_s4.map(_.meta))
+  val victimEntry = Mux1H(victimOH, dirData_s4)
+  val checkedMeta = Mux(s4_isRepl, victimEntry.meta, hitMeta)
   val metaValid = (s4_isDirRd && hit_s4) || (s4_isRepl && !replRetry)
 
   // An Invalid entry must never carry client presence: (I, clients!=0) means a live client
   // copy orphaned from the directory (inclusion breach). Readers rely on state==I implying
   // no eviction work -- the REQ vPipe skips eviction on an invalid victim.
   when (s4_valid && metaValid) {
-    assert(!(entry_s4.meta.state === L2Directory.MetaState.I && entry_s4.meta.clients.asUInt.orR),
+    assert(!(checkedMeta.state === L2Directory.MetaState.I && checkedMeta.clients.asUInt.orR),
       "Directory: read response entry is Invalid but carries client presence")
   }
 
@@ -733,8 +748,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   out.bits.wayOH := victimOH
   out.bits.hasInvalid := hasInvalid
   out.bits.trainPsel := !hit_s4
-  out.bits.tag := entry_s4.tag
-  out.bits.meta := entry_s4.meta.asUInt
+  out.bits.tag := victimEntry.tag
+  out.bits.meta := victimEntry.meta.asUInt
   val refillLockAcquire = s4_isRepl && !replRetry
   when (s4_isRepl) {
     assert(out.ready && s4_valid && !io.tshrIdle(s4_tshr))
@@ -843,11 +858,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
   when (s4_isDirRd && hit_s4) {
     val o = io.fromDir(s4_tshr)
-    o.META.state := entry_s4.meta.state
-    o.META.dirty := entry_s4.meta.dirty
-    o.META.clients := entry_s4.meta.clients
-    o.META.alias := entry_s4.meta.alias
-    o.META.prefetch := entry_s4.meta.prefetch
+    o.META.state := hitMeta.state
+    o.META.dirty := hitMeta.dirty
+    o.META.clients := hitMeta.clients
+    o.META.alias := hitMeta.alias
+    o.META.prefetch := hitMeta.prefetch
     o.META.way := hitWay
     o.META.hit := true.B
   }
