@@ -298,8 +298,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
         l2Params.copy(prefetch = Seq(BOPParameters(
             virtualTrain = false,
             badScore = 1,
+            dQEntries = 64,
             crossPage = false,
-            useDelayOut = false,
+            useDelayOut = true,
             enableStudentCover = true,
             studentPoolSize = 8,
             studentFilterTableBits = 2048,
@@ -324,6 +325,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
         val l2Params = p(L2ParamKey)
         l2Params.copy(prefetch = Seq(BOPParameters(
             badScore = 2,
+            dQEntries = 64,
+            exactStudent = true,
             crossPage = true,
             useDelayOut = true,
             enableStudentCover = true,

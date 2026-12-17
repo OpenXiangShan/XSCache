@@ -52,6 +52,7 @@ case class BOPParameters(
   crossPage: Boolean = true,
   useDelayOut: Boolean = false,
   enableStudentCover: Boolean = false,
+  exactStudent: Boolean = false,
   studentPoolSize: Int = 4,
   studentFilterTableBits: Int = 1024,
   studentFilterEntryBits: Int = 64,
@@ -471,6 +472,7 @@ class StudentFilterTable(name: String = "")(implicit p: Parameters) extends BOPM
   val io = IO(new Bundle {
     val queryReq = Flipped(DecoupledIO(UInt(fullAddrBits.W)))
     val queryResp = ValidIO(Vec(studentPoolSize, Bool()))
+    val hashHits = Output(Vec(studentPoolSize, Bool()))
     val updateReq = Flipped(ValidIO(new StudentFilterUpdateReq))
     val clear = Input(Bool())
   })
@@ -504,7 +506,7 @@ class StudentFilterTable(name: String = "")(implicit p: Parameters) extends BOPM
   val s1_queryEntryValids = RegEnable(s0_queryEntryValids, s0_queryFire)
   io.queryResp.valid := s1_queryValid
   for (i <- 0 until studentPoolSize) {
-    io.queryResp.bits(i) := s1_queryEntryValids(i) && tables(i).io.r.resp.data(0)(s1_queryBitIdx)
+    io.hashHits(i) := s1_queryEntryValids(i) && tables(i).io.r.resp.data(0)(s1_queryBitIdx)
   }
 
   val s0_updateEnable = io.updateReq.valid && !io.clear
@@ -549,6 +551,27 @@ class StudentFilterTable(name: String = "")(implicit p: Parameters) extends BOPM
   }
 
   io.queryReq.ready := !io.clear && !s2_writeEnable
+  if (bopParams.exactStudent) {
+    // Tap the actual SRAM transactions. The original filter still controls all stalls.
+    val exact = Module(new ExactStudentMemory)
+    val s2_targets = RegEnable(s1_predictedAddrs, s1_writeEnable)
+    exact.clock := clock
+    exact.hart := cacheParams.hartId.U
+    exact.clear := reset.asBool || io.clear
+    exact.query := s0_queryFire
+    exact.line := io.queryReq.bits >> offsetBits
+    exact.writes := VecInit(tables.map(_.io.w.req.fire)).asUInt
+    for (i <- 0 until 8) {
+      exact.target(i) := (if (i < studentPoolSize) s2_targets(i) >> offsetBits else 0.U)
+    }
+    val hits = Mux(exact.async, RegEnable(exact.hits, s0_queryFire), exact.hits)
+    io.queryResp.bits := VecInit(hits(studentPoolSize - 1, 0).asBools)
+    when(s1_queryValid && !io.clear) {
+      assert((io.queryResp.bits.asUInt & ~io.hashHits.asUInt) === 0.U, "Bloom missed an exact candidate")
+    }
+  } else {
+    io.queryResp.bits := io.hashHits
+  }
 
   when(io.clear) {
     entryValids.foreach(_ := 0.U)
@@ -664,6 +687,41 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   val bestIdx = SelectByFn(selectInputs, pool.toSeq, isBetter, Some("bestSelect"), pipe = true)
   val worstIdx = SelectByFn(selectInputs, pool.toSeq, isWorse, Some("worstSelect"), pipe = true)
 
+  if (bopParams.exactStudent) {
+    // Compare both rankings on the same pool, tie breaks, phase and pipelined selection.
+    val hashCov = RegInit(VecInit(Seq.fill(studentPoolSize)(0.U(studentPhaseTrainBits.W))))
+    val hashPool = WireInit(pool)
+    val counted = s1_queryValid && state === s_training && !io.teacherPhaseEnd
+    val validMask = VecInit(pool.map(_.valid)).asUInt
+    val exactHits = s1_hitMask.asUInt & validMask
+    val hashHits = filterTable.io.hashHits.asUInt & validMask
+    val falseHits = hashHits & ~exactHits
+    for (i <- pool.indices) {
+      hashPool(i).curPhaseCov := hashCov(i)
+      when(state === s_phaseEnd) {
+        hashCov(i) := 0.U
+      }.elsewhen(counted && hashHits(i)) {
+        hashCov(i) := hashCov(i) + 1.U
+      }
+    }
+    val hashBest = SelectByFn(selectInputs, hashPool.toSeq, isBetter, Some("hashBestSelect"), pipe = true)
+    val compare = io.teacherPhaseEnd && hashBest.valid && bestIdx.valid
+    XSPerfAccumulate("student_exact_queries", counted)
+    XSPerfAccumulate("student_exact_comparisons", Mux(counted, PopCount(validMask), 0.U))
+    XSPerfAccumulate("student_exact_hits", Mux(counted, PopCount(exactHits), 0.U))
+    XSPerfAccumulate("student_hash_false_hits", Mux(counted, PopCount(falseHits), 0.U))
+    XSPerfAccumulate("student_rank_compared", compare)
+    XSPerfAccumulate("student_rank_changed", compare && hashBest.bits =/= bestIdx.bits)
+    emitOffsetDistCounters("student_hash_best_offset", pool(hashBest.bits).offset, compare)
+    for (off <- offsetList) {
+      val suffix = if (off < 0) s"neg_${-off}" else s"pos_$off"
+      val lanes = VecInit(pool.map(_.offset === off.S(offsetWidth.W))).asUInt
+      XSPerfAccumulate(s"student_trials_$suffix", counted && (validMask & lanes).orR)
+      XSPerfAccumulate(s"student_exact_hit_$suffix", counted && (exactHits & lanes).orR)
+      XSPerfAccumulate(s"student_false_hit_$suffix", counted && (falseHits & lanes).orR)
+    }
+  }
+
   // Compute teacher match and phase-end injection inputs
   val victimIdx = SelectByFn(selectInputs, pool.toSeq, isVictim, Some("victimSelect"), pipe = true)
   val matchVec = VecInit(pool.map { t =>
@@ -755,6 +813,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   io.selectedEnable := selectedEnable
 
   XSPerfAccumulate("student_phase_end", state === s_phaseEnd)
+  XSPerfAccumulate("student_injected", state === s_phaseEnd && endIssueEn && !endHasMatch)
+  XSPerfAccumulate("student_teacher_retained", state === s_phaseEnd && endIssueEn && endHasMatch)
   XSPerfAccumulate("student_fallback", state === s_phaseEnd && !endSelectedEnable)
   val studentMetricEnable = state === s_phaseEnd && endSelectedValid
   emitOffsetDistCounters("student_best_offset", endSelectedOffset, studentMetricEnable)
@@ -1093,6 +1153,10 @@ class DelayQueue(name: String = "")(implicit p: Parameters) extends  BOPModule{
   XSPerfAccumulate("full", full)
   XSPerfAccumulate("empty", empty)
   XSPerfAccumulate("entryNumber", PopCount(valids.asUInt))
+  XSPerfAccumulate("enqueued", io.in.valid && !full)
+  XSPerfAccumulate("dropped", io.in.valid && full)
+  XSPerfAccumulate("dequeued", io.out.fire)
+  XSPerfAccumulate("write_blocked", io.out.valid && !io.out.ready)
   XSPerfAccumulate("inNumber", io.in.valid)
   XSPerfAccumulate("outNumber", io.out.valid)
 
