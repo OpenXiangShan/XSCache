@@ -357,10 +357,17 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   response.ready := true.B
   when (response.valid) { assert(io.ready, "No Directory return before memory initialization") }
   val commit = response.bits
-  val owner = UIntToOH(commit.tracker, n) & Fill(n, response.fire)
+  val returnedOwner = UIntToOH(commit.tracker, n) & Fill(n, response.fire)
   // S3 selects the next owner's full row. If S4 publishes its immediate
   // predecessor on this edge the bypass below also captures that new row.
   val s3 = io.replDirectoryS3
+  // A production S3 has exactly one S4 successor. Predecode once, and
+  // retain the returned owner check even though it no longer drives fanout.
+  val owner = if (config.enableSameSetLateForward) {
+    val decoded = RegNext(UIntToOH(s3.bits, n) & Fill(n, s3.valid), 0.U(n.W))
+    assert(decoded === returnedOwner, "Wrong or missing S4 transfer")
+    decoded
+  } else returnedOwner
   val s3Base = row(s3.bits)
   val olderAtS3 = predecessors(s3.bits) & mask(pending)
   val direct = (olderAtS3 & owner).orR
@@ -376,13 +383,38 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     }
     staged
   } else Mux1H(owner, row)
-  val set = Mux1H(owner, uop.map(_.set))
-  val prefetch = (owner & mask(uop.map(_.prefetch))).orR
+  val set = if (config.enableSameSetLateForward) RegNext(uop(s3.bits).set)
+            else Mux1H(owner, uop.map(_.set))
+  val prefetch = if (config.enableSameSetLateForward) RegNext(uop(s3.bits).prefetch)
+                 else (owner & mask(uop.map(_.prefetch))).orR
   val rrpv = lanes.map(i => base(2*i+1,2*i))
   val age = ~Mux1H(commit.wayOH, rrpv)
   val refill = VecInit(lanes.map(i => Mux(commit.wayOH(i), Cat(false.B,prefetch),
     Mux(commit.hasInvalid, rrpv(i), rrpv(i) + age)))).asUInt
-  val committed = Mux(commit.retry, base, Cat(base.head(ways) & ~commit.wayOH, refill))
+  // Form the full post-aging alternatives from the staged row. A late
+  // committed way selects both the actual row and the matching next hint.
+  val alternatives = lanes.map { v =>
+    VecInit(lanes.map { i =>
+      if (i == v) Cat(false.B, prefetch)
+      else Mux(commit.hasInvalid, rrpv(i), rrpv(i) + ~rrpv(v))
+    }).asUInt
+  }
+  val selected = Mux1H(commit.wayOH, alternatives)
+  val committed = Mux(commit.retry, base, Cat(base.head(ways) & ~commit.wayOH, selected))
+  when (response.fire) {
+    assert(set === Mux1H(owner, uop.map(_.set)))
+    assert(prefetch === (owner & mask(uop.map(_.prefetch))).orR)
+    assert(commit.retry || selected === refill, "Incorrect aging on delayed victim selection")
+  }
+  // One new result per cycle, but independent held responses. Split the
+  // wide tag load across groups of eight. A stalled owner retains the tag
+  // privately on the next edge, even when another group member commits.
+  val firstCycle = RegNext(owner, 0.U(n.W))
+  val sharedTags = Seq.tabulate(config.trackerGroups) { g =>
+    val lo = g * config.trackersPerLeaf
+    val hi = math.min(n, lo + config.trackersPerLeaf) - 1
+    RegEnable(commit.tag, owner(hi, lo).orR)
+  }
   when (response.fire) {
     assert(owner.orR && (owner & mask(w_dir_rd)).orR, "Directory returned an unowned transaction")
     assert(commit.retry || PopCount(commit.wayOH) === 1.U)
@@ -441,24 +473,19 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
       w_response(i) := true.B
       result(i).retry := commit.retry
       result(i).way := OHToUInt(commit.wayOH)
-      result(i).paddr := Cat(commit.tag, uop(i).set, 0.U(config.offsetBits.W))
       result(i).meta := commit.meta
+    }
+    val freshAddress = Cat(sharedTags(i / config.trackersPerLeaf), uop(i).set, 0.U(config.offsetBits.W))
+    when (firstCycle(i)) {
+      assert(w_response(i))
+      io.replResp(i).bits.paddr := freshAddress
+      when (!io.replResp(i).ready) { result(i).paddr := freshAddress }
     }
     when (w_response(i)) { assert(!pending(i) && uop(i).ReplRd) }
     when (s_update_done(i)) { assert(!active(i) && uop(i).DirRel) }
   }
   nextBase := Mux(direct, committed, s3Base)
-  // A late committed way must not feed an age add followed by ranking.
-  // Compute the exact row for each possible committed way in parallel,
-  // including wrapped two-bit aging of all other ways. Retry keeps the base.
-  val alternatives = lanes.map { v =>
-    val hypothetical = VecInit(lanes.map { i =>
-      if (i == v) Cat(false.B, prefetch)
-      else Mux(commit.hasInvalid, rrpv(i), rrpv(i) + ~rrpv(v))
-    }).asUInt
-    candidate(hypothetical)
-  }
-  val late = Mux1H(commit.wayOH, alternatives)
+  val late = Mux1H(commit.wayOH, alternatives.map(candidate))
   io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, candidate(s3Base))
   when (s3.valid) {
     assert(io.replDirectoryS3Candidate === candidate(nextBase), "Parallel refinement mismatch")
