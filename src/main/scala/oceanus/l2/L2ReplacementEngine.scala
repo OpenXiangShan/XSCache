@@ -338,8 +338,17 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   nextDir.bits.paddr := Mux1H(issueDir, address)
   nextDir.bits.set := tagSet(nextDir.bits.paddr)
   nextDir.bits.miss := Mux1H(issueDir, miss)
-  val rowHints = row.map(candidate)
-  nextDir.bits.candidate := Mux1H(issueDir, rowHints)
+  // Rank the publication and the private rows independently. Selecting an
+  // owner with a fresh publication no longer precedes the RRPV reduction.
+  val privateHints = storedRow.map(candidate)
+  val publishedHint = candidate(prevReplRow)
+  val freshRows = mask(fromCommit)
+  def pickHint(sel: UInt): UInt = {
+    val local = Mux1H(sel & ~freshRows, privateHints)
+    local | Mux((sel & freshRows).orR, publishedHint, 0.U)
+  }
+  nextDir.bits.candidate := pickHint(issueDir)
+  when (nextDir.valid) { assert(nextDir.bits.candidate === candidate(Mux1H(issueDir, row))) }
   for (i <- ids) {
     when (dirQueue.io.enq.ready && reserve(i)) {
       assert(haveBase(i) && !w_dir_rd(i))
@@ -433,7 +442,15 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val onInvalid = lanes.map(v => possibleRow(v, invalid = true))
   val alternatives = lanes.map(v => Mux(commit.hasInvalid, onInvalid(v), onValid(v)))
   val selected = Mux1H(commit.wayOH, alternatives)
-  val committed = Mux(commit.retry, base, Cat(base.head(ways) & ~commit.wayOH, selected))
+  // The Directory returns exactly one of retry or a one-hot victim.
+  // Treat retry as a parallel, unmodified row rather than a final mux
+  // after every victim. Origin is unchanged when the way mask is empty.
+  val retained = Mux(commit.retry, base(2*ways-1,0), 0.U)
+  val committed = Cat(base.head(ways) & ~commit.wayOH, selected | retained)
+  when (response.fire) {
+    assert(commit.retry === !commit.wayOH.orR, "Retry must exclude all committed ways")
+    assert(committed === Mux(commit.retry, base, Cat(base.head(ways) & ~commit.wayOH, refill)))
+  }
   when (response.fire) {
     assert(set === Mux1H(owner, uop.map(_.set)))
     assert(prefetch === (owner & mask(uop.map(_.prefetch))).orR)
@@ -524,7 +541,11 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   nextBase := Mux(direct, committed, s3Base)
   val late = Mux1H(commit.wayOH, lanes.map(v =>
     Mux(commit.hasInvalid, candidate(onInvalid(v)), candidate(onValid(v)))))
-  io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, Mux1H(s3Select, rowHints))
+  // The one-hot sum for a retry is zero. Resolve the bypass and the
+  // independent S3 selection in parallel, including an adjacent retry.
+  val regularHint = pickHint(s3Select)
+  io.replDirectoryS3Candidate := Mux(direct, late, 0.U) |
+    Mux(!direct || commit.retry, regularHint, 0.U)
   when (s3.valid) {
     assert(io.replDirectoryS3Candidate === candidate(nextBase), "Parallel refinement mismatch")
     assert(mask(pending)(s3.bits) && mask(w_dir_rd)(s3.bits) && mask(haveBase)(s3.bits), "S3 has no candidate owner")
