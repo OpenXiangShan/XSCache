@@ -106,6 +106,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val repl_lock_candidate = Output(Bool())
     val repl_lock_req = Output(Bool())
     val repl_lock_way = Output(UInt(wayBits.W))
+    val repl_lock_held_oh = Output(UInt(paramL2.ways.W))
     val repl_lock_conflict = Input(Bool())
     val repl_lock_release = Output(Bool())
     val dir_repl_lock_release = Input(Bool())
@@ -248,7 +249,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val w_hit_lock_decision = RegInit(false.B)
   val delayed_hit_lock_conflict = w_hit_lock_decision && io.repl_lock_conflict
   val delayed_hit_lock_accept = w_hit_lock_decision && !io.repl_lock_conflict
-  val p_hit_lock_way = Reg(UInt(wayBits.W))
+  val p_hit_lock_way = RegInit(0.U(wayBits.W))
 
   val p_prefill_miss = RegInit(false.B)
   val p_prefill_hit = RegInit(false.B)
@@ -2020,6 +2021,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.repl_lock_candidate := w_hit_lock_decision
   io.repl_lock_req := delayed_hit_lock_accept
   io.repl_lock_way := p_hit_lock_way
+  // The table lookup has a much larger fanout than the same-cycle
+  // comparator. Hold a decoded key beside the binary release way.
+  val heldWayOH = RegEnable(UIntToOH(dirResult_flowable.way, paramL2.ways),
+    1.U(paramL2.ways.W), rxreq_fire && rxreq_hit_lock_candidate)
+  io.repl_lock_held_oh := heldWayOH
+  assert(heldWayOH === UIntToOH(p_hit_lock_way, paramL2.ways), "Inconsistent stored conflict key")
 
   io.repl_lock_release := s_hit_lock_release
 

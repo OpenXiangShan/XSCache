@@ -83,6 +83,7 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
     val repl_lock_req = Input(Bool())
     val repl_lock_way = Input(UInt(wayBits.W))
     val repl_lock_s4_oh = Input(UInt(paramL2.ways.W))
+    val repl_lock_held_oh = Input(UInt(paramL2.ways.W))
     val repl_lock_conflict = Output(Bool())
     val repl_lock_release = Input(Bool())
 
@@ -296,6 +297,7 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   io.toDir.ReplLock := io.repl_lock_req
   io.toDir.ReplLockCandidate := io.repl_lock_candidate
   io.toDir.REPL_LOCK_WAY := io.repl_lock_way
+  io.toDir.REPL_LOCK_HELD_OH := io.repl_lock_held_oh
   io.toDir.REPL_LOCK_S4_OH := io.repl_lock_s4_oh
   val releaseIfBlocked = io.repl_lock_release && !io.release_meta_fixed && !io.tag_modify && !io.snoop_active
   val releaseIfReady = releaseIfBlocked && !io.release_meta_on_ready

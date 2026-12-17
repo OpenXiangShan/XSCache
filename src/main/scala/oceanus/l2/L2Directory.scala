@@ -245,6 +245,7 @@ object L2Directory {
     // Set of the following cycle's registered hit candidate, if any.
     val REPL_LOCK_SET_EARLY = UInt(setBits.W)
     val REPL_LOCK_WAY = UInt(wayBits.W)
+    val REPL_LOCK_HELD_OH = UInt(paramL2.ways.W)
     val REPL_LOCK_S4_OH = UInt(paramL2.ways.W) // Candidate-qualified S4 exclusion only
     val REPL_LOCK_RELEASE = Bool()
   }
@@ -664,17 +665,20 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // compare directly, avoiding an effective-entry mux before every comparison.
   val storedConflictVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
     val lockSet = requestSet(req)
-    val lockWay = req.REPL_LOCK_WAY
+    val lockWayOH = req.REPL_LOCK_HELD_OH
+    when (req.ReplLockCandidate) {
+      assert(lockWayOH === UIntToOH(req.REPL_LOCK_WAY, ways))
+    }
     val tableConflict = balancedOr(
       lockTable.zipWithIndex.filter { case (_, j) => j != i }.map {
         case (entry, j) =>
           entry.valid && !refillThisEntryVec(j) &&
-          entry.set === lockSet && (entry.wayOH & UIntToOH(lockWay, ways)).orR
+          entry.set === lockSet && (entry.wayOH & lockWayOH).orR
       })
     val pendingConflict = refillPending_s4 &&
       !refillPendingOH_s4(i) &&
       refillPendingSet_s4 === lockSet &&
-      refillPendingWayOH_s4(lockWay)
+      (refillPendingWayOH_s4 & lockWayOH).orR
     tableConflict || pendingConflict
   })
 

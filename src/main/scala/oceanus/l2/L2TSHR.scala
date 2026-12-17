@@ -767,6 +767,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.repl_lock_candidate := vPipeREQ.io.repl_lock_candidate
   proxyDir.io.repl_lock_req := vPipeREQ.io.repl_lock_req
   proxyDir.io.repl_lock_way := vPipeREQ.io.repl_lock_way
+  proxyDir.io.repl_lock_held_oh := vPipeREQ.io.repl_lock_held_oh
   // Capture the same flowable way as the REQ decision. This unqualified
   // copy feeds only the victim mask; release still uses the held way.
   proxyDir.io.repl_lock_s4_oh := RegNext(UIntToOH(dirResult_flowable.way, paramL2.ways))
