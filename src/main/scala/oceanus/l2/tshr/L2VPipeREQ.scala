@@ -101,12 +101,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val ds_rd_done = Input(Bool())
     val dir_rd_done = Input(Bool())
 
-    val repl_en = Output(Bool())
-    val repl_reset = Output(Bool())
-    val repl_retry = Input(Bool())
-    val repl_done = Input(Bool())
-    val repl_resp = Input(new L2Directory.ReplReadResult)
-    val repl_meta = Input(new L2Directory.Meta)   // victim way meta latched at ReplRdResp
+    val replacement = new L2ReplacementREQPort(L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width))
 
     val repl_lock_candidate = Output(Bool())
     val repl_lock_req = Output(Bool())
@@ -403,8 +398,24 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val w_s_unlock_ack = RegInit(false.B) // Waiting to schedule peer unlocking ack
 
-  val w_s_repl = RegInit(false.B) // Waiting to schedule Directory Replacer Read
-  val s_repl = RegInit(false.B) // Scheduling Directory Replacer Read
+  val w_s_repl = RegInit(false.B) // Waiting for downstream and local commit permission
+  val s_repl = RegInit(false.B)   // Hold request through backpressure and allocation retries
+  val w_repl = RegInit(false.B)   // Exactly one response owed by this tracker
+  XSPerfAccumulate("req_wait_to_schedule", w_s_repl)
+  XSPerfAccumulate("req_scheduled", s_repl)
+  XSPerfAccumulate("req_wait_for_victim", w_repl)
+  val repl = io.replacement
+  repl.rd.valid := s_repl
+  repl.rd.bits.paddr := io.tshr_paddr
+  repl.rd.bits.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+  repl.rd.bits.miss := p_prefill_miss
+  repl.resp.ready := w_repl
+  val repl_done = repl.resp.fire && !repl.resp.bits.retry
+  val savedVictim = RegEnable(repl.resp.bits, repl_done)
+  val victim = Mux(repl_done, repl.resp.bits, savedVictim)
+  val victimMeta = victim.meta.asTypeOf(new L2Directory.Meta)
+  val responseWay = Mux(repl_done, victim.way, dirResult.way)
+
 
   val w_hit_lock_release = RegInit(false.B) // Waiting for the allocating response of a hit-way reservation
   val s_hit_lock_release = RegInit(false.B) // Scheduling hit-way reservation release with final allocating Directory Write-Back
@@ -446,7 +457,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                         w_s_rd_up_compdata0 || s_rd_up_compdata0 || w_s_rd_up_compdata2 || s_rd_up_compdata2 ||
                         w_s_rd_up_comp || s_rd_up_comp ||
                         w_unlock_dir || w_unlock_ds || w_s_unlock_ack ||
-                        w_s_repl || s_repl || w_s_evict_up_evict || s_evict_up_evict ||
+                        w_s_repl || s_repl || w_repl || w_s_evict_up_evict || s_evict_up_evict ||
                         w_evict_s_dn_txreq ||
                         w_evict_dn_comp || w_evict_dn_compdbid ||
                         w_s_evict_dn_cbwrdata0 || w_s_evict_dn_cbwrdata2 ||
@@ -1526,7 +1537,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.prefill_meta := p_prefill_miss_meta
 
   // --------------------------------
-  val repl_tshr_meta_wr = p_prefill_any && io.repl_done
+  val repl_tshr_meta_wr = p_prefill_any && repl_done
 
   val tshr_meta_wr_state_UU = meta_wr_state_UU && !p_prefill_any
   val tshr_meta_wr_state_US = meta_wr_state_US && !p_prefill_any
@@ -1660,7 +1671,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- Interactions with upstream CCHI TXRSP channel
-  val way_unresolved = p_prefill_any && !io.repl_done
+  val way_unresolved = p_prefill_any && !repl_done
   val up_txrsp_comp = io.UpTXRSP.fire && io.UpTXRSP.bits.Opcode === CCHIOpcode.Comp.U
 
   val allow_up_rd_comp = sa_resp_decided && 
@@ -1730,7 +1741,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXRSP.bits.Resp := up_txrsp_resp
   io.UpTXRSP.bits.CBusy := 0.U // TODO: CBusy, may be assigned in TSHR top
   io.UpTXRSP.bits.WayValid := s_rd_up_comp && !way_unresolved
-  io.UpTXRSP.bits.Way := dirResult.way
+  io.UpTXRSP.bits.Way := responseWay
   io.UpTXRSP.bits.TraceTag := false.B // TODO: TraceTag propagation
   // ----------------------------------------------------------------
 
@@ -1836,7 +1847,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXDAT.bits.DataSource := 0.U // TODO: DataSource
   io.UpTXDAT.bits.CBusy := 0.U //  TODO: CBusy, may be assigned in TSHR top
   io.UpTXDAT.bits.WayValid := !p_rxreq_readonce && !way_unresolved
-  io.UpTXDAT.bits.Way := dirResult.way
+  io.UpTXDAT.bits.Way := responseWay
   io.UpTXDAT.bits.DataID := up_txdat_dataid
   io.UpTXDAT.bits.TraceTag := false.B // TODO: TraceTag propagation
   io.UpTXDAT.bits.Data := DontCare
@@ -1911,17 +1922,27 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // be hit-modified; the lock keeps other refills off the way), and an Invalid entry never
   // carries client presence (guarded by a Directory read-response assertion), so the pick-time
   // read cannot go stale in the unsafe direction.
-  val evict_self_alias = io.repl_resp.paddr === io.tshr_paddr
-  val evict_victim_invalid = io.repl_meta.state === MetaState.I
+  val evict_self_alias = victim.paddr === io.tshr_paddr
+  val evict_victim_invalid = victimMeta.state === MetaState.I
   val evict_not_needed = evict_self_alias || evict_victim_invalid
 
-  // ReplDone persists until the entry reset; only a live prefill may consume it.
-  assert(!(rxreq_fire && p_prefill_any),
-    "RXREQ entered before the previous prefill consumed ReplDone")
-  when (io.repl_done && p_prefill_any) {
+  when (repl.rd.fire && !repl.retry) {
+    s_repl := false.B
+    w_repl := true.B
+  }
+  when (repl.resp.fire) {
+    w_repl := false.B
+    s_repl := repl.resp.bits.retry
+  }
+  assert(PopCount(Seq(w_s_repl, s_repl, w_repl)) <= 1.U)
+  assert(!repl.retry || repl.rd.fire, "Allocation retry without a request")
+  assert(!repl.resp.valid || (w_repl && p_prefill_any), "Unowned replacement response")
+  assert(!(rxreq_fire || io.tshr_dealloc) || !(p_prefill_any || w_s_repl || s_repl || w_repl),
+    "New REQ or retirement orphaned a replacement")
+  when (repl_done) {
+    assert(w_s_evict_up_evict && io.tshr_tag_write_en, "Incomplete victim handoff")
     p_prefill_miss := false.B
     p_prefill_hit := false.B
-    s_repl := false.B
     when (w_s_evict_up_evict) {
       w_s_evict_up_evict := false.B
       s_evict_up_evict := !evict_not_needed
@@ -1935,13 +1956,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     s_evict_up_evict := true.B
   }
 
-  val lock_on_miss = p_prefill_miss && io.repl_done
-  val lock_on_hit = p_prefill_hit && !io.repl_done
+  val lock_on_miss = p_prefill_miss && repl_done
+  val lock_on_hit = p_prefill_hit && !repl_done
   val lock_dir = lock_on_miss || lock_on_hit || rxevb_unsatisfied_evictback
   val lock_ds = lock_on_miss || lock_on_hit || rxevb_unsatisfied_evictback
 
   val unlock_self_evictback = RegNext(meta_wr_state_evictback_I) && !meta_wr_state_evictback_I
-  val unlock_self_noevict = RegNext(io.repl_done && w_s_evict_up_evict && evict_not_needed)
+  val unlock_self_noevict = RegNext(repl_done && w_s_evict_up_evict && evict_not_needed)
   val unlock_evictback_cancel = fire_txreq_pcrdreturn && p_rxevb_unsatisfied
 
   val unlock_dir = io.self_unlock_dir || unlock_self_evictback || unlock_self_noevict ||
@@ -1964,9 +1985,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (unlock_ds) {
     w_unlock_ds := false.B
   }
-
-  io.repl_en := s_repl
-  io.repl_reset := rxreq_fire
 
   io.repl_lock_candidate := w_hit_lock_decision
   io.repl_lock_req := delayed_hit_lock_accept
@@ -2053,8 +2071,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   
   io.UpTXEVB.valid := s_evict_up_evict && !io.evb_retry
   io.UpTXEVB.bits.TshrId := io.consts.tshrId
-  io.UpTXEVB.bits.Addr := io.repl_resp.paddr
-  io.UpTXEVB.bits.Way := io.repl_resp.way
+  io.UpTXEVB.bits.Addr := victim.paddr
+  io.UpTXEVB.bits.Way := victim.way
   // ----------------------------------------------------------------
 
   // -- Interactions with peer Refill unlock

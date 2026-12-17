@@ -43,6 +43,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val snp_reset = Input(Reset())
     val evt_reset = Input(Reset())
 
+    val replacement = new L2ReplacementPort(L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width))
     val toDir = Output(new L2Directory.PathToDirectory)
     val fromDir = Input(new L2Directory.PathFromDirectory)
 
@@ -108,11 +109,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val tshr_enter_REQ = io.fromAlloc.alloc.REQ || io.fromAlloc.reuse.REQ
 
   val tshr_enter_EVT_WayValid_Evict = tshr_enter_EVT && io.UpRXEVT.WayValid && io.UpRXEVT.Opcode === Evict.U
-  val tshr_enter_EVT_WayValid_WriteBackFull = tshr_enter_EVT && io.UpRXEVT.WayValid && io.UpRXEVT.Opcode === WriteBackFull.U
-
-  val tshr_enter_dirRead = tshr_enter &&
-                           !tshr_enter_EVT_WayValid_Evict &&
-                           !tshr_enter_EVT_WayValid_WriteBackFull
+  // WayValid can start either EVT immediately. A dirty copyback also reads
+  // the line in parallel to validate hit, way and state before CompDBIDResp.
+  val tshr_enter_dirRead = tshr_enter_REQ || tshr_enter_SNP || tshr_enter_EVB ||
+                           (tshr_enter_EVT && !tshr_enter_EVT_WayValid_Evict)
 
   val rrip_acquire = tshr_enter_REQ && (io.UpRXREQ.Opcode === ReadShared.U ||
                                         io.UpRXREQ.Opcode === ReadUnique.U ||
@@ -121,20 +121,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val rrip_hint = tshr_enter_REQ && (io.UpRXREQ.Opcode === StashShared.U ||
                                      io.UpRXREQ.Opcode === StashUnique.U)
 
-  val rrip_update_next = paramL2.replacement match {
-    case "plru" => true.B
-    case "brrip" => rrip_acquire
-    case _ => rrip_acquire || rrip_hint
-  }
   val rrip_update = RegInit(false.B)
   val rrip_prefetch = RegInit(false.B)
-  val rrip_refill_prefetch = RegInit(false.B)
-  when (tshr_enter) {
-    rrip_update := rrip_update_next
-    rrip_prefetch := rrip_hint
-  }
+  // A peer entering during a pending REQ read must not erase its hit class.
   when (tshr_alloc || tshr_enter_REQ) {
-    rrip_refill_prefetch := rrip_hint
+    rrip_update := rrip_acquire || rrip_hint
+    rrip_prefetch := rrip_hint
   }
 
   // TSHR payloads
@@ -183,7 +175,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   // meta
   val dirResult = Reg(new L2Directory.MetaReadResult)
-  val replResult = Reg(new L2Directory.ReplReadResult)
+  io.replacement.req <> vPipeREQ.io.replacement
 
   /* NOTICE: For current design, any partial write to meta would never assert 'meta_valid'.
              Any later read request on full meta line would result in a Directory Read if no any read done yet.
@@ -231,9 +223,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     meta.hit := io.fromDir.META.hit
   }
 
-  when (io.fromDir.ReplRdResp && io.fromDir.TSHRID === io.consts.tshrId) {
-    replResult := io.fromDir.REPL
-    meta.way := io.fromDir.REPL.way
+  val victim = io.replacement.req.resp
+  when (victim.fire && !victim.bits.retry) {
+    meta.way := victim.bits.way
   }
 
   when (local_peer_writes) {
@@ -627,6 +619,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // connections between TSHR local and EVT vPipe
   vPipeEVT.io.tshr_paddr := tshr_paddr
   vPipeEVT.io.tshr_dirResult := prefillDirResult
+  vPipeEVT.io.dir_read_done := meta_valid
   vPipeEVT.io.tshr_meta := evtCommitMeta
   vPipeEVT.io.prefill_meta_valid := vPipeREQ.io.prefill_meta_valid
   vPipeEVT.io.peer_meta_write_state := vPipeREQ.io.tshr_meta_write_en.state ||
@@ -741,8 +734,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   proxyDir.io.read_arbed := false.B // TODO: S0 Directory Arbitration from L2TSHRCtrl
   proxyDir.io.read_en := tshr_enter_dirRead
-  proxyDir.io.repl_en := vPipeREQ.io.repl_en
-  proxyDir.io.repl_reset := vPipeREQ.io.repl_reset
 
   proxyDir.io.meta := meta
   proxyDir.io.meta_way := meta.way
@@ -750,21 +741,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.meta_modified := meta_modified
   proxyDir.io.tag_modify := tag_modify
   proxyDir.io.tag_modified := tag_modified
-  proxyDir.io.rrip_update := rrip_update
-  proxyDir.io.rrip_prefetch := rrip_prefetch
-  proxyDir.io.rrip_refill_prefetch := rrip_refill_prefetch
-
-  proxyDir.io.repl_release.zip(vPipeEVT.io.tshr_repl_release).foreach { case (in, out) => in := out }
-  proxyDir.io.repl_way.zip(vPipeEVT.io.tshr_repl_way).foreach { case (in, out) => in := out }
-
-  // Local meta is the latest copy for this address. Capture release provenance
-  // in the proxy, then mark it consumed locally without forcing a DirWb. The
-  // validity indicator is the live proxy output, never a TSHR-side register.
-  vPipeEVT.io.tshr_repl_release.foreach { release =>
-    when (release && (proxyDir.io.rd_done || meta_modified.prefetch)) {
-      meta.prefetch := false.B
-    }
-  }
 
   rbeEVT.io.directoryReadDone := proxyDir.io.rd_done
   rbeSNP.io.directoryReadDone := proxyDir.io.rd_done
@@ -774,11 +750,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   vPipeREQ.io.dir_rd_done := proxyDir.io.rd_done
   assert(rbeEVB.io.out.valid === (rbeEVB.io.outBeforeDirectory && proxyDir.io.rd_done),
     "EVB preparation must differ from admission only by Directory completion")
-
-  vPipeREQ.io.repl_retry := proxyDir.io.repl_retry
-  vPipeREQ.io.repl_done := proxyDir.io.repl_done
-  vPipeREQ.io.repl_resp := replResult
-  vPipeREQ.io.repl_meta := replResult.meta
 
   proxyDir.io.repl_lock_candidate := vPipeREQ.io.repl_lock_candidate
   proxyDir.io.repl_lock_req := vPipeREQ.io.repl_lock_req
@@ -791,8 +762,72 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   meta_commit_valid := proxyDir.io.wb_accept
 
   meta_valid := proxyDir.io.rd_done
-  tshr_wb_done_dir := proxyDir.io.wb_done && proxyDir.io.rel_idle
-  rbeEVT.io.blockFromTSHR := !proxyDir.io.rel_idle
+  // A single DirRd response per TSHR life. Capture the hit even if the
+  // normal arbiter or this tracker is occupied. Retire only after admission.
+  val hit = io.replacement.hit
+  val hitPending = RegInit(false.B)
+  val hitPayload = Reg(chiselTypeOf(hit.bits))
+  val hitUpdate = io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId &&
+    io.fromDir.META.hit && rrip_update
+  when (hitUpdate) {
+    assert(!hitPending)
+    hitPending := true.B
+    hitPayload := 0.U.asTypeOf(hitPayload)
+    hitPayload.DirRd := true.B
+    hitPayload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    hitPayload.wayOH := UIntToOH(io.fromDir.META.way, paramL2.ways)
+    hitPayload.prefetch := rrip_prefetch
+  }
+  hit.valid := hitPending
+  hit.bits := hitPayload
+  when (hit.fire) { hitPending := false.B }
+
+  // Capture the pre-edge local view while the ordinary EVT mask clears
+  // prefetch. The masked DirWb is independent of policy admission or drops.
+  val evtRelease = vPipeEVT.io.release
+  when (evtRelease.valid) {
+    assert(meta_write_EVT_mask.prefetch && !meta_write_EVT_meta.prefetch)
+    // WayValid Evict may never read the Directory. Do not use a previous
+    // lifetime's way for its partial write, or mark all metadata valid.
+    when (!meta_valid && local_peer_writes) { meta.way := evtRelease.bits }
+  }
+  val release = io.replacement.release
+  val releasePayload = Reg(chiselTypeOf(release.bits))
+  val releasePending = RegInit(false.B)
+  val releaseWait = RegInit(false.B)
+  val releaseIdle = !releasePending && !releaseWait
+  when (evtRelease.valid && paramL2.enableDRRIPReleaseUpdate.B) {
+    assert(releaseIdle, "EVT release overwritten before completion")
+    releasePending := true.B
+    releasePayload := 0.U.asTypeOf(releasePayload)
+    releasePayload.DirRel := true.B
+    releasePayload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    releasePayload.wayOH := UIntToOH(evtRelease.bits, paramL2.ways)
+    releasePayload.localValid := meta_valid || meta_modified.prefetch
+    releasePayload.prefetch := meta.prefetch
+    releasePayload.wOnly := true.B
+  }
+  release.valid := releasePending
+  release.bits := releasePayload
+  when (release.fire) {
+    releasePending := false.B
+    // In direct mode the selected handshake disposes of the hint. There
+    // is no later completion, even if the tracker accepted the update.
+    releaseWait := !paramL2.enableUpdateDirectFire.B
+  }
+  when (io.replacement.releaseDone) {
+    assert(releaseWait && !paramL2.enableUpdateDirectFire.B, "Unexpected release completion")
+    releaseWait := false.B
+  }
+  assert(!(releasePending && releaseWait))
+  tshr_wb_done_dir := proxyDir.io.wb_done && releaseIdle && !hitPending
+  rbeEVT.io.blockFromTSHR := !releaseIdle
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_pending", releasePending)
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_wait", releaseWait)
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_hit_pending", hitPending)
+  when (tshr_dealloc) {
+    assert(!hitUpdate && !evtRelease.valid && !io.replacement.req.rd.valid && !victim.valid)
+  }
 
   // Data Storage Proxy
   val proxyDS = Module(new L2TSHRDataStorageProxy(tshrId))

@@ -11,25 +11,10 @@ import utility.Code
   * with `mshrSize` TSHR slots and a `physicalAddrWidth`-bit physical address.
   * `dataSRAMSplit` sets the data banking factor. `enableDataECC` enables the
   * codec selected by `dataECC`; `hasMbist` and `hasSramCtl` control DFT support.
-  * `replacement` selects plru, drrip, srrip, or brrip.
-  *
-  * RRIP replacement storage has three configurations:
-  *   - drripUseSRAM=false: RRPV and origin use FF rows; originUseSRAM is ignored.
-  *   - drripUseSRAM=true, originUseSRAM=false: RRPV uses SRAM plus a CAM, while
-  *     origin uses FF rows; CAM entries contain RRPV but no origin payload.
-  *   - drripUseSRAM=true, originUseSRAM=true: both use SRAM plus a CAM whose
-  *     entries contain complete RRPV and origin rows.
-  * PLRU keeps its state in the FF replacement rows and does not use the RRIP CAM
-  * or origin updates. The drripUseSRAM name is shared by all RRIP policies.
-  *
-  * enableDRRIPReleaseUpdate enables the DirRel path only for DRRIP/SRRIP;
-  * BRRIP and PLRU omit the EVT/proxy release interface even when this is true.
-  * dirRelArbitration selects strict DirRel priority (dirrel-high),
-  * class-level round-robin (rr), or normal-request priority (dirrel-low).
-  * dirRelSingleCycle=false uses the registered two-cycle DirRel sequence. The
-  * single-cycle option is restricted to the RRIP-SRAM/origin-FF configuration.
-  * enableDRRIPEntranceReleaseUpdate is a deprecated no-op retained only for
-  * source compatibility; entrance release training has been removed.
+  * Each slice owns one DRRIP engine with banked RRPV and origin SRAMs.
+  * `enableDRRIPReleaseUpdate` controls EVT policy training. Optional
+  * `enableUpdateDirectFire` disposes of selected busy hints without waiting.
+  * Neither option suppresses tag, metadata, data or lock operations.
   *
   * The hitFastPath* fields gate the hit-latency/occupancy optimizations
   * (documented in the L2 proxy-FSM optimization series). Each is independent,
@@ -90,12 +75,12 @@ case class L2Params(
     hasSramCtl: Boolean = false,
     dataECC: Option[String] = Some("secded"),
     replacement: String = "drrip",
+    // The generation entry points still supply these legacy defaults. Both
+    // policy arrays are now banked SRAMs and the engine schedules releases.
     drripUseSRAM: Boolean = true,
     originUseSRAM: Boolean = false,
-    // DRRIP release-type updates use the arbitrated DirRel operation issued
-    // when the EVT vPipe accepts an Evict/WriteBackFull.
     enableDRRIPReleaseUpdate: Boolean = true,
-    dirRelArbitration: String = "dirrel-high",
+    dirRelArbitration: String = "rr",
     dirRelSingleCycle: Boolean = true,
     enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
@@ -115,6 +100,11 @@ case class L2Params(
     hitFastPathDirRespFlow: Boolean = true,
     hitFastPathEarlyInactive: Boolean = true,
     hitFastPathDsRespIssue: Boolean = true,
+    enableUpdateDirectFire: Boolean = sys.env.getOrElse("OCEANUS_L2_UPDATE_DIRECT_FIRE", "0") match {
+      case "0" => false
+      case "1" => true
+      case value => throw new IllegalArgumentException(s"L2_UPDATE_DIRECT_FIRE expects 0 or 1, got $value")
+    },
 ) {
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
@@ -125,16 +115,14 @@ case class L2Params(
     Seq(dnTxReqOutputMode, dnTxRspOutputMode, dnTxDatOutputMode).foreach(mode =>
       require(Seq("direct", "skid_half", "skid").contains(mode),
         s"Downstream TX output mode must be direct, skid_half, or skid: $mode"))
-    require(Seq("dirrel-high", "rr", "dirrel-low").contains(dirRelArbitration),
-      s"DirRel arbitration must be dirrel-high, rr, or dirrel-low: $dirRelArbitration")
-    require(!dirRelSingleCycle || (drripUseSRAM && !originUseSRAM),
-      "Single-cycle DirRel requires the RRIP-SRAM/origin-FF backend")
+    require(drripUseSRAM && !originUseSRAM && dirRelSingleCycle && dirRelArbitration == "rr",
+      "The dedicated replacement engine does not support legacy storage or DirRel overrides")
+    require(replacement == "drrip", s"Oceanus L2 supports only drrip, got $replacement")
 }
 
 case object L2ParamsKey extends Field[L2Params](L2Params())
 case object L2SliceDirStateProbeEnableKey extends Field[Boolean](false)
-case object L2SliceDirPlruProbeEnableKey extends Field[Boolean](false)
-case object L2SliceDisableReplRetryReplayKey extends Field[Boolean](false)
+case object L2SliceVictimProbeEnableKey extends Field[Boolean](false)
 
 trait HasL2Params extends HasCHIParameters {
 
@@ -142,8 +130,6 @@ trait HasL2Params extends HasCHIParameters {
 
     val paramL2 = p(L2ParamsKey)
 
-    def enableRRIPReleaseUpdate: Boolean = paramL2.enableDRRIPReleaseUpdate &&
-      Seq("drrip", "srrip").contains(paramL2.replacement)
     def mshrIndexWidth = log2Up(paramL2.mshrSize) + 1
     def nMSHR = paramL2.mshrSize
     def offsetBits = log2Ceil(paramL2.blockBytes)

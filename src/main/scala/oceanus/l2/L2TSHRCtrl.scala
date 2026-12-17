@@ -91,6 +91,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       case "dn_txreq_reset" => Seq("TSHRsToDnTXREQ")
       case "dn_txrsp_reset" => Seq("TSHRsToDnTXRSP")
       case "dn_txdat_reset" => Seq("TSHRsToDnTXDAT")
+      case "replacement_reset" => Seq("L2ReplacementEngine")
       case "directory_reset" => Seq("Directory")
       case "data_storage_reset" => Seq("DataStorage")
       case groupName if groupName.startsWith("tshr_group_") =>
@@ -354,6 +355,33 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     Module(new Directory)
   }
   directory.resetRoot := resetTree.subtreeRoot("directory_internal")
+
+  private val engineConfig = L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width)
+  val replacement = withReset(resetBranch("replacement_reset")) {
+    Module(new L2ReplacementEngine(engineConfig, groupedReset = true))
+  }
+  replacement.trackerReset.get.zipWithIndex.foreach { case (leaf, group) =>
+    val first = group * engineConfig.trackersPerLeaf
+    val end = math.min(first + engineConfig.trackersPerLeaf, engineConfig.tshrs)
+    leaf := resetTree.branch(s"tracker_group_${group}_reset", resetBranchDepth,
+      (first until end).map(i => s"replacement.tracker_$i"))
+  }
+  replacement.io.directoryInitialized := directory.io.initialized
+  replacement.io.debug.readValid := false.B
+  replacement.io.debug.readSet := 0.U
+  for ((t, i) <- tshrs.zipWithIndex) {
+    val port = t.io.replacement
+    replacement.io.replRd(i) <> port.req.rd
+    port.req.retry := replacement.io.replRdRetry(i)
+    port.req.resp <> replacement.io.replResp(i)
+    replacement.io.dirRd(i) <> port.hit
+    replacement.io.dirRel(i) <> port.release
+    port.releaseDone := replacement.io.dirRelUpdateDone(i)
+  }
+  directory.io.replRead <> replacement.io.replDirectoryRead
+  replacement.io.replDirectoryReadResp <> directory.io.replReadResp
+  replacement.io.replDirectoryS3 <> directory.io.replReadS3
+  directory.io.replReadLateCandidate := replacement.io.replDirectoryS3Candidate
 
   directory.io.toDir.zip(tshrs.map(_.io.toDir)).foreach { case (sink, source) => { 
     sink := source 

@@ -31,6 +31,7 @@ class L2VPipeEVT(
     val tshr_dirResult = Input(new L2Directory.MetaReadResult)
     val tshr_meta = Input(new L2Directory.Meta) // live commit-time view, including pending-fill metadata
     val prefill_meta_valid = Input(Bool())
+    val dir_read_done = Input(Bool())
 
     // A REQ/SNP vPipe of this TSHR is writing meta.state this cycle. Peer meta
     // writes are hard-timed single-cycle pulses (downstream data arrival /
@@ -48,11 +49,8 @@ class L2VPipeEVT(
     val EVT_data_pending_flow = Output(Bool())
     val evtDataReadyOut = Output(Bool())
 
-    // Single DirRel issue point for every eligible EVT: acceptance into this
-    // vPipe. WayValid supplies the exact way directly; other episodes use the
-    // way returned by their sole DirRd.
-    val tshr_repl_release = if (enableRRIPReleaseUpdate) Some(Output(Bool())) else None
-    val tshr_repl_way = if (enableRRIPReleaseUpdate) Some(Output(UInt(wayBits.W))) else None
+    // The release way and the functional metadata mask share one acceptance edge.
+    val release = Valid(UInt(wayBits.W))
 
     val blockRBE = Output(new L2RBE.PathVPipeBlock)
     val free = Output(Bool())
@@ -60,11 +58,12 @@ class L2VPipeEVT(
 
   val Seq(
     sIdle,
+    sValidateWay,
     sSendCompDBIDResp,
     sWaitData,
     sWaitCommit,
     sSendComp
-  ) = Enum(5)
+  ) = Enum(6)
 
   val state = RegInit(sIdle)
 
@@ -72,6 +71,7 @@ class L2VPipeEVT(
   val pSrcId = Reg(UInt(8.W))
   val pTxnId = Reg(UInt(8.W))
   val pTraceTag = Reg(UInt(1.W))
+  val pWay = Reg(UInt(wayBits.W))
   val pEntState = Reg(UInt(2.W)) // entrance-time directory state (assertion use only)
   val dataArmed = RegInit(false.B)
   val seenData0 = RegInit(false.B)
@@ -81,7 +81,7 @@ class L2VPipeEVT(
   val commitPending = RegInit(false.B) // WriteBackFull meta commit deferred past a peer meta.state write
 
   io.EVT_active := inflightEvict
-  io.EVT_data_pending := pIsWbFull && (state === sSendCompDBIDResp || state === sWaitData)
+  io.EVT_data_pending := pIsWbFull && (state === sValidateWay || state === sSendCompDBIDResp || state === sWaitData)
 
   io.free := state === sIdle
 
@@ -101,8 +101,16 @@ class L2VPipeEVT(
     io.UpRXEVT.bits.Way(wayBits - 1, 0), dirResult.way)
   val evtRelease = evtAccept && (isEvict || isWbFull) &&
     (io.UpRXEVT.bits.WayValid || dirResult.hit) && !io.prefill_meta_valid
-  io.tshr_repl_release.foreach(_ := evtRelease)
-  io.tshr_repl_way.foreach(_ := evtReleaseWay)
+  io.release.valid := evtRelease
+  io.release.bits := evtReleaseWay
+  val cleanWayOnly = isEvict && io.UpRXEVT.bits.WayValid && !io.dir_read_done
+  val acceptHit = dirResult.hit || cleanWayOnly
+  when (evtRelease && io.UpRXEVT.bits.WayValid) {
+    assert(io.UpRXEVT.bits.Way < paramL2.ways.U, "EVT: flit way outside slice")
+    when (io.dir_read_done && dirResult.hit) {
+      assert(dirResult.way === evtReleaseWay, "EVT: flit and Directory ways disagree")
+    }
+  }
 
   val copyBackWrDataMatch =
     dataArmed &&
@@ -138,7 +146,8 @@ class L2VPipeEVT(
     pSrcId := io.UpRXEVT.bits.SrcID
     pTraceTag := io.UpRXEVT.bits.TraceTag
     pEntState := dirResult.state
-    dirHit := dirResult.hit
+    pWay := evtReleaseWay
+    dirHit := acceptHit
     dataArmed := false.B
     seenData0 := false.B
     seenData2 := false.B
@@ -146,9 +155,18 @@ class L2VPipeEVT(
     inflightEvict := true.B
     state := Mux(
       isWbFull,
-      sSendCompDBIDResp,
-      Mux(dirResult.hit, sWaitCommit, sSendComp)
+      Mux(io.dir_read_done, sSendCompDBIDResp, sValidateWay),
+      Mux(acceptHit, sWaitCommit, sSendComp)
     )
+  }
+
+  // A flit way suffices for the hint, not for the inclusive copyback checks.
+  // Wait for this lifetime's metadata before granting the upstream DBID.
+  when (state === sValidateWay && io.dir_read_done) {
+    assert(dirResult.way === pWay, "EVT: WriteBackFull validation way mismatch")
+    dirHit := dirResult.hit
+    pEntState := dirResult.state
+    state := sSendCompDBIDResp
   }
 
   when (wbCommitFire) {
@@ -211,7 +229,8 @@ class L2VPipeEVT(
   metaMask.dirty := false.B
   metaMask.alias := false.B
   metaMask.clients.foreach(_ := false.B)
-  metaMask.prefetch := false.B
+  metaMask.prefetch := evtRelease
+  newMeta.prefetch := false.B
   // Commit points: WriteBackFull at the CompDBIDResp handshake (wbCommitNow);
   // clean Evict at sWaitCommit as before. A WriteBackFull directory miss still
   // drives the mask (the assertion below forbids that case).
