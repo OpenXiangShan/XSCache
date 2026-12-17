@@ -102,7 +102,16 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val uop = Reg(Vec(n, new L2DRRIPRSQUpdatePayload(config)))
   val address = Reg(Vec(n, UInt(config.physicalAddrWidth.W)))
   val miss = Reg(Vec(n, Bool()))
-  val row = Reg(Vec(n, UInt((3*ways).W)))
+  // Publish one value at the S4 edge. Each current recipient takes its
+  // private copy on the following edge. Consecutive publications may
+  // replace the shared value, but never an older owner's private copy.
+  val storedRow = Reg(Vec(n, UInt((3*ways).W)))
+  val prevReplRow = Reg(UInt((3*ways).W))
+  val fromCommit = flags()
+  val row = VecInit(ids.map { i =>
+    when (fromCommit(i)) { storedRow(i) := prevReplRow }
+    Mux(fromCommit(i), prevReplRow, storedRow(i))
+  })
   val result = Reg(Vec(n, new L2DRRIPRSQReplResp(config)))
   val pending = flags() // accepted through logical publication, inclusive
   val haveBase = flags()
@@ -292,7 +301,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val sources = fromRead ++ fromWrite
     when (pending(i) && !haveBase(i) && mask(sources).orR) {
       assert(PopCount(sources) === 1.U)
-      row(i) := Mux1H(sources, captured.toSeq ++ memory.io.data.toSeq)
+      storedRow(i) := Mux1H(sources, captured.toSeq ++ memory.io.data.toSeq)
       haveBase(i) := true.B
     }
   }
@@ -329,7 +338,8 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   nextDir.bits.paddr := Mux1H(issueDir, address)
   nextDir.bits.set := tagSet(nextDir.bits.paddr)
   nextDir.bits.miss := Mux1H(issueDir, miss)
-  nextDir.bits.candidate := Mux1H(issueDir, row.map(candidate))
+  val rowHints = row.map(candidate)
+  nextDir.bits.candidate := Mux1H(issueDir, rowHints)
   for (i <- ids) {
     when (dirQueue.io.enq.ready && reserve(i)) {
       assert(haveBase(i) && !w_dir_rd(i))
@@ -368,7 +378,16 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     assert(decoded === returnedOwner, "Wrong or missing S4 transfer")
     decoded
   } else returnedOwner
-  val s3Base = row(s3.bits)
+  // Decode the accepted grant before S3. A stalled request does not enter
+  // the pipeline. Keep the live S3 tracker as an independent check.
+  val s3Select = if (config.enableSameSetLateForward) {
+    val port = io.replDirectoryRead
+    val accepted = UIntToOH(port.bits.tracker, n) & Fill(n, port.fire)
+    val delayed = RegNext(RegNext(accepted, 0.U(n.W)), 0.U(n.W))
+    assert(delayed === (UIntToOH(s3.bits, n) & Fill(n, s3.valid)), "S3 grant mismatch")
+    delayed
+  } else UIntToOH(s3.bits, n)
+  val s3Base = Mux1H(s3Select, row)
   val olderAtS3 = predecessors(s3.bits) & mask(pending)
   // With fixed S1..S4 timing only adjacent grants can require same-edge
   // bypass. Qualify by actual grants, not by presentation of a stalled head.
@@ -454,7 +473,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   // publishing edge. Same-set publication this cycle wins over this bypass.
   val prevReplValid = RegNext(response.fire, false.B)
   val prevReplSet = RegNext(set)
-  val prevReplRow = RegNext(committed)
+  prevReplRow := committed
   val prevNormalValid = RegNext(update.orR, false.B)
   val prevNormalSet = RegNext(hint.set)
   val prevNormalRow = RegNext(normalNext)
@@ -464,15 +483,19 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val prevNormal = prevNormalValid && currentSet === prevNormalSet
     when (justAccepted(i) && (prevRepl || prevNormal)) {
       assert(!(prevRepl && prevNormal))
-      row(i) := Mux(prevRepl, prevReplRow, prevNormalRow)
+      storedRow(i) := Mux(prevRepl, prevReplRow, prevNormalRow)
       haveBase(i) := true.B
     }
     val recv = response.fire && currentSet === set
     val normal = update.orR && currentSet === hint.set
+    fromCommit(i) := pending(i) && recv
+    when (fromCommit(i)) {
+      assert(haveBase(i) && prevRepl && !justAccepted(i), "Stale publication generation")
+    }
     when (pending(i) && (recv || normal)) {
       assert(!(recv && normal))
       assert(justAccepted(i) || io.debug.published(i) || (predecessors(i) & io.debug.published).orR)
-      row(i) := Mux(recv, committed, normalNext)
+      when (normal) { storedRow(i) := normalNext }
       haveBase(i) := true.B
     }
     when (io.debug.published(i)) {
@@ -501,7 +524,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   nextBase := Mux(direct, committed, s3Base)
   val late = Mux1H(commit.wayOH, lanes.map(v =>
     Mux(commit.hasInvalid, candidate(onInvalid(v)), candidate(onValid(v)))))
-  io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, candidate(s3Base))
+  io.replDirectoryS3Candidate := Mux(direct && !commit.retry, late, Mux1H(s3Select, rowHints))
   when (s3.valid) {
     assert(io.replDirectoryS3Candidate === candidate(nextBase), "Parallel refinement mismatch")
     assert(mask(pending)(s3.bits) && mask(w_dir_rd)(s3.bits) && mask(haveBase)(s3.bits), "S3 has no candidate owner")

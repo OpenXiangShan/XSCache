@@ -695,8 +695,21 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     }
   })
 
-  val replLockConflictVec = VecInit(storedConflictVec.zip(sameCycleConflictVec).map {
-    case (stored, sameCycle) => stored || sameCycle
+  // Earlier candidates for the same key can be compared independently of
+  // the table search. If another slot owns the key, i already conflicts.
+  // Otherwise only i itself can disqualify those earlier candidates.
+  val replLockConflictVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
+    val keySet = requestSet(req)
+    val keyWay = req.REPL_LOCK_WAY
+    val earlierMatch = balancedOr((0 until i).map { j =>
+      val earlier = io.toDir(j)
+      earlier.ReplLockCandidate && requestSet(earlier) === keySet && earlier.REPL_LOCK_WAY === keyWay
+    })
+    val self = effectiveLockTable(i)
+    val selfOwns = self.valid && self.set === keySet && self.wayOH(keyWay)
+    val conflict = storedConflictVec(i) || (earlierMatch && !selfOwns)
+    assert(conflict === (storedConflictVec(i) || sameCycleConflictVec(i)), "Hit-lock priority changed")
+    conflict
   })
 
   // A simultaneous ReplLock always wins its way against the engine victim read. Other existing
