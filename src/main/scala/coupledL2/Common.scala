@@ -403,6 +403,10 @@ class PrefetchRecv extends Bundle {
   val pf_en = Bool()
 }
 
+class L2PrefetchRecv extends PrefetchRecv {
+  val needT = Bool()
+}
+
 // custom l2 - l1 prefetch control interface
 class L2ToL1PfCtrl extends Bundle {
   val streamDegree = UInt(2.W)

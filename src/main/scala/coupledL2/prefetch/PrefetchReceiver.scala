@@ -33,13 +33,18 @@ case class PrefetchReceiverParams(n: Int = 32) extends PrefetchParameters {
   override val inflightEntries: Int = n
 }
 
+class PrefetchReceiverReq extends Bundle {
+  val addr = UInt(64.W)
+  val pfSource = UInt(MemReqSource.reqSourceBits.W)
+  val needT = Bool()
+
+  def isSbuffer: Bool = needT && pfSource === MemReqSource.NoWhere.id.U
+}
+
 class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   val io = IO(new Bundle {
     val enable = Input(Bool())
-    val recv_addr = Flipped(ValidIO(new Bundle() {
-      val addr = UInt(64.W)
-      val pfSource = UInt(MemReqSource.reqSourceBits.W)
-    }))
+    val recv_addr = Flipped(ValidIO(new PrefetchReceiverReq))
     val req = DecoupledIO(new PrefetchReq)
    })
 
@@ -47,11 +52,11 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   private val cstEnable = Constantin.createRecord("pfRcv_enable"+cacheParams.hartId.toString, initValue = 1)
   val enable = io.enable && cstEnable.orR
 
-  io.req.valid := enable && io.recv_addr.valid
+  io.req.valid := io.recv_addr.valid && (enable || io.recv_addr.bits.isSbuffer)
   io.req.bits.tag := parseFullAddress(io.recv_addr.bits.addr)._1
   io.req.bits.set := parseFullAddress(io.recv_addr.bits.addr)._2
   io.req.bits.vaddr.foreach(_ := 0.U)
-  io.req.bits.needT := false.B
+  io.req.bits.needT := io.recv_addr.bits.needT
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := io.recv_addr.bits.pfSource
   io.req.bits.cdpPfDepth.foreach(_ := 0.U)
