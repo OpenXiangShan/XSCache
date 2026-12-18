@@ -344,13 +344,18 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val p_unlock_source = Reg(UInt(mshrIndexWidth.W))
 
-  // Save the potential conflict payload without waiting for the lock
-  // reduction. Only a real diversion selects it. The normal next-state
-  // path absorbs it on the next edge, including any peer field updates.
-  val prefillStored = Reg(new L2Directory.Meta)
-  val conflictSnapshot = Reg(new L2Directory.Meta)
-  val useConflictSnapshot = RegNext(delayed_hit_lock_conflict, false.B)
-  val p_prefill_miss_meta = Mux(useConflictSnapshot, conflictSnapshot, prefillStored)
+  // Capture the hit metadata while the Directory resolves lock ownership.
+  // On conflict, select it for one cycle. The stored metadata then takes
+  // over with any local and peer updates applied.
+  val p_prefill_miss_meta_stored = Reg(new L2Directory.Meta)
+  val p_prefill_miss_meta_conflict = Reg(new L2Directory.Meta)
+  val p_prefill_miss_meta_conflict_en = RegNext(delayed_hit_lock_conflict, false.B)
+
+  val prefill_miss_meta = Mux(
+    p_prefill_miss_meta_conflict_en,
+    p_prefill_miss_meta_conflict,
+    p_prefill_miss_meta_stored
+  )
 
   // --------------------------------
   val issue_up_rd_compdata_first = Wire(Bool())
@@ -364,7 +369,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val rxreq_client = io.fromClientTable
   val p_rxreq_client = io.fromClientTable
 
-  val req_clients = Mux(p_prefill_any, p_prefill_miss_meta.clients, dirResult.clients)
+  val req_clients = Mux(p_prefill_any, prefill_miss_meta.clients, dirResult.clients)
 
   val rxreq_client_present = (rxreq_client.asUInt & dirResult_flowable.clients.asUInt).orR
   val p_rxreq_client_present = (p_rxreq_client.asUInt & req_clients.asUInt).orR
@@ -1475,7 +1480,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // The next value also feeds the replacement handoff, so a peer update on the
   // repl_done edge is included without writing the frozen local meta first.
   val prefill_meta_next = Wire(new L2Directory.Meta)
-  prefill_meta_next := p_prefill_miss_meta
+  prefill_meta_next := prefill_miss_meta
 
   val prefill_meta_wr_state = p_prefill_any && (meta_wr_state_UU ||
                                             meta_wr_state_US ||
@@ -1539,11 +1544,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   updatePrefill(prefill_meta_next, io.evt_meta_write_en, io.evt_meta_write_meta)
   updatePrefill(prefill_meta_next, io.snp_meta_write_en, io.snp_meta_write_meta)
 
-  prefillStored := prefill_meta_next
+  p_prefill_miss_meta_stored := prefill_meta_next
 
   io.prefill_active := p_prefill_any
-  io.prefill_meta_valid := p_prefill_miss && p_prefill_miss_meta.state =/= MetaState.I
-  io.prefill_meta := p_prefill_miss_meta
+  io.prefill_meta_valid := p_prefill_miss && prefill_miss_meta.state =/= MetaState.I
+  io.prefill_meta := prefill_miss_meta
 
   // --------------------------------
   val repl_tshr_meta_wr = p_prefill_any && repl_done
@@ -1740,7 +1745,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     s_rd_up_comp := false.B
   }
 
-  val up_txrsp_meta_state = Mux(p_prefill_any, p_prefill_miss_meta.state, dirResult.state)
+  val up_txrsp_meta_state = Mux(p_prefill_any, prefill_miss_meta.state, dirResult.state)
 
   val up_txrsp_opcode = ParallelPriorityMux(Seq(
     (s_rd_up_comp, CCHIOpcode.Comp.U)
@@ -1849,7 +1854,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     s_rd_up_compdata2 := false.B
   }
 
-  val up_txdat_meta_state = Mux(p_prefill_any, p_prefill_miss_meta.state, dirResult.state)
+  val up_txdat_meta_state = Mux(p_prefill_any, prefill_miss_meta.state, dirResult.state)
 
   val up_txdat_resp = ParallelPriorityMux(Seq(
     (p_rxreq_readunique, CCHIResp.UC.U),
@@ -1916,20 +1921,20 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   when (rxreq_fire) {
     p_prefill_miss := expect_miss_replace
     p_prefill_hit := false.B
-    prefillStored.state := dirResult_flowable.state
-    prefillStored.dirty := dirResult_flowable.dirty
-    prefillStored.clients := dirResult_flowable.clients
-    prefillStored.alias := dirResult_flowable.alias
+    p_prefill_miss_meta_stored.state := dirResult_flowable.state
+    p_prefill_miss_meta_stored.dirty := dirResult_flowable.dirty
+    p_prefill_miss_meta_stored.clients := dirResult_flowable.clients
+    p_prefill_miss_meta_stored.alias := dirResult_flowable.alias
     // The deferred decision and rxreq_fire are mutually exclusive.
-    prefillStored.prefetch := expect_miss_replace && (rxreq_stashshared || rxreq_stashunique)
+    p_prefill_miss_meta_stored.prefetch := expect_miss_replace && (rxreq_stashshared || rxreq_stashunique)
   }
 
   when (w_hit_lock_decision) {
-    conflictSnapshot.state := dirResult.state
-    conflictSnapshot.dirty := dirResult.dirty
-    conflictSnapshot.clients := dirResult.clients
-    conflictSnapshot.alias := dirResult.alias
-    conflictSnapshot.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+    p_prefill_miss_meta_conflict.state := dirResult.state
+    p_prefill_miss_meta_conflict.dirty := dirResult.dirty
+    p_prefill_miss_meta_conflict.clients := dirResult.clients
+    p_prefill_miss_meta_conflict.alias := dirResult.alias
+    p_prefill_miss_meta_conflict.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
   }
   when (delayed_hit_lock_conflict) { p_prefill_hit := true.B }
 
@@ -2248,7 +2253,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   val prefill_l1_grant_complete = io.prefill_meta_valid &&
-                                  p_prefill_miss_meta.clients.asUInt.orR &&
+                                  prefill_miss_meta.clients.asUInt.orR &&
                                   !w_s_rd_up_comp && !s_rd_up_comp &&
                                   !w_s_rd_up_compdata0 && !s_rd_up_compdata0 &&
                                   !w_s_rd_up_compdata2 && !s_rd_up_compdata2 &&
