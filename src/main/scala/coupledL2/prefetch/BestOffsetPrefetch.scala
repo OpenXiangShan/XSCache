@@ -984,5 +984,7 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("bop_drop_for_auto_disable", s0_fire && enable && !issueEnable)
   XSPerfAccumulate("bop_phase_auto_disable", phaseEnd && !issueEnable)
   XSPerfAccumulate("bop_student_takeover", s0_fire && studentSelectedEnable)
-  XSPerfAccumulate("bop_l2_feedback_control_drop", enable && s1_req_valid && io.fdbkDegree === 0.U)
+  XSPerfAccumulate("bop_l2_feedback_control_drop", PopCount(VecInit((0 until 2).map(lane =>
+    enable && s1_req_valid(lane) && io.fdbkDegree === 0.U
+  ))))
 }
