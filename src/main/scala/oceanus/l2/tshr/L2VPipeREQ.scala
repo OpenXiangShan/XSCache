@@ -153,6 +153,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val dirResult_flowable = io.tshr_dirResult_flowable
   val dirResult = io.tshr_dirResult
+  val repl = io.replacement
 
   val dnTxnID = (io.consts.tshrId << log2Ceil(sliceNum)) | io.consts.sliceIdx
 
@@ -357,6 +358,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     p_prefill_miss_meta_stored
   )
 
+  val repl_done = repl.resp.fire && !repl.resp.bits.retry
+
+  // Retain the victim through EvictBack stalls and retries.
+  val p_repl_victim_paddr = RegEnable(repl.resp.bits.paddr, repl_done)
+  val p_repl_victim_way = RegEnable(repl.resp.bits.way, repl_done)
+
   // --------------------------------
   val issue_up_rd_compdata_first = Wire(Bool())
   val issue_up_rd_comp = Wire(Bool())
@@ -411,26 +418,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   val w_s_unlock_ack = RegInit(false.B) // Waiting to schedule peer unlocking ack
 
-  val w_s_repl = RegInit(false.B) // Waiting for downstream and local commit permission
-  val s_repl = RegInit(false.B)   // Hold request through backpressure and allocation retries
-  val w_repl = RegInit(false.B)   // Exactly one response owed by this tracker
-  XSPerfAccumulate("req_wait_to_schedule", w_s_repl)
-  XSPerfAccumulate("req_scheduled", s_repl)
-  XSPerfAccumulate("req_wait_for_victim", w_repl)
-  val repl = io.replacement
-  repl.rd.valid := s_repl
-  repl.rd.bits.paddr := io.tshr_paddr
-  repl.rd.bits.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
-  repl.rd.bits.miss := p_prefill_miss
-  repl.resp.ready := w_repl
-  val repl_done = repl.resp.fire && !repl.resp.bits.retry
-
-  // EvictBack can stall or retry after the replacement response is consumed.
-  val p_repl_victim_paddr = RegEnable(repl.resp.bits.paddr, repl_done)
-  val p_repl_victim_way = RegEnable(repl.resp.bits.way, repl_done)
-
-  // Forward the selected way to a response issued on the handoff cycle.
-  val response_way = Mux(repl_done, repl.resp.bits.way, dirResult.way)
+  val w_s_repl = RegInit(false.B) // Waiting to schedule replacement
+  val s_repl = RegInit(false.B)   // Scheduling replacement request
+  val w_repl = RegInit(false.B)   // Waiting for replacement response
 
   val w_hit_lock_release = RegInit(false.B) // Waiting for the allocating response of a hit-way reservation
   val s_hit_lock_release = RegInit(false.B) // Scheduling hit-way reservation release with final allocating Directory Write-Back
@@ -1703,8 +1693,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.ds_rd_cancel := w_ds_resp && ds_cancel
   // ----------------------------------------------------------------
 
-  // -- Interactions with upstream CCHI TXRSP channel
+  // -- Way forwarding for upstream CCHI TXRSP and TXDAT
   val way_unresolved = p_prefill_any && !repl_done
+  val response_way = Mux(repl_done, repl.resp.bits.way, dirResult.way)
+  // ----------------------------------------------------------------
+
+  // -- Interactions with upstream CCHI TXRSP channel
   val up_txrsp_comp = io.UpTXRSP.fire && io.UpTXRSP.bits.Opcode === CCHIOpcode.Comp.U
 
   val allow_up_rd_comp = sa_resp_decided && 
@@ -1888,6 +1882,16 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // ----------------------------------------------------------------
 
   // -- Interactions with replacer and eviction through loop-back REQ
+  repl.rd.valid := s_repl
+  repl.rd.bits.paddr := io.tshr_paddr
+  repl.rd.bits.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
+  repl.rd.bits.miss := p_prefill_miss
+  repl.resp.ready := w_repl
+
+  XSPerfAccumulate("req_wait_to_schedule", w_s_repl)
+  XSPerfAccumulate("req_scheduled", s_repl)
+  XSPerfAccumulate("req_wait_for_victim", w_repl)
+
   val txreq_evictback_peer = io.UpTXEVB.fire
 
   val expect_replace_readonce = if (configInclusiveReadOnce) rxreq_readonce else false.B
