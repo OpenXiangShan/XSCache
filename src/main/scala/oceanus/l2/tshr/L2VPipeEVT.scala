@@ -39,8 +39,10 @@ class L2VPipeEVT(
     val peer_meta_write_state = Input(Bool())
 
     val tshr_meta_write_en = Output(new L2Directory.MetaWriteMask)
-    val releaseIntentFixed = Output(Bool())
-    val releaseIntentOnGrant = Output(Bool())
+    // These write intents qualify REQ replacement lock release only.
+    // The separate release port below supplies the way for policy updates.
+    val repl_lock_meta_write_fixed = Output(Bool())
+    val repl_lock_meta_write_on_grant = Output(Bool())
     val tshr_meta_write_meta = Output(new L2Directory.Meta)
 
     val EVT_active = Output(Bool())
@@ -246,13 +248,21 @@ class L2VPipeEVT(
     }
   }
 
-  // For release only: a peer stalling this commit already writes metadata,
-  // so the aggregate write intent need not wait for the peer decision.
-  io.releaseIntentFixed := evtRelease || (pIsWbFull && commitPending) ||
+  // Prefetch clearing, deferred WriteBackFull commit and clean Evict client
+  // removal do not depend on the current UpTXRSP grant. A peer that stalls
+  // the EVT commit already writes metadata, so it also blocks lock release.
+  // Include future EVT metadata writes here if they do not need a grant.
+  io.repl_lock_meta_write_fixed := evtRelease || (pIsWbFull && commitPending) ||
     (!pIsWbFull && state === sWaitCommit && dirHit)
-  io.releaseIntentOnGrant := pIsWbFull && state === sSendCompDBIDResp
+
+  // WriteBackFull sets dirty and clears the client bit on the CompDBIDResp
+  // handshake unless a peer defers the commit. L2TSHR checks EVT selection
+  // and the Directory proxy checks UpTXRSP readiness before blocking release.
+  // Include future EVT metadata writes triggered by this handshake here.
+  io.repl_lock_meta_write_on_grant := pIsWbFull && state === sSendCompDBIDResp
+
   assert(metaMask.asUInt.orR === (evtRelease || (!commitStall &&
-    (io.releaseIntentFixed || (io.releaseIntentOnGrant && io.UpTXRSP.ready)))))
+    (io.repl_lock_meta_write_fixed || (io.repl_lock_meta_write_on_grant && io.UpTXRSP.ready)))))
   io.tshr_meta_write_en := metaMask
   io.tshr_meta_write_meta := newMeta
 

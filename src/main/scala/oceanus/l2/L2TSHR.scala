@@ -751,8 +751,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // and response readiness. A new transaction must use the matching intent
   // class, or lock release can precede its metadata update.
   val fixed_change = !meta_drop && ((local_peer_writes &&
-    (vPipeEVT.io.releaseIntentFixed || meta_write_SNP_mask.asUInt.orR)) || vPipeREQ.io.release_meta_when_quiet)
-  val response_change = !meta_drop && local_peer_writes && vPipeEVT.io.releaseIntentOnGrant && UpTXRSP_arb.io.chosenOH(0)
+    (vPipeEVT.io.repl_lock_meta_write_fixed || meta_write_SNP_mask.asUInt.orR)) || vPipeREQ.io.release_meta_when_quiet)
+  val response_change = !meta_drop && local_peer_writes &&
+    vPipeEVT.io.repl_lock_meta_write_on_grant && UpTXRSP_arb.io.chosenOH(0)
   proxyDir.io.release_meta_fixed := fixed_change
   proxyDir.io.release_meta_on_ready := response_change
   proxyDir.io.response_ready := io.UpTXRSP.ready
