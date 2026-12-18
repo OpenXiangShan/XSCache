@@ -168,8 +168,8 @@ class L2ReplacementREQPort(c: L2DRRIPRSQConfig) extends Bundle {
 class L2ReplacementPort(c: L2DRRIPRSQConfig) extends Bundle {
   val req = new L2ReplacementREQPort(c)
   val repl_hit_update = Decoupled(new L2DRRIPRSQUpdatePayload(c))
-  val release = Decoupled(new L2DRRIPRSQUpdatePayload(c))
-  val releaseDone = Input(Bool())
+  val repl_release_update = Decoupled(new L2DRRIPRSQUpdatePayload(c))
+  val repl_release_update_done = Input(Bool())
 }
 
 // ============================================================================

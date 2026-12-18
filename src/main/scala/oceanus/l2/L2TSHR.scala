@@ -817,39 +817,39 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     // lifetime's way for its partial write, or mark all metadata valid.
     when (!meta_valid && local_peer_writes) { meta.way := evtRelease.bits }
   }
-  val release = io.replacement.release
-  val releasePayload = Reg(chiselTypeOf(release.bits))
-  val releasePending = RegInit(false.B)
-  val releaseWait = RegInit(false.B)
-  val releaseIdle = !releasePending && !releaseWait
+  val repl_release_update = io.replacement.repl_release_update
+  val repl_release_update_payload = Reg(chiselTypeOf(repl_release_update.bits))
+  val repl_release_update_pending = RegInit(false.B)
+  val repl_release_update_wait = RegInit(false.B)
+  val repl_release_update_idle = !repl_release_update_pending && !repl_release_update_wait
   when (evtRelease.valid && paramL2.enableDRRIPReleaseUpdate.B) {
-    assert(releaseIdle, "EVT release overwritten before completion")
-    releasePending := true.B
-    releasePayload := 0.U.asTypeOf(releasePayload)
-    releasePayload.DirRel := true.B
-    releasePayload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
-    releasePayload.wayOH := UIntToOH(evtRelease.bits, paramL2.ways)
-    releasePayload.localValid := meta_valid || meta_modified.prefetch
-    releasePayload.prefetch := meta.prefetch
-    releasePayload.wOnly := true.B
+    assert(repl_release_update_idle, "EVT release overwritten before completion")
+    repl_release_update_pending := true.B
+    repl_release_update_payload := 0.U.asTypeOf(repl_release_update_payload)
+    repl_release_update_payload.DirRel := true.B
+    repl_release_update_payload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    repl_release_update_payload.wayOH := UIntToOH(evtRelease.bits, paramL2.ways)
+    repl_release_update_payload.localValid := meta_valid || meta_modified.prefetch
+    repl_release_update_payload.prefetch := meta.prefetch
+    repl_release_update_payload.wOnly := true.B
   }
-  release.valid := releasePending
-  release.bits := releasePayload
-  when (release.fire) {
-    releasePending := false.B
+  repl_release_update.valid := repl_release_update_pending
+  repl_release_update.bits := repl_release_update_payload
+  when (repl_release_update.fire) {
+    repl_release_update_pending := false.B
     // In direct mode the selected handshake disposes of the hint. There
     // is no later completion, even if the tracker accepted the update.
-    releaseWait := !paramL2.enableUpdateDirectFire.B
+    repl_release_update_wait := !paramL2.enableUpdateDirectFire.B
   }
-  when (io.replacement.releaseDone) {
-    assert(releaseWait && !paramL2.enableUpdateDirectFire.B, "Unexpected release completion")
-    releaseWait := false.B
+  when (io.replacement.repl_release_update_done) {
+    assert(repl_release_update_wait && !paramL2.enableUpdateDirectFire.B, "Unexpected release completion")
+    repl_release_update_wait := false.B
   }
-  assert(!(releasePending && releaseWait))
-  tshr_wb_done_dir := proxyDir.io.wb_done && releaseIdle && !repl_hit_update_pending
-  rbeEVT.io.blockFromTSHR := !releaseIdle
-  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_pending", releasePending)
-  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_wait", releaseWait)
+  assert(!(repl_release_update_pending && repl_release_update_wait))
+  tshr_wb_done_dir := proxyDir.io.wb_done && repl_release_update_idle && !repl_hit_update_pending
+  rbeEVT.io.blockFromTSHR := !repl_release_update_idle
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_pending", repl_release_update_pending)
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_release_wait", repl_release_update_wait)
   XSPerfAccumulate(s"L2TSHR_${tshrId}_hit_pending", repl_hit_update_pending)
   when (tshr_dealloc) {
     assert(!repl_hit_update_en && !evtRelease.valid && !io.replacement.req.rd.valid && !victim.valid)
