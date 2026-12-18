@@ -277,7 +277,6 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val MAX_AGE = 15.U(4.W)
   val idxW    = log2Ceil(nMSHR)
   private val enableDirStateProbe = p(L2SliceDirStateProbeEnableKey)
-  private val enableVictimProbe = p(L2SliceVictimProbeEnableKey)
   private val blockRefillFaultMode = p(L2DirectoryBlockRefillFaultModeKey).U(2.W)
 
   // Timing-only payload pruning: corresponding valid/state controls retain reset
@@ -305,13 +304,6 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val replReadResp = Decoupled(new L2DRRIPRSQReplDirectoryReadResp(config))
     val replReadS3 = Output(Valid(UInt(idxW.W)))
     val replReadLateCandidate = Input(UInt(wayBits.W))
-    val victimProbe = Option.when(enableVictimProbe)(Output(new Bundle {
-      val candidate = UInt(wayBits.W)
-      val freeAtRead = UInt(config.ways.W)
-      val lockedNow = UInt(config.ways.W)
-      val hitReservations = UInt(config.ways.W)
-      val eligible = UInt(config.ways.W)
-    }))
     val debugStateWrite = if (enableDirStateProbe) {
       Some(Output(new Bundle {
         val valid = Bool()
@@ -746,13 +738,6 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // that are locked now, independent of the pipeline-captured free-way mask.
   val victimMask_s4 = freeWayMask_s4 & ~currentLockMask_s4 & ~replLockMask_s4
 
-  io.victimProbe.foreach { probe =>
-    probe.candidate := replWay
-    probe.freeAtRead := freeWayMask_s4
-    probe.lockedNow := currentLockMask_s4
-    probe.hitReservations := replLockMask_s4
-    probe.eligible := victimMask_s4
-  }
   // Resolve and forward a one-hot victim directly. Keep the original
   // invalid-first preference and fall back to the first eligible way.
   val preferredFree = preferredOH & victimMask_s4

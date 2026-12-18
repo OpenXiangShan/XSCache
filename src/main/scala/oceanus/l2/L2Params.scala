@@ -115,7 +115,6 @@ case class L2Params(
 
 case object L2ParamsKey extends Field[L2Params](L2Params())
 case object L2SliceDirStateProbeEnableKey extends Field[Boolean](false)
-case object L2SliceVictimProbeEnableKey extends Field[Boolean](false)
 
 trait HasL2Params extends HasCHIParameters {
 
