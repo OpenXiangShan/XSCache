@@ -164,6 +164,8 @@ class L2VPipeEVT(
 
   // A flit way suffices for the hint, not for the inclusive copyback checks.
   // Wait for this lifetime's metadata before granting the upstream DBID.
+  // TODO: This leaves the WayValid WriteBackFull bypass incomplete. Future work
+  // should remove its Directory-read dependency and this validation wait.
   when (state === sValidateWay && io.dir_read_done) {
     assert(dirResult.way === pWay, "EVT: WriteBackFull validation way mismatch")
     dirHit := dirResult.hit

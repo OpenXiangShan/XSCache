@@ -111,6 +111,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val tshr_enter_EVT_WayValid_Evict = tshr_enter_EVT && io.UpRXEVT.WayValid && io.UpRXEVT.Opcode === Evict.U
   // WayValid can start either EVT immediately. A dirty copyback also reads
   // the line in parallel to validate hit, way and state before CompDBIDResp.
+  // TODO: WayValid WriteBackFull still requests this validation read. Future work
+  // should let that case proceed without a Directory lookup.
   val tshr_enter_dirRead = tshr_enter_REQ || tshr_enter_SNP || tshr_enter_EVB ||
                            (tshr_enter_EVT && !tshr_enter_EVT_WayValid_Evict)
 
