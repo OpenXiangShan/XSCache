@@ -49,8 +49,13 @@ case class OpenLLCParam
   hartIds: Seq[Int] = Seq[Int](),
 
   // Network layer SAM
-  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0)
+  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
+
+  // Prefer clean victims in the self directory.
+  cleanFirst: Boolean = false
 ) {
+  require(!cleanFirst || replacement == "plru", "Clean-first replacement requires PLRU")
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

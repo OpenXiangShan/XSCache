@@ -249,42 +249,42 @@ class PseudoLRU(n_ways: Int) extends ReplacementPolicy {
     get_next_state(state, touch_way_sized, n_ways)
   }
 
-  /** @param state state_reg bits for this sub-tree
-    * @param tree_nways number of ways in this sub-tree
-    */
-  def get_replace_OH(state: UInt, tree_nways: Int): UInt = {
-    require(state.getWidth == (tree_nways-1), s"wrong state bits width ${state.getWidth} for $tree_nways ways")
+  def get_replace_OH(state: UInt, tree_nways: Int): UInt =
+    get_replace_OH(state, tree_nways, None)
 
-    // this algorithm recursively descends the binary tree, filling in the replacement one-hot from msb to lsb
-    if (tree_nways > 2) {
-      // we are at a branching node in the tree, so recurse
-      val right_nways: Int = 1 << (log2Ceil(tree_nways) - 1)  // number of ways in the right sub-tree
-      val left_nways:  Int = tree_nways - right_nways         // number of ways in the left sub-tree
-      val left_subtree_older  = state(tree_nways-2)
-      val left_subtree_state  = state.extract(tree_nways-3, right_nways-1)
-      val right_subtree_state = state(right_nways-2, 0)
+  // Override the PLRU bit only when exactly one subtree has a preferred way.
+  // An empty mask therefore follows the original tree at every level.
+  private def get_replace_OH(state: UInt, tree_nways: Int, preferred: Option[UInt]): UInt = {
+    require(state.getWidth == tree_nways - 1, s"wrong state bits width ${state.getWidth} for $tree_nways ways")
+    require(preferred.forall(_.getWidth == tree_nways))
 
-      if (left_nways > 1) {
-        // we are at a branching node in the tree with both left and right sub-trees, so recurse both sub-trees
-        Cat(Fill(left_nways, left_subtree_older) & get_replace_OH(left_subtree_state, left_nways),
-          Fill(right_nways, !left_subtree_older) & get_replace_OH(right_subtree_state, right_nways))
-      } else {
-        // we are at a branching node in the tree with only a right sub-tree, so recurse only right sub-tree
-        Cat(Fill(left_nways, left_subtree_older),
-          Fill(right_nways, !left_subtree_older) & get_replace_OH(right_subtree_state, right_nways))
-      }
-    } else if (tree_nways == 2) {
-      // we are at a leaf node at the end of the tree, so set the single replacement bit opposite of the state bit
-      Cat(state(0), !state(0))
-    } else {  // tree_nways <= 1
-      // we are at an empty node in an empty tree for 1 way, so return a single one bit for Chisel (no zero-width wires)
+    if (tree_nways == 1) {
       1.U(1.W)
+    } else {
+      val right_nways = 1 << (log2Ceil(tree_nways) - 1)
+      val left_nways = tree_nways - right_nways
+      val left_mask = preferred.map(_(tree_nways - 1, right_nways))
+      val right_mask = preferred.map(_(right_nways - 1, 0))
+      val older = state(tree_nways - 2)
+      val choose_left = (left_mask, right_mask) match {
+        case (Some(left), Some(right)) => Mux(left.orR === right.orR, older, left.orR)
+        case _ => older
+      }
+
+      val left = if (left_nways == 1) 1.U(1.W) else
+        get_replace_OH(state(tree_nways - 3, right_nways - 1), left_nways, left_mask)
+      val right = if (right_nways == 1) 1.U(1.W) else
+        get_replace_OH(state(right_nways - 2, 0), right_nways, right_mask)
+      Cat(Fill(left_nways, choose_left) & left, Fill(right_nways, !choose_left) & right)
     }
   }
 
   def get_replace_OH(state: UInt): UInt = get_replace_OH(state, n_ways)
 
   def get_replace_way(state: UInt): UInt = OHToUInt(get_replace_OH(state))
+
+  def get_replace_way(state: UInt, preferred: UInt): UInt =
+    OHToUInt(get_replace_OH(state, n_ways, Some(preferred)))
 
   def way = get_replace_way(state_reg)
   def miss = access(way)
