@@ -790,23 +790,23 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   meta_valid := proxyDir.io.rd_done
   // A single DirRd response per TSHR life. Capture the hit even if the
   // normal arbiter or this tracker is occupied. Retire only after admission.
-  val hit = io.replacement.hit
-  val hitPending = RegInit(false.B)
-  val hitPayload = Reg(chiselTypeOf(hit.bits))
-  val hitUpdate = io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId &&
+  val repl_hit_update = io.replacement.repl_hit_update
+  val repl_hit_update_pending = RegInit(false.B)
+  val repl_hit_update_payload = Reg(chiselTypeOf(repl_hit_update.bits))
+  val repl_hit_update_en = io.fromDir.DirRdResp && io.fromDir.TSHRID === io.consts.tshrId &&
     io.fromDir.META.hit && rrip_update
-  when (hitUpdate) {
-    assert(!hitPending)
-    hitPending := true.B
-    hitPayload := 0.U.asTypeOf(hitPayload)
-    hitPayload.DirRd := true.B
-    hitPayload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
-    hitPayload.wayOH := UIntToOH(io.fromDir.META.way, paramL2.ways)
-    hitPayload.prefetch := rrip_prefetch
+  when (repl_hit_update_en) {
+    assert(!repl_hit_update_pending)
+    repl_hit_update_pending := true.B
+    repl_hit_update_payload := 0.U.asTypeOf(repl_hit_update_payload)
+    repl_hit_update_payload.DirRd := true.B
+    repl_hit_update_payload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    repl_hit_update_payload.wayOH := UIntToOH(io.fromDir.META.way, paramL2.ways)
+    repl_hit_update_payload.prefetch := rrip_prefetch
   }
-  hit.valid := hitPending
-  hit.bits := hitPayload
-  when (hit.fire) { hitPending := false.B }
+  repl_hit_update.valid := repl_hit_update_pending
+  repl_hit_update.bits := repl_hit_update_payload
+  when (repl_hit_update.fire) { repl_hit_update_pending := false.B }
 
   // Capture the pre-edge local view while the ordinary EVT mask clears
   // prefetch. The masked DirWb is independent of policy admission or drops.
@@ -846,13 +846,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     releaseWait := false.B
   }
   assert(!(releasePending && releaseWait))
-  tshr_wb_done_dir := proxyDir.io.wb_done && releaseIdle && !hitPending
+  tshr_wb_done_dir := proxyDir.io.wb_done && releaseIdle && !repl_hit_update_pending
   rbeEVT.io.blockFromTSHR := !releaseIdle
   XSPerfAccumulate(s"L2TSHR_${tshrId}_release_pending", releasePending)
   XSPerfAccumulate(s"L2TSHR_${tshrId}_release_wait", releaseWait)
-  XSPerfAccumulate(s"L2TSHR_${tshrId}_hit_pending", hitPending)
+  XSPerfAccumulate(s"L2TSHR_${tshrId}_hit_pending", repl_hit_update_pending)
   when (tshr_dealloc) {
-    assert(!hitUpdate && !evtRelease.valid && !io.replacement.req.rd.valid && !victim.valid)
+    assert(!repl_hit_update_en && !evtRelease.valid && !io.replacement.req.rd.valid && !victim.valid)
   }
 
   // Data Storage Proxy

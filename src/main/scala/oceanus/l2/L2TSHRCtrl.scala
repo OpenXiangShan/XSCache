@@ -374,7 +374,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     replacement.io.replRd(i) <> port.req.rd
     port.req.retry := replacement.io.replRdRetry(i)
     port.req.resp <> replacement.io.replResp(i)
-    replacement.io.dirRd(i) <> port.hit
+    replacement.io.dirRd(i) <> port.repl_hit_update
     replacement.io.dirRel(i) <> port.release
     port.releaseDone := replacement.io.dirRelUpdateDone(i)
   }
