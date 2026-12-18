@@ -39,14 +39,14 @@ import xscache.coupledL2.utils._
 case class BOPParameters(
   scoreBits:      Int = 5,
   roundMax:       Int = 50,
-  badScore:       Int = 2,
+  badScore:       Int = 0,
   tlbReplayCnt:   Int = 10,
   dQEntries: Int = 64,
   dQLatency: Int = 300,
   dQMaxLatency: Int = 1024,
   studentPoolSize: Int = 8,
   studentCovThreshold: Int = 0,
-  issueGateEnable: Boolean = true,
+  issueGateEnable: Boolean = false,
   issueConfThreshold: Int = 14,
   offsetList: Seq[Int] = Seq(
     -256, -250, -243, -240, -225, -216, -200, -192, -180, -162,
