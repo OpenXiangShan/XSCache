@@ -39,14 +39,14 @@ import xscache.coupledL2.utils._
 case class BOPParameters(
   scoreBits:      Int = 5,
   roundMax:       Int = 50,
-  badScore:       Int = 2,
+  badScore:       Int = 0,
   tlbReplayCnt:   Int = 10,
   dQEntries: Int = 64,
   dQLatency: Int = 300,
   dQMaxLatency: Int = 1024,
   studentPoolSize: Int = 8,
   studentCovThreshold: Int = 0,
-  issueGateEnable: Boolean = true,
+  issueGateEnable: Boolean = false,
   issueConfThreshold: Int = 14,
   offsetList: Seq[Int] = Seq(
     -256, -250, -243, -240, -225, -216, -200, -192, -180, -162,
@@ -234,6 +234,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
     val selectedOffset = Output(UInt(offsetWidth.W))
     val selectedValid = Output(Bool())
     val selectedEnable = Output(Bool())
+    val selectedSecondOffset = Output(SInt(offsetWidth.W))
+    val selectedSecondValid = Output(Bool())
   })
 
   private def absOffset(offset: SInt): UInt = {
@@ -286,6 +288,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   val selectedOffset = RegInit(1.S(offsetWidth.W))
   val selectedValid = RegInit(false.B)
   val selectedEnable = RegInit(false.B)
+  val selectedSecondOffset = RegInit(0.S(offsetWidth.W))
+  val selectedSecondValid = RegInit(false.B)
   val phaseTrainCount = RegInit(0.U(studentPhaseTrainBits.W))
   val endHasMatch = RegInit(false.B)
   val endIssueEn = RegInit(false.B)
@@ -294,6 +298,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   val endVictimIdx = RegInit(0.U(studentPoolIdxBits.W))
   val endWorstIdx = RegInit(0.U(studentPoolIdxBits.W))
   val endBestIdx = RegInit(0.U(studentPoolIdxBits.W))
+  val endRunnerIdx = RegInit(0.U(studentPoolIdxBits.W))
+  val endRunnerValid = RegInit(false.B)
   val endTrainCount = RegInit(0.U(studentPhaseTrainBits.W))
   val endTeacherOffset = RegInit(0.U(offsetWidth.W))
 
@@ -315,13 +321,6 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   val bestIdx = SelectByFn(selectInputs, pool.toSeq, isBetter, Some("bestSelect"))
   val worstIdx = SelectByFn(selectInputs, pool.toSeq, isWorse, Some("worstSelect"))
   val victimIdx = SelectByFn(selectInputs, pool.toSeq, isVictim, Some("victimSelect"))
-  // Count the runner-up's extra coverage on the same training events as the winner.
-  val runnerInputs = selectInputs.zipWithIndex.map { case (in, i) =>
-    val item = WireInit(in)
-    item.valid := in.valid && bestIdx.bits =/= i.U
-    item
-  }
-  val runner = SelectByFn(runnerInputs, pool.toSeq, isBetter, Some("runnerSelect"))
   val overlap = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(studentPhaseTrainBits.W))))
   for (i <- pool.indices) {
     overlap(i)(i) := pool(i).curPhaseCov
@@ -336,11 +335,24 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
       overlap(j)(i) := both
     }
   }
-  val extra = pool(runner.bits).curPhaseCov - overlap(bestIdx.bits)(runner.bits)
+
+  // Rank the other candidates by coverage not already provided by the primary offset.
+  val marginalPool = Wire(Vec(studentPoolSize, new StudentPoolEntry))
+  for (i <- pool.indices) {
+    marginalPool(i) := pool(i)
+    marginalPool(i).curPhaseCov := pool(i).curPhaseCov - overlap(bestIdx.bits)(i)
+  }
+  val runnerInputs = selectInputs.zipWithIndex.map { case (in, i) =>
+    val item = WireInit(in)
+    item.valid := in.valid && bestIdx.valid && bestIdx.bits =/= i.U
+    item
+  }
+  val runner = SelectByFn(runnerInputs, marginalPool.toSeq, isBetter, Some("marginalSelect"))
+  val extra = marginalPool(runner.bits).curPhaseCov
   XSPerfAccumulate("student_second_phases", io.teacherPhaseEnd && runner.valid)
   XSPerfAccumulate("student_second_extra", Mux(io.teacherPhaseEnd && runner.valid, extra, 0.U))
   XSPerfAccumulate("student_top_coverage", Mux(io.teacherPhaseEnd && bestIdx.valid, pool(bestIdx.bits).curPhaseCov, 0.U))
-  emitOffsetDistCounters("student_second_offset", pool(runner.bits).offset, io.teacherPhaseEnd && runner.valid)
+  emitOffsetDistCounters("student_second_offset", marginalPool(runner.bits).offset, io.teacherPhaseEnd && runner.valid)
 
   val matchVec = VecInit(pool.map { t =>
     t.valid && io.teacherIssueEnable && (io.teacherBestOffset.asSInt === t.offset)
@@ -370,6 +382,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
       endVictimIdx := victimIdx.bits
       endWorstIdx := worstIdx.bits
       endBestIdx := bestIdx.bits
+      endRunnerIdx := runner.bits
+      endRunnerValid := runner.valid
       endTrainCount := phaseTrainCount
       endTeacherOffset := io.teacherBestOffset
       state := s_phaseEnd
@@ -389,6 +403,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
     selectedValid := endSelectedValid
     selectedOffset := endSelectedOffset
     selectedEnable := endSelectedEnable
+    selectedSecondOffset := pool(endRunnerIdx).offset
+    selectedSecondValid := endSelectedEnable && endRunnerValid
 
     // Update PhaseCov counters
     pool.foreach { entry =>
@@ -428,6 +444,8 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
   io.selectedOffset := selectedOffset.asUInt
   io.selectedValid := selectedValid
   io.selectedEnable := selectedEnable
+  io.selectedSecondOffset := selectedSecondOffset
+  io.selectedSecondValid := selectedSecondValid
 
   XSPerfAccumulate("student_phase_end", state === s_phaseEnd)
   XSPerfAccumulate("student_injected", state === s_phaseEnd && endIssueEn && !endHasMatch)
@@ -514,7 +532,7 @@ class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
 
 class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends BOPModule{
   val io = IO(new Bundle() {
-    val in_req = Flipped(DecoupledIO(new BopReqBundle))
+    val in_req = Flipped(Vec(2, DecoupledIO(new BopReqBundle)))
     val tlb_req = new L2ToL1TlbIO(nRespDups = 1)
     val out_req = DecoupledIO(new PrefetchReq)
     val out_issueOffset = Output(SInt(offsetWidth.W))
@@ -528,8 +546,6 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   val pf_req_arb = Module(new TwoLevelRRArbiter(new PrefetchReq, REQ_FILTER_SIZE))
   ArbPerf(tlb_req_arb, "bop_tlb_req_arb")
   ArbPerf(pf_req_arb, "bop_pf_req_arb")
-
-  def wayMap[T <: Data](f: Int => T) = VecInit((0 until REQ_FILTER_SIZE).map(f))
 
   def alloc_entry(i: Int, e: BopReqBufferEntry): Unit = {
     valids(i) := true.B
@@ -554,6 +570,12 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
       e.source === req.source
   }
 
+  def isSameBopReq(lhs: BopReqBundle, rhs: BopReqBundle): Bool = {
+    get_block_addr(lhs.full_vaddr) === get_block_addr(rhs.full_vaddr) &&
+      lhs.needT === rhs.needT &&
+      lhs.source === rhs.source
+  }
+
   /* timing description:
    * entry    : s0 look up, s1 update & replace
    * tlb      : s0 arbiter, s1 send tlb req, s2 receive tlb resp, s3 receive pmp resp
@@ -561,7 +583,9 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
    */
 
   // add a cycle for timing
-  io.in_req.ready := true.B
+  for (lane <- 0 until 2) {
+    io.in_req(lane).ready := true.B
+  }
   tlb_req_arb.io.out.ready := true.B
   io.tlb_req.req.valid := RegNext(tlb_req_arb.io.out.valid)
   io.tlb_req.req.bits := RegEnable(tlb_req_arb.io.out.bits, tlb_req_arb.io.out.valid)
@@ -579,43 +603,78 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   )).asSInt
 
   /* s0: entries look up */
-  val prev_in_valid = RegNext(io.in_req.valid, false.B)
-  val prev_in_req = RegNext(io.in_req.bits)
-  val prev_in_flag = get_block_addr(prev_in_req.full_vaddr)
-  // s1 entry update
+  val prev_in_valid = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val prev_in_req = Reg(Vec(2, new BopReqBundle))
+  val s1_valid = RegInit(VecInit(Seq.fill(2)(false.B)))
+  val s1_in_req = Reg(Vec(2, new BopReqBundle))
+  val s1_invalid_oh = RegInit(VecInit(Seq.fill(2)(0.U(REQ_FILTER_SIZE.W))))
+  val s1_pf_fire_oh = RegNext(VecInit(pf_req_arb.io.in.map(_.fire)).asUInt, 0.U)
+  val s1_tlb_fire_oh = RegNext(VecInit(tlb_req_arb.io.in.map(_.fire)).asUInt, 0.U)
+
+  val s0_in_req = Wire(Vec(2, new BopReqBundle))
+  val s0_match_oh = Wire(Vec(2, UInt(REQ_FILTER_SIZE.W)))
+  val s0_match = Wire(Vec(2, Bool()))
+  val s0_conflict_prev = Wire(Vec(2, Bool()))
+  val s0_same_cycle_duplicate = Wire(Vec(2, Bool()))
+  val s0_req_valid = Wire(Vec(2, Bool()))
+  val s0_invalid_oh = Wire(Vec(2, UInt(REQ_FILTER_SIZE.W)))
+
+  for (lane <- 0 until 2) {
+    s0_in_req(lane) := io.in_req(lane).bits
+    prev_in_valid(lane) := io.in_req(lane).valid
+    prev_in_req(lane) := io.in_req(lane).bits
+    s0_match_oh(lane) := VecInit(entries.indices.map(i => isEqualBopReq(i, s0_in_req(lane)))).asUInt
+    s0_match(lane) := s0_match_oh(lane).orR
+    s0_conflict_prev(lane) := (0 until 2).map(i =>
+      prev_in_valid(i) && get_block_addr(prev_in_req(i).full_vaddr) === get_block_addr(s0_in_req(lane).full_vaddr)
+    ).reduce(_ || _)
+  }
+  s0_same_cycle_duplicate(0) := false.B
+  s0_same_cycle_duplicate(1) := io.in_req(0).valid && isSameBopReq(s0_in_req(0), s0_in_req(1))
+
+  val reserved = VecInit((0 until REQ_FILTER_SIZE).map(i =>
+    (0 until 2).map(lane => s1_valid(lane) && s1_invalid_oh(lane)(i)).reduce(_ || _)
+  ))
+  val free_lane0 = VecInit((0 until REQ_FILTER_SIZE).map(i => !valids(i) && !reserved(i))).asUInt
+  val has_free_lane0 = free_lane0.orR
+  s0_invalid_oh(0) := PriorityEncoderOH(free_lane0)
+  s0_req_valid(0) := io.in_req(0).valid && !s0_conflict_prev(0) && !s0_match(0) && has_free_lane0
+
+  val free_lane1 = free_lane0 & ~(s0_invalid_oh(0) & Fill(REQ_FILTER_SIZE, s0_req_valid(0)))
+  val has_free_lane1 = free_lane1.orR
+  s0_invalid_oh(1) := PriorityEncoderOH(free_lane1)
+  s0_req_valid(1) := io.in_req(1).valid && !s0_conflict_prev(1) && !s0_match(1) &&
+    !s0_same_cycle_duplicate(1) && has_free_lane1
+
+  // Reserve the selected slots until the next-cycle entry write completes.
+  for (lane <- 0 until 2) {
+    s1_valid(lane) := s0_req_valid(lane)
+    s1_in_req(lane) := s0_in_req(lane)
+    s1_invalid_oh(lane) := s0_invalid_oh(lane)
+  }
   val alloc = Wire(Vec(REQ_FILTER_SIZE, Bool()))
-
-  val s0_in_req = io.in_req.bits
-  val s0_in_flag = get_block_addr(s0_in_req.full_vaddr)
-  val s0_conflict_prev = prev_in_valid && s0_in_flag === prev_in_flag
-  val s0_match_oh = VecInit(entries.indices.map(i => isEqualBopReq(i, s0_in_req))).asUInt
-  val s0_match = Cat(s0_match_oh).orR
-
-  val s0_invalid_vec = wayMap(w => !valids(w) && !alloc(w))
-  val s0_has_invalid_way = s0_invalid_vec.asUInt.orR
-  val s0_invalid_oh = PriorityEncoderOH(s0_invalid_vec).asUInt
-
-  val s0_req_valid = io.in_req.valid && !s0_conflict_prev && !s0_match && s0_has_invalid_way
   val s0_tlb_fire_oh = VecInit(tlb_req_arb.io.in.map(_.fire)).asUInt
   val s0_pf_fire_oh = VecInit(pf_req_arb.io.in.map(_.fire)).asUInt
   //val s0_access_way = Mux(s0_match, OHToUInt(s0_match_oh), OHToUInt(s0_replace_oh))
   //when(s0_req_valid){
   //  replacement.access(s0_access_way)
   //}
-  XSPerfAccumulate("recv_req", io.in_req.valid)
-  XSPerfAccumulate("recv_req_drop_conflict", io.in_req.valid && s0_conflict_prev)
-  XSPerfAccumulate("recv_req_drop_match", io.in_req.valid && !s0_conflict_prev && s0_match)
-  XSPerfAccumulate("recv_req_drop_full", io.in_req.valid && !s0_conflict_prev && !s0_match && !s0_has_invalid_way)
+  XSPerfAccumulate("recv_req", PopCount(VecInit(io.in_req.map(_.valid))))
+  XSPerfAccumulate("recv_req_drop_conflict", PopCount(VecInit((0 until 2).map(i => io.in_req(i).valid && s0_conflict_prev(i)))))
+  XSPerfAccumulate("recv_req_drop_match", PopCount(VecInit((0 until 2).map(i =>
+    io.in_req(i).valid && !s0_conflict_prev(i) && (s0_match(i) || s0_same_cycle_duplicate(i))
+  ))))
+  XSPerfAccumulate("recv_req_drop_full", PopCount(VecInit((0 until 2).map(i =>
+    io.in_req(i).valid && !s0_conflict_prev(i) && !s0_match(i) && !s0_same_cycle_duplicate(i) &&
+      !(if (i == 0) has_free_lane0 else has_free_lane1)
+  ))))
 
 
   /* s1 update and replace */
-  val s1_valid = RegNext(s0_req_valid, false.B)
-  val s1_in_req = RegNext(s0_in_req)
-  val s1_invalid_oh = RegNext(s0_invalid_oh)
-  val s1_pf_fire_oh = RegNext(s0_pf_fire_oh, 0.U)
-  val s1_tlb_fire_oh = RegNext(s0_tlb_fire_oh, 0.U)
-  val s1_alloc_entry = Wire(new BopReqBufferEntry)
-  s1_alloc_entry.fromBopReqBundle(s1_in_req)
+  val s1_alloc_entry = Wire(Vec(2, new BopReqBufferEntry))
+  for (lane <- 0 until 2) {
+    s1_alloc_entry(lane).fromBopReqBundle(s1_in_req(lane))
+  }
 
   /* s2 tlb resp */
   val s2_tlb_fire_oh = RegNext(s1_tlb_fire_oh, 0.U)
@@ -632,7 +691,8 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   val pf_fired = Wire(Vec(REQ_FILTER_SIZE, Bool()))
   val tlb_fired = Wire(Vec(REQ_FILTER_SIZE, Bool()))
   for ((e, i) <- entries.zipWithIndex){
-    alloc(i) := s1_valid && s1_invalid_oh(i)
+    val laneAlloc = VecInit((0 until 2).map(lane => s1_valid(lane) && s1_invalid_oh(lane)(i))).asUInt
+    alloc(i) := laneAlloc.orR
     pf_fired(i) := s0_pf_fire_oh(i)
     exp_drop(i) := s3_tlb_fire_oh(i) && s3_tlb_resp_valid && !s3_tlb_resp.miss && (
       s3_tlb_resp.excp.head.pf.ld || s3_tlb_resp.excp.head.gpf.ld || s3_tlb_resp.excp.head.af.ld ||
@@ -664,7 +724,7 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
     }
     // new data: update data
     when(alloc(i)){
-      alloc_entry(i, s1_alloc_entry)
+      alloc_entry(i, s1_alloc_entry(OHToUInt(laneAlloc)))
     }
   }
 
@@ -690,7 +750,7 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   XSPerfAccumulate("entry_miss_first_replay", PopCount(miss_first_replay))
   XSPerfAccumulate("entry_miss_drop", PopCount(miss_drop))
   XSPerfAccumulate("entry_excp", PopCount(exp_drop))
-  XSPerfAccumulate("entry_merge", io.in_req.valid && s0_match)
+  XSPerfAccumulate("entry_merge", PopCount(VecInit((0 until 2).map(i => io.in_req(i).valid && s0_match(i)))))
   XSPerfAccumulate("entry_pf_fire", PopCount(pf_fired))
 
   /*
@@ -805,10 +865,10 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val student = Module(new StudentCoverageLearner("vbop"))
   val studentTrainReady = student.io.ready
 
-  val s1_req_valid = RegInit(false.B)
+  val s1_req_valid = RegInit(VecInit(Seq.fill(2)(false.B)))
   val s0_ready, s1_ready = WireInit(false.B)
   val s0_fire = s0_ready && io.train.valid
-  val s1_fire = s1_ready && s1_req_valid
+  val s1_fire = s1_ready && s1_req_valid.asUInt.orR
 
   /* s0 train */
   val phaseEnd = scoreTable.io.phaseEndPulse
@@ -816,15 +876,32 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val teacherDisable = scoreTable.io.prefetchDisable
   val studentSelectedOffset = student.io.selectedOffset
   val studentSelectedEnable = student.io.selectedEnable
-  val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset, teacherOffset)
+  val issueOffset = Mux(studentSelectedEnable, studentSelectedOffset.asSInt, teacherOffset.asSInt)
+  val secondIssueOffset = student.io.selectedSecondOffset
+  val secondIssueEnable = studentSelectedEnable && student.io.selectedSecondValid && secondIssueOffset =/= issueOffset
   val issueGate = if (issueGateEnable) issueConf(phaseEnd, teacherDisable) else true.B
   val issueEnable = (studentSelectedEnable || !teacherDisable) && issueGate
   // NOTE: vaddr from l1 to l2 has no offset bits
   val s0_oldFullAddr = Cat(io.train.bits.vaddr.getOrElse(0.U), 0.U(offsetBits.W))
   val s0_oldFullAddrNoOff = s0_oldFullAddr(s0_oldFullAddr.getWidth-1, offsetBits)
-  val s0_newFullAddr = s0_oldFullAddr + signedExtend((issueOffset << offsetBits), fullAddrBits)
-  val s0_newPaddr = io.train.bits.addr + signedExtend((issueOffset << offsetBits), fullAddressBits)
-  val s0_crossPage = getPPN(s0_newFullAddr) =/= getPPN(s0_oldFullAddr) // unequal tags
+  val issueOffsets = Seq(issueOffset, secondIssueOffset)
+  val s0_newFullAddrs = VecInit(issueOffsets.map(offset =>
+    s0_oldFullAddr + signedExtend((offset.asUInt << offsetBits), fullAddrBits)
+  ))
+  val s0_newPaddrs = VecInit(issueOffsets.map(offset =>
+    io.train.bits.addr + signedExtend((offset.asUInt << offsetBits), fullAddressBits)
+  ))
+  val s0_samePage = VecInit(s0_newFullAddrs.map(addr => getPPN(addr) === getPPN(s0_oldFullAddr)))
+  val s0_issue_reqs = Wire(Vec(2, new BopReqBundle))
+  for (lane <- 0 until 2) {
+    s0_issue_reqs(lane).full_vaddr := s0_newFullAddrs(lane)
+    s0_issue_reqs(lane).needT := io.train.bits.needT
+    s0_issue_reqs(lane).source := io.train.bits.source
+    s0_issue_reqs(lane).isBOP := true.B
+    s0_issue_reqs(lane).issueOffset := issueOffsets(lane)
+    s0_issue_reqs(lane).samePagePaddrValid := s0_samePage(lane)
+    s0_issue_reqs(lane).samePagePaddr := s0_newPaddrs(lane)
+  }
 
   // All lookups use the same accepted VA. Queries have priority over delay writes.
   delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
@@ -868,34 +945,29 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("bitmap_student_trials", Mux(s0_fire, PopCount(student.io.valids), 0.U))
 
   /* s1 get or send req */
-  val s1_needT = RegEnable(io.train.bits.needT, s0_fire)
-  val s1_source = RegEnable(io.train.bits.source, s0_fire)
-  val s1_newFullAddr = RegEnable(s0_newFullAddr, s0_fire)
-  val s1_newPaddr = RegEnable(s0_newPaddr, s0_fire)
-  val s1_issueOffset = RegEnable(issueOffset.asSInt, s0_fire)
-  val s1_samePagePaddrValid = RegEnable(!s0_crossPage, s0_fire)
+  val s1_issue_reqs = Reg(Vec(2, new BopReqBundle))
+  when(s0_fire) {
+    s1_issue_reqs := s0_issue_reqs
+  }
 
   s0_ready := delayQueue.io.in.ready && scoreTable.io.ready && studentTrainReady && s1_ready
-  s1_ready := reqFilter.io.in_req.ready || !s1_req_valid
+  s1_ready := (0 until 2).map(lane => !s1_req_valid(lane) || reqFilter.io.in_req(lane).ready).reduce(_ && _)
 
   when(s0_fire) {
-    s1_req_valid := enable && issueEnable
+    s1_req_valid(0) := enable && issueEnable
+    s1_req_valid(1) := enable && issueEnable && secondIssueEnable
   }.elsewhen(s1_fire){
-    s1_req_valid := false.B
+    s1_req_valid.foreach(_ := false.B)
   }
 
   io.train.ready := s0_ready
   io.resp.ready := true.B
   io.tlb_req.resp.ready := true.B
 
-  reqFilter.io.in_req.valid := enable && s1_req_valid && io.fdbkDegree > 0.U
-  reqFilter.io.in_req.bits.full_vaddr := s1_newFullAddr
-  reqFilter.io.in_req.bits.needT := s1_needT
-  reqFilter.io.in_req.bits.source := s1_source
-  reqFilter.io.in_req.bits.isBOP := true.B
-  reqFilter.io.in_req.bits.issueOffset := s1_issueOffset
-  reqFilter.io.in_req.bits.samePagePaddrValid := s1_samePagePaddrValid
-  reqFilter.io.in_req.bits.samePagePaddr := s1_newPaddr
+  for (lane <- 0 until 2) {
+    reqFilter.io.in_req(lane).valid := enable && s1_req_valid(lane) && io.fdbkDegree > 0.U
+    reqFilter.io.in_req(lane).bits := s1_issue_reqs(lane)
+  }
 
   io.tlb_req <> reqFilter.io.tlb_req
   io.req <> reqFilter.io.out_req
