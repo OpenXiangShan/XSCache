@@ -81,17 +81,7 @@ Usage: Top_L2Top [<--option> <values>]
       --tshr <tshr_num>         specify the number of TSHRs (mshrSize), 32 by
                                 default; must be >= 4, power of two recommended
       --l2-drrip-release-update <0|1>
-                                enable DRRIP release updates through DirRel,
-                                1 (on) by default
-      --l2-drrip-use-sram <0|1> select the RRIP SRAM+CAM backend (1, default)
-                                or the FF backend (0)
-      --l2-origin-use-sram <0|1>
-                                use origin SRAM (1, default) or origin FF (0)
-      --l2-dirrel-arbitration <mode>
-                                dirrel-high, rr (default), or dirrel-low
-      --l2-dirrel-single-cycle <0|1>
-                                enable single-cycle DirRel (0, default); requires
-                                RRIP SRAM with origin FF
+                                enable DRRIP updates on EVT release (1, default)
       --l2-hitfp-all <0|1>      set all four hit fast paths (1, default)
       --l2-hitfp-ds-flow <0|1>  flow the DS response into the REQ wait (1, default)
       --l2-hitfp-ds-issue <0|1> issue CompData on the DS response (1, default)
@@ -117,11 +107,7 @@ Usage: Top_L2Top [<--option> <values>]
 
   var numSlices = 4
   var numTshr = 32
-  var drripUseSRAM = true
-  var originUseSRAM = false
   var enableDRRIPReleaseUpdate = true
-  var dirRelArbitration = "rr"
-  var dirRelSingleCycle = true
   var hitfpAll = true
   var hitfpDsRespFlow = true
   var hitfpDsRespIssue = true
@@ -138,13 +124,6 @@ Usage: Top_L2Top [<--option> <values>]
     case (Array("--tshr", value), i) => (numTshr = value.toInt, i)
     case (Array("--l2-drrip-release-update", value), i) =>
       (enableDRRIPReleaseUpdate = parseBoolean("--l2-drrip-release-update", value), i)
-    case (Array("--l2-drrip-use-sram", value), i) =>
-      (drripUseSRAM = parseBoolean("--l2-drrip-use-sram", value), i)
-    case (Array("--l2-dirrel-arbitration", value), i) => (dirRelArbitration = value, i)
-    case (Array("--l2-origin-use-sram", value), i) =>
-      (originUseSRAM = parseBoolean("--l2-origin-use-sram", value), i)
-    case (Array("--l2-dirrel-single-cycle", value), i) =>
-      (dirRelSingleCycle = parseBoolean("--l2-dirrel-single-cycle", value), i)
     // hit fast paths default on; --l2-hitfp-all sets all four, the
     // individual options after it override selectively
     case (Array("--l2-hitfp-all", value), i) =>
@@ -193,11 +172,7 @@ Usage: Top_L2Top [<--option> <values>]
       hasMbist = true,
       hasSramCtl = false,
       dataECC = Some("secded"),
-      drripUseSRAM = drripUseSRAM,
-      originUseSRAM = originUseSRAM,
       enableDRRIPReleaseUpdate = enableDRRIPReleaseUpdate,
-      dirRelArbitration = dirRelArbitration,
-      dirRelSingleCycle = dirRelSingleCycle,
       hitFastPathDsRespFlow = hitfpDsRespFlow,
       hitFastPathDsRespIssue = hitfpDsRespIssue,
       hitFastPathDirRespFlow = hitfpDirRespFlow,

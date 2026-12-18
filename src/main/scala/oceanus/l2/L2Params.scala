@@ -75,14 +75,7 @@ case class L2Params(
     hasSramCtl: Boolean = false,
     dataECC: Option[String] = Some("secded"),
     replacement: String = "drrip",
-    // The generation entry points still supply these legacy defaults. Both
-    // policy arrays are now banked SRAMs and the engine schedules releases.
-    drripUseSRAM: Boolean = true,
-    originUseSRAM: Boolean = false,
     enableDRRIPReleaseUpdate: Boolean = true,
-    dirRelArbitration: String = "rr",
-    dirRelSingleCycle: Boolean = true,
-    enableDRRIPEntranceReleaseUpdate: Boolean = true,
     enableDnRxInputPipeline: Boolean = true,
     enableUpRxInputPipeline: Boolean = true,
     dnRxSnpInputMode: String = "skid",
@@ -115,8 +108,6 @@ case class L2Params(
     Seq(dnTxReqOutputMode, dnTxRspOutputMode, dnTxDatOutputMode).foreach(mode =>
       require(Seq("direct", "skid_half", "skid").contains(mode),
         s"Downstream TX output mode must be direct, skid_half, or skid: $mode"))
-    require(drripUseSRAM && !originUseSRAM && dirRelSingleCycle && dirRelArbitration == "rr",
-      "The dedicated replacement engine does not support legacy storage or DirRel overrides")
     require(replacement == "drrip", s"Oceanus L2 supports only drrip, got $replacement")
 }
 
