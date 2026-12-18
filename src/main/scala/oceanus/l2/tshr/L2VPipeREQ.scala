@@ -251,7 +251,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val w_hit_lock_decision = RegInit(false.B)
   val delayed_hit_lock_conflict = w_hit_lock_decision && io.repl_lock_conflict
   val delayed_hit_lock_accept = w_hit_lock_decision && !io.repl_lock_conflict
-  val p_hit_lock_way = Reg(UInt(wayBits.W))
 
   val p_prefill_miss = RegInit(false.B)
   val p_prefill_hit = RegInit(false.B)
@@ -344,6 +343,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val p_cbwrdata_meta = Reg(new L2Directory.Meta) 
 
   val p_unlock_source = Reg(UInt(mshrIndexWidth.W))
+
+  // Keep the binary way for arbitration and release. Capture its one-hot
+  // form in parallel so the Directory can compare it directly with refill locks.
+  val hit_lock_way_en = rxreq_fire && rxreq_hit_lock_candidate
+  val p_hit_lock_way = RegEnable(dirResult_flowable.way, hit_lock_way_en)
+  val p_hit_lock_way_oh = RegEnable(UIntToOH(dirResult_flowable.way, paramL2.ways), hit_lock_way_en)
 
   // Capture the hit metadata while the Directory resolves lock ownership.
   // On conflict, select it for one cycle. The stored metadata then takes
@@ -2028,18 +2033,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.repl_lock_candidate := w_hit_lock_decision
   io.repl_lock_req := delayed_hit_lock_accept
   io.repl_lock_way := p_hit_lock_way
-  // The table lookup has a much larger fanout than the same-cycle
-  // comparator. Hold a decoded key beside the binary release way.
-  val heldWayOH = RegEnable(UIntToOH(dirResult_flowable.way, paramL2.ways),
-    rxreq_fire && rxreq_hit_lock_candidate)
-  io.repl_lock_held_oh := heldWayOH
+  io.repl_lock_held_oh := p_hit_lock_way_oh
+  io.repl_lock_release := s_hit_lock_release
 
   // Both keys are captured together and valid from the decision through release.
   when (w_hit_lock_decision || w_hit_lock_release || s_hit_lock_release) {
-    assert(heldWayOH === UIntToOH(p_hit_lock_way, paramL2.ways), "Inconsistent stored conflict key")
+    assert(p_hit_lock_way_oh === UIntToOH(p_hit_lock_way, paramL2.ways), "Inconsistent stored conflict key")
   }
-
-  io.repl_lock_release := s_hit_lock_release
 
   when (w_hit_lock_decision) {
     w_hit_lock_decision := false.B
@@ -2048,9 +2048,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   when (rxreq_fire) {
     w_hit_lock_decision := rxreq_hit_lock_candidate
-    when (rxreq_hit_lock_candidate) {
-      p_hit_lock_way := dirResult_flowable.way
-    }
     w_hit_lock_release := false.B
     s_hit_lock_release := false.B
   }
