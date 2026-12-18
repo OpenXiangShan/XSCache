@@ -424,11 +424,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   repl.rd.bits.miss := p_prefill_miss
   repl.resp.ready := w_repl
   val repl_done = repl.resp.fire && !repl.resp.bits.retry
-  val savedVictim = RegEnable(repl.resp.bits, repl_done)
-  val victim = Mux(repl_done, repl.resp.bits, savedVictim)
-  val victimMeta = victim.meta.asTypeOf(new L2Directory.Meta)
-  val responseWay = Mux(repl_done, victim.way, dirResult.way)
 
+  // EvictBack can stall or retry after the replacement response is consumed.
+  val p_repl_victim_paddr = RegEnable(repl.resp.bits.paddr, repl_done)
+  val p_repl_victim_way = RegEnable(repl.resp.bits.way, repl_done)
+
+  // Forward the selected way to a response issued on the handoff cycle.
+  val response_way = Mux(repl_done, repl.resp.bits.way, dirResult.way)
 
   val w_hit_lock_release = RegInit(false.B) // Waiting for the allocating response of a hit-way reservation
   val s_hit_lock_release = RegInit(false.B) // Scheduling hit-way reservation release with final allocating Directory Write-Back
@@ -1772,7 +1774,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXRSP.bits.Resp := up_txrsp_resp
   io.UpTXRSP.bits.CBusy := 0.U // TODO: CBusy, may be assigned in TSHR top
   io.UpTXRSP.bits.WayValid := s_rd_up_comp && !way_unresolved
-  io.UpTXRSP.bits.Way := responseWay
+  io.UpTXRSP.bits.Way := response_way
   io.UpTXRSP.bits.TraceTag := false.B // TODO: TraceTag propagation
   // ----------------------------------------------------------------
 
@@ -1878,7 +1880,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.UpTXDAT.bits.DataSource := 0.U // TODO: DataSource
   io.UpTXDAT.bits.CBusy := 0.U //  TODO: CBusy, may be assigned in TSHR top
   io.UpTXDAT.bits.WayValid := !p_rxreq_readonce && !way_unresolved
-  io.UpTXDAT.bits.Way := responseWay
+  io.UpTXDAT.bits.Way := response_way
   io.UpTXDAT.bits.DataID := up_txdat_dataid
   io.UpTXDAT.bits.TraceTag := false.B // TODO: TraceTag propagation
   io.UpTXDAT.bits.Data := DontCare
@@ -1954,8 +1956,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // be hit-modified; the lock keeps other refills off the way), and an Invalid entry never
   // carries client presence (guarded by a Directory read-response assertion), so the pick-time
   // read cannot go stale in the unsafe direction.
-  val evict_self_alias = victim.paddr === io.tshr_paddr
-  val evict_victim_invalid = victimMeta.state === MetaState.I
+  val repl_victim_meta = repl.resp.bits.meta.asTypeOf(new L2Directory.Meta)
+  val evict_self_alias = repl.resp.bits.paddr === io.tshr_paddr
+  val evict_victim_invalid = repl_victim_meta.state === MetaState.I
   val evict_not_needed = evict_self_alias || evict_victim_invalid
 
   when (repl.rd.fire && !repl.retry) {
@@ -2113,8 +2116,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   
   io.UpTXEVB.valid := s_evict_up_evict && !io.evb_retry
   io.UpTXEVB.bits.TshrId := io.consts.tshrId
-  io.UpTXEVB.bits.Addr := victim.paddr
-  io.UpTXEVB.bits.Way := victim.way
+  io.UpTXEVB.bits.Addr := p_repl_victim_paddr
+  io.UpTXEVB.bits.Way := p_repl_victim_way
   // ----------------------------------------------------------------
 
   // -- Interactions with peer Refill unlock
