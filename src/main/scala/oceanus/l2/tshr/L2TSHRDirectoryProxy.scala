@@ -299,6 +299,9 @@ class L2TSHRDirectoryProxy(val id: Int)(implicit val p: Parameters) extends Modu
   io.toDir.REPL_LOCK_WAY := io.repl_lock_way
   io.toDir.REPL_LOCK_HELD_OH := io.repl_lock_held_oh
   io.toDir.REPL_LOCK_S4_OH := io.repl_lock_s4_oh
+  // Keep the way reserved until fixed metadata, tag, and snoop activity are
+  // quiet. A response-qualified metadata change is checked only when the
+  // upstream response channel is ready to grant it.
   val releaseIfBlocked = io.repl_lock_release && !io.release_meta_fixed && !io.tag_modify && !io.snoop_active
   val releaseIfReady = releaseIfBlocked && !io.release_meta_on_ready
   io.toDir.REPL_LOCK_RELEASE := Mux(io.response_ready, releaseIfReady, releaseIfBlocked)
