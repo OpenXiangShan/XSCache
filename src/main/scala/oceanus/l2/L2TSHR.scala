@@ -842,10 +842,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     repl_release_update_pending := false.B
     // In direct mode the selected handshake disposes of the hint. There
     // is no later completion, even if the tracker accepted the update.
-    repl_release_update_wait := !paramL2.enableUpdateDirectFire.B
+    repl_release_update_wait := !paramL2.enableReplUpdateDirectFire.B
   }
   when (io.replacement.repl_release_update_done) {
-    assert(repl_release_update_wait && !paramL2.enableUpdateDirectFire.B, "Unexpected release completion")
+    assert(repl_release_update_wait && !paramL2.enableReplUpdateDirectFire.B, "Unexpected release completion")
     repl_release_update_wait := false.B
   }
   assert(!(repl_release_update_pending && repl_release_update_wait))

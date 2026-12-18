@@ -82,6 +82,9 @@ Usage: Top_L2Top [<--option> <values>]
                                 default; must be >= 4, power of two recommended
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
+      --l2-update-direct-fire <0|1>
+                                finish selected hit/release hints at handshake;
+                                drop them if the tracker is unavailable (default 0)
       --l2-hitfp-all <0|1>      set all four hit fast paths (1, default)
       --l2-hitfp-ds-flow <0|1>  flow the DS response into the REQ wait (1, default)
       --l2-hitfp-ds-issue <0|1> issue CompData on the DS response (1, default)
@@ -108,6 +111,7 @@ Usage: Top_L2Top [<--option> <values>]
   var numSlices = 4
   var numTshr = 32
   var enableDRRIPReleaseUpdate = true
+  var enableReplUpdateDirectFire = false
   var hitfpAll = true
   var hitfpDsRespFlow = true
   var hitfpDsRespIssue = true
@@ -124,6 +128,8 @@ Usage: Top_L2Top [<--option> <values>]
     case (Array("--tshr", value), i) => (numTshr = value.toInt, i)
     case (Array("--l2-drrip-release-update", value), i) =>
       (enableDRRIPReleaseUpdate = parseBoolean("--l2-drrip-release-update", value), i)
+    case (Array("--l2-update-direct-fire", value), i) =>
+      (enableReplUpdateDirectFire = parseBoolean("--l2-update-direct-fire", value), i)
     // hit fast paths default on; --l2-hitfp-all sets all four, the
     // individual options after it override selectively
     case (Array("--l2-hitfp-all", value), i) =>
@@ -173,6 +179,7 @@ Usage: Top_L2Top [<--option> <values>]
       hasSramCtl = false,
       dataECC = Some("secded"),
       enableDRRIPReleaseUpdate = enableDRRIPReleaseUpdate,
+      enableReplUpdateDirectFire = enableReplUpdateDirectFire,
       hitFastPathDsRespFlow = hitfpDsRespFlow,
       hitFastPathDsRespIssue = hitfpDsRespIssue,
       hitFastPathDirRespFlow = hitfpDirRespFlow,

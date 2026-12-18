@@ -90,7 +90,10 @@ L2_SLICES ?= 4
 L2_REPLACEMENT ?= drrip
 TSHR ?= 32
 L2_DRRIP_RELEASE_UPDATE ?= 1
-L2_UPDATE_DIRECT_FIRE ?= 0
+# Require an explicit make argument to drop policy hints, even with make -e.
+ifneq ($(origin L2_UPDATE_DIRECT_FIRE),command line)
+override L2_UPDATE_DIRECT_FIRE := 0
+endif
 # Reject retired overrides rather than silently building a different release.
 ifneq ($(filter gen-top-l2top test-top-l2openllc test-top-l2openllc-fir,$(MAKECMDGOALS)),)
 removed_l2_options := $(filter L2_DRRIP_USE_SRAM L2_ORIGIN_USE_SRAM L2_DIRREL_%,$(.VARIABLES))
@@ -101,8 +104,7 @@ ifneq ($(L2_REPLACEMENT),drrip)
 $(error Oceanus L2 supports only drrip)
 endif
 endif
-gen-top-l2top test-top-l2openllc test-top-l2openllc-fir: export OCEANUS_L2_UPDATE_DIRECT_FIRE := $(L2_UPDATE_DIRECT_FIRE)
-L2_HINT_ARGS = --l2-drrip-release-update $(L2_DRRIP_RELEASE_UPDATE)
+L2_HINT_ARGS = --l2-drrip-release-update $(L2_DRRIP_RELEASE_UPDATE) --l2-update-direct-fire $(L2_UPDATE_DIRECT_FIRE)
 # Hit fast paths (all default ON): L2_HITFP_ALL=0 disables all four;
 # the individual knobs default to L2_HITFP_ALL and override it selectively.
 L2_HITFP_ALL ?= 1

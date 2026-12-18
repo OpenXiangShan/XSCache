@@ -269,6 +269,9 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       --l2-replacement <pol>    L2 replacement policy (drrip only)
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
+      --l2-update-direct-fire <0|1>
+                                finish selected hit/release hints at handshake;
+                                drop them if the tracker is unavailable (default 0)
       --l2-hitfp-all <0|1>      set all four hit fast paths (1, default)
       --l2-hitfp-ds-flow <0|1>  flow the DS response into the REQ wait (1, default)
       --l2-hitfp-ds-issue <0|1> issue CompData on the DS response (1, default)
@@ -299,6 +302,7 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
   var l2Ways = 4
   var l2Replacement = "drrip"
   var l2DRRIPReleaseUpdate = true
+  var l2ReplUpdateDirectFire = false
   var l2HitfpAll = true
   var l2HitfpDsRespFlow = true
   var l2HitfpDsRespIssue = true
@@ -322,6 +326,10 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       case "--l2-ways"  => l2Ways = args(i + 1).toInt; i += 2
       case "--l2-replacement" => l2Replacement = args(i + 1); i += 2
       case "--l2-drrip-release-update" => l2DRRIPReleaseUpdate = args(i + 1) == "1"; i += 2
+      case "--l2-update-direct-fire" =>
+        require(i + 1 < args.length && (args(i + 1) == "0" || args(i + 1) == "1"),
+          "--l2-update-direct-fire expects 0 or 1")
+        l2ReplUpdateDirectFire = args(i + 1) == "1"; i += 2
       // hit fast paths default on; --l2-hitfp-all sets all four, the
       // individual options after it override selectively
       case "--l2-hitfp-all" =>
@@ -361,6 +369,7 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       sets = l2Sets,
       replacement = l2Replacement,
       enableDRRIPReleaseUpdate = l2DRRIPReleaseUpdate,
+      enableReplUpdateDirectFire = l2ReplUpdateDirectFire,
       hitFastPathDsRespFlow = l2HitfpDsRespFlow,
       hitFastPathDsRespIssue = l2HitfpDsRespIssue,
       hitFastPathDirRespFlow = l2HitfpDirRespFlow,

@@ -21,7 +21,9 @@ case class L2DRRIPRSQConfig(
   offsetBits: Int = 6,
   hasMbist: Boolean = false,
   hasSramCtl: Boolean = false,
-  enableUpdateDirectFire: Boolean = false,
+  // Direct fire acknowledges selected hints even without a free tracker.
+  // It suppresses the release completion pulse, including for accepted hints.
+  enableReplUpdateDirectFire: Boolean = false,
   banks: Int = 2,
   enableSameSetLateForward: Boolean = true
 ) {
@@ -55,7 +57,7 @@ object L2DRRIPRSQConfig {
       offsetBits = offset,
       hasMbist = paramL2.hasMbist,
       hasSramCtl = paramL2.hasSramCtl,
-      enableUpdateDirectFire = paramL2.enableUpdateDirectFire
+      enableReplUpdateDirectFire = paramL2.enableReplUpdateDirectFire
     )
   }
 }
@@ -369,9 +371,10 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val adm_replRequestMask  = toMask(io.replRd.map(_.valid))
   val adm_replAllocateMask = adm_replRequestMask & ~trk_busy & Fill(n, io.ready)
 
-  // Mask conflicts before arbitration. Initialization gates only admission.
+  // Normally only free trackers compete. Direct fire checks availability
+  // after arbitration, so a selected hint can fire without allocating.
   val adm_freeMask           = ~(trk_busy | adm_replRequestMask)
-  val adm_hintEligibleMask   = if (config.enableUpdateDirectFire) Fill(n, true.B) else adm_freeMask
+  val adm_hintEligibleMask   = if (config.enableReplUpdateDirectFire) Fill(n, true.B) else adm_freeMask
   val adm_hitRequestMask     = toMask(io.dirRd.map(_.valid)) & adm_hintEligibleMask
   val adm_releaseRequestMask = toMask(io.dirRel.map(_.valid)) & adm_hintEligibleMask
   val adm_selectRelease      = adm_releaseRequestMask.orR && (!adm_hitRequestMask.orR || adm_preferRelease)
@@ -392,7 +395,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   io.debug.allocated := adm_hintAllocateOH
   io.debug.dropped := adm_hintOH & ~adm_freeMask
-  if (!config.enableUpdateDirectFire) assert(!io.debug.dropped.orR)
+  if (!config.enableReplUpdateDirectFire) assert(!io.debug.dropped.orR)
 
   for (i <- ids) {
     val adm_request = io.replRd(i)
@@ -401,8 +404,8 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
     io.dirRd(i).ready := adm_hitOH(i)
     io.dirRel(i).ready := adm_releaseOH(i)
-    io.dirRdUpdateFire(i) := config.enableUpdateDirectFire.B && io.dirRd(i).fire
-    io.dirRelUpdateFire(i) := config.enableUpdateDirectFire.B && io.dirRel(i).fire
+    io.dirRdUpdateFire(i) := config.enableReplUpdateDirectFire.B && io.dirRd(i).fire
+    io.dirRelUpdateFire(i) := config.enableReplUpdateDirectFire.B && io.dirRel(i).fire
 
     val adm_hint = Mux(adm_selectRelease, io.dirRel(i).bits, io.dirRd(i).bits)
     when (adm_allocateMask(i)) {
@@ -572,7 +575,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
     when (io.debug.write(i)) {
       assert(bank_w_write(i) && !(dep_liveOlderMask(i) & (toMask(trk_s_write) | bank_w_write.asUInt)).orR)
-      trk_s_update_done(i) := trk_operation(i).DirRel && trk_operation(i).wOnly && !config.enableUpdateDirectFire.B
+      trk_s_update_done(i) := trk_operation(i).DirRel && trk_operation(i).wOnly && !config.enableReplUpdateDirectFire.B
     }
   }
 
@@ -878,7 +881,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   val pub_heldResponseMask = toMask(io.replResp.map(r => r.valid && !r.ready))
   val pub_releaseDoneMask = io.debug.write &
-    toMask(trk_operation.map(h => h.DirRel && h.wOnly && !config.enableUpdateDirectFire.B))
+    toMask(trk_operation.map(h => h.DirRel && h.wOnly && !config.enableReplUpdateDirectFire.B))
   trk_busyNext := trk_activeNext | dir_s4_ownerOH | pub_heldResponseMask | pub_releaseDoneMask
 
   // Retain exactly one cycle of publication by value for admission on the
@@ -1041,7 +1044,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
       count(s"${name}_completed", trackers(io.debug.write & perf_operationMask))
       count(s"${name}_dropped", perf_classSelected && io.debug.dropped.orR)
     }
-    count("direct_accepted", config.enableUpdateDirectFire.B && adm_hintAllocateOH.orR)
+    count("direct_accepted", config.enableReplUpdateDirectFire.B && adm_hintAllocateOH.orR)
     count("direct_dropped", io.debug.dropped.orR)
     count("release_done", PopCount(trk_s_update_done))
 

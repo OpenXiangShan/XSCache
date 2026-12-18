@@ -12,9 +12,10 @@ import utility.Code
   * `dataSRAMSplit` sets the data banking factor. `enableDataECC` enables the
   * codec selected by `dataECC`; `hasMbist` and `hasSramCtl` control DFT support.
   * Each slice owns one DRRIP engine with banked RRPV and origin SRAMs.
-  * `enableDRRIPReleaseUpdate` controls EVT policy training. Optional
-  * `enableUpdateDirectFire` disposes of selected busy hints without waiting.
-  * Neither option suppresses tag, metadata, data or lock operations.
+  * `enableDRRIPReleaseUpdate` controls EVT policy training.
+  * `enableReplUpdateDirectFire` controls when the TSHR can retire a hit or
+  * release hint. Neither option suppresses victim selection, tag, metadata,
+  * data or lock operations.
   *
   * The hitFastPath* fields gate the hit-latency/occupancy optimizations
   * (documented in the L2 proxy-FSM optimization series). Each is independent,
@@ -93,11 +94,12 @@ case class L2Params(
     hitFastPathDirRespFlow: Boolean = true,
     hitFastPathEarlyInactive: Boolean = true,
     hitFastPathDsRespIssue: Boolean = true,
-    enableUpdateDirectFire: Boolean = sys.env.getOrElse("OCEANUS_L2_UPDATE_DIRECT_FIRE", "0") match {
-      case "0" => false
-      case "1" => true
-      case value => throw new IllegalArgumentException(s"L2_UPDATE_DIRECT_FIRE expects 0 or 1, got $value")
-    },
+    // Both modes arbitrate hit and release hints. By default, a hint waits
+    // for a free tracker. Releases also wait for the policy SRAM write.
+    // When enabled, the TSHR retires either hint on the selected handshake.
+    // The engine drops the hint if its tracker is busy or reserved for a
+    // victim request; otherwise it completes the update in the background.
+    enableReplUpdateDirectFire: Boolean = false,
 ) {
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
