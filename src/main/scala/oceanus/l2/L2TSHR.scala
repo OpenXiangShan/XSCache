@@ -120,15 +120,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
                                         io.UpRXREQ.Opcode === ReadUnique.U ||
                                         io.UpRXREQ.Opcode === MakeUnique.U)
 
-  val rrip_hint = tshr_enter_REQ && (io.UpRXREQ.Opcode === StashShared.U ||
-                                     io.UpRXREQ.Opcode === StashUnique.U)
-
+  // Stash hits change neither RRPV nor origin. Skip the hit request entirely;
+  // the REQ vPipe still supplies the prefetch bit on a replacement read.
   val rrip_update = RegInit(false.B)
-  val rrip_prefetch = RegInit(false.B)
-  // A peer entering during a pending REQ read must not erase its hit class.
+  // A peer entering during a pending REQ read must not erase its hit eligibility.
   when (tshr_alloc || tshr_enter_REQ) {
-    rrip_update := rrip_acquire || rrip_hint
-    rrip_prefetch := rrip_hint
+    rrip_update := rrip_acquire
   }
 
   // TSHR payloads
@@ -805,7 +802,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     repl_hit_update_payload.DirRd := true.B
     repl_hit_update_payload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
     repl_hit_update_payload.wayOH := UIntToOH(io.fromDir.META.way, paramL2.ways)
-    repl_hit_update_payload.prefetch := rrip_prefetch
   }
   repl_hit_update.valid := repl_hit_update_pending
   repl_hit_update.bits := repl_hit_update_payload
