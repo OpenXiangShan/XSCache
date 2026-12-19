@@ -278,7 +278,11 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   // Slice leaves are siblings of the engine reset, never a second stage
   // beneath it. Standalone harnesses may drive the common module reset.
-  val trackerReset = Option.when(groupedReset)(IO(Input(Vec(config.trackerGroups, Reset()))))
+  val trackerReset = Option.when(groupedReset) {
+    Seq.tabulate(config.trackerGroups) { group =>
+      IO(Input(Reset())).suggestName(s"trackerReset_$group")
+    }
+  }
 
   private def TrackerRegInit[T <: Data](i: Int, init: T): T = {
     val leaf = trackerReset.map(_(i / config.trackersPerLeaf)).getOrElse(reset)
