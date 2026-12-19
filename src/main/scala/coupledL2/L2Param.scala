@@ -104,6 +104,7 @@ case class L2Param(
   hartId: Int = 0,
   // Prefetch
   prefetch: Seq[PrefetchParameters] = Nil,
+  prism: Option[xscache.prism.PrismParams] = None,
   // L2 Flush
   enableL2Flush: Boolean = false,
   // AsyncBridge

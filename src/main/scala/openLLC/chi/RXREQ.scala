@@ -27,6 +27,7 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val req = Flipped(DecoupledIO(new CHIREQ()))
     val task = DecoupledIO(new Task())
+    val prismOrigin = cacheParams.prism.map(_ => Input(new xscache.prism.PrismLinkRecord))
   })
 
   // Outer interface connection
@@ -44,7 +45,12 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     */
   val id_pool = RegInit(0.U((TXNID_WIDTH - bankBits - 1).W))
   when(io.task.fire) {
-    id_pool := id_pool + 1.U // maybe fail if in-flight transactions exceed (256/banks) ?
+    if (cacheParams.prism.nonEmpty) {
+      // The final ID in each bank is held for a partition writeback through its external last beat.
+      id_pool := Mux(id_pool === ((BigInt(1) << id_pool.getWidth) - 2).U, 0.U, id_pool + 1.U)
+    } else {
+      id_pool := id_pool + 1.U // maybe fail if in-flight transactions exceed (256/banks) ?
+    }
   }
 
   io.task.valid := io.req.valid
@@ -75,4 +81,12 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     task
   }
   io.task.bits := fromCHIREQtoTaskBundle(io.req.bits)
+  io.prismOrigin.foreach { origin =>
+    io.task.bits.prismOrigin.get := origin.origin
+    when(io.req.valid) {
+      assert(origin.address === io.req.bits.addr)
+      assert(origin.transaction === io.req.bits.txnID)
+      assert(origin.source === io.req.bits.srcID)
+    }
+  }
 }

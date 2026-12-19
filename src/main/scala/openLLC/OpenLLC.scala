@@ -22,6 +22,7 @@ import chisel3.util._
 import freechips.rocketchip.diplomacy._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi._
+import xscache.prism.PrismMetaResult
 
 class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   private val sizeBytes = cacheParams.toCacheParams.capacity.toDouble 
@@ -43,6 +44,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
       val addrMatch = Vec(cacheParams.hartIds.length, Output(Bool()))
     }
     val l3Miss = Output(Bool())
+    val prism = cacheParams.prism.map(_ => new PrismLlcPort(p(xscache.prism.PrismDiagnosticKey).nonEmpty))
   })
 
   println(s"CHI Issue Version: ${p(CHIIssue)}")
@@ -73,6 +75,8 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     rnLinkMonitor.io.nodeID := io.nodeID
     mmioDiverger.io.in(i) <> rnLinkMonitor.io.in
     rnXbar.io.in(i) <> mmioDiverger.io.out.cache(i)
+    rnLinkMonitor.io.prismIn.zip(io.prism).foreach { case (in, port) => in := port.origin }
+    rnXbar.io.prismIn.zip(rnLinkMonitor.io.prismOut).foreach { case (in, out) => in(i) := out }
   }
 
   mmioMerger.io.in.cache <> snXbar.io.out
@@ -81,6 +85,43 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   snLinkMonitor.io.nodeID := io.nodeID
 
   io.sn <> snLinkMonitor.io.out
+
+  io.prism.foreach { port =>
+    xscache.prism.PrismGeometry.llc(cacheParams)
+    require(banks == 4 && numRNs == 1 && blockBytes == 64 && fullAddressBits == 48)
+    val results = Module(new RRArbiter(new PrismMetaResult, banks))
+    for (bank <- 0 until banks) {
+      val target = slices(bank).io.prism.get
+      target.bank := bank.U
+      target.nodeID := io.nodeID
+      target.origin := rnXbar.io.prismOut.get(bank)
+      target.reference.zip(port.reference).foreach { case (target, reference) => target := reference }
+      port.load(bank) := target.load
+      port.hit(bank) := target.hit
+      target.metadata.valid := port.metadata.valid && port.metadata.bits.key(1, 0) === bank.U
+      target.metadata.bits := port.metadata.bits
+      results.io.in(bank) <> target.metadataResult
+      target.partition <> port.partition(bank)
+      target.commit := port.commit
+      port.partitionResult(bank) <> target.partitionResult
+      target.externalData.valid := io.sn.tx.dat.flitv
+      target.externalData.bits := xscache.prism.PrismChiFlit.unpack(io.sn.tx.dat.flit, new CHIDAT)
+      target.externalRequest.valid := io.sn.tx.req.flitv
+      target.externalRequest.bits := xscache.prism.PrismChiFlit.unpack(io.sn.tx.req.flit, new CHIREQ)
+    }
+    for (left <- 0 until banks; right <- left + 1 until banks) {
+      val a = slices(left).io.prism.get.activeDbid
+      val b = slices(right).io.prism.get.activeDbid
+      when(a.valid && b.valid) { assert(a.bits =/= b.bits, "PRISM writeback DBIDs must identify unique active bridge slots") }
+    }
+    port.metadata.ready := VecInit(slices.map(_.io.prism.get.metadata.ready))(port.metadata.bits.key(1, 0))
+    val resultQueue = Module(new Queue(new PrismMetaResult, 1, pipe = true))
+    resultQueue.io.enq <> results.io.out
+    port.metadataResult <> resultQueue.io.deq
+    port.metadataIdle := slices.map(_.io.prism.get.metadataIdle).reduce(_ && _) &&
+      !resultQueue.io.deq.valid && !results.io.out.valid && !port.metadata.valid
+    port.initialized := slices.map(_.io.prism.get.initialized).reduce(_ && _)
+  }
 
   topDown match {
     case Some(t) =>

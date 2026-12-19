@@ -22,6 +22,7 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.tilelink.TLPermissions._
 import utility.MemReqSource
+import xscache.prism.PrismOrigin
 import xscache.chi.{CHIREQ, HasCHIMsgParameters, MemAttr, MPAM, OrderEncodings}
 
 abstract class L2Module(implicit val p: Parameters) extends Module with HasCoupledL2Parameters
@@ -42,6 +43,8 @@ trait HasTLChannelBits { this: Bundle =>
 }
 
 class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
+  val prismOrigin = cacheParams.prism.map(_ => new PrismOrigin)
+  val prismSource = cacheParams.prism.map(_ => UInt(2.W))
   val off = UInt(offsetBits.W)
   val alias = aliasBitsOpt.map(_ => UInt(aliasBitsOpt.get.W)) // color bits in cache-alias issue
   val vaddr = vaddrBitsOpt.map(_ => UInt(vaddrBitsOpt.get.W)) // vaddr passed by client cache, for prefetcher train
@@ -55,10 +58,21 @@ class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
 
 // We generate a Task for every TL request
 // this is the info that flows in Mainpipe
+class PrismOldLine(implicit p: Parameters) extends L2Bundle {
+  val valid = Bool()
+  val tag = UInt(tagBits.W)
+  val set = UInt(setBits.W)
+  val way = UInt(wayBits.W)
+}
+
 class TaskBundle(implicit p: Parameters) extends L2Bundle
   with HasTLChannelBits
   with HasCHIMsgParameters
   with HasCHIChannelBits {
+  val prismOrigin = cacheParams.prism.map(_ => new PrismOrigin)
+  val prismSource = cacheParams.prism.map(_ => UInt(2.W))
+  val prismTicket = cacheParams.prism.map(_ => new xscache.prism.PrismTicket)
+  val prismOldLine = cacheParams.prism.map(_ => new PrismOldLine)
   val set = UInt(setBits.W)
   val tag = UInt(tagBits.W)
   val off = UInt(offsetBits.W)
@@ -116,6 +130,10 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val reqSource = UInt(MemReqSource.reqSourceBits.W)
 
   def hasData = opcode(0)
+  def stalePrism(permission: xscache.prism.PrismPermission): Bool =
+    !mshrTask && fromA && opcode === freechips.rocketchip.tilelink.TLMessages.Hint &&
+      prismSource.map(source => xscache.prism.PrismPermission.stale(source, prismTicket.get, permission))
+        .getOrElse(false.B)
 
   // for merged MSHR tasks(Acquire & late Prefetch)
   val mergeA = Bool()
@@ -237,6 +255,7 @@ class MSHRRequest(implicit p: Parameters) extends L2Bundle {
 
 // MSHR info to ReqBuf and SinkB
 class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
+  val prismMergeAllowed = cacheParams.prism.map(_ => Bool())
   val set = UInt(setBits.W)
   val way = UInt(wayBits.W)
   val reqTag = UInt(tagBits.W)
@@ -387,6 +406,7 @@ class NestedWriteback(implicit p: Parameters) extends L2Bundle {
 }
 
 class PrefetchCtrlFromCore extends Bundle {
+  val l2_pf_control_valid = Bool()
   val l2_pf_master_en = Bool()
   val l2_pf_recv_en = Bool()
   val l2_pbop_en = Bool()

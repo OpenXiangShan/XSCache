@@ -36,6 +36,12 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
     override val out: OuterBundle = new OuterBundle
   })
   val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
+  val io_prismOrigin = cacheParams.prism.map(_ => IO(Output(new xscache.prism.PrismOrigin)))
+  val io_prismDemand = cacheParams.prism.map(_ => IO(Valid(new xscache.prism.PrismDemand)))
+  val io_prismMerged = cacheParams.prism.map(_ => IO(Valid(new xscache.prism.PrismDemand)))
+  val io_prismEviction = cacheParams.prism.map(_ => IO(Valid(UInt(42.W))))
+  val io_prismPermission = cacheParams.prism.map(_ => IO(Input(new xscache.prism.PrismPermission)))
+  val io_prismIdle = cacheParams.prism.map(_ => IO(Output(Bool())))
 
   val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
 
@@ -62,6 +68,21 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val mainPipe = Module(new MainPipe())
   val reqBuf = Module(new RequestBuffer())
   val mshrCtl = Module(new MSHRCtl())
+  io_prismPermission.foreach { permission =>
+    xscache.prism.PrismGeometry.l2(cacheParams, 1 << bankBits, fullAddressBits, beatBytes)
+    sinkA.io.prismPermission.get := permission
+    reqBuf.io.prismPermission.get := permission
+    reqArb.io.prismPermission.get := permission
+    mainPipe.io.prismPermission.get := permission
+    mshrCtl.io.prismPermission.get := permission
+    txreq.io.prismPermission.get := permission
+    txreq.io.prismFirst.get := mshrCtl.io.prismFirst.get
+    txreq.io.prismKilled.get := mshrCtl.io.prismKilled.get
+    mshrCtl.io.prismCommit.get := txreq.io.prismCommit.get
+    mshrCtl.io.prismCancel.get := txreq.io.prismCancel.get
+    val original = RegNext(reqArb.io.taskToPipe_s2.bits)
+    directory.io.prismCancelHint.get := original.stalePrism(permission)
+  }
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "L2Slice", p(L2ParamKey).hasMbist)
   sinkC.io.msInfo := mshrCtl.io.msInfo
 
@@ -72,6 +93,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val status_vec_toTX = reqArb.io.status_vec_toTX ++ mainPipe.io.status_vec_toTX
   txreq.io.pipeReq <> mainPipe.io.toTXREQ
   txreq.io.mshrReq <> mshrCtl.io.toTXREQ
+  txreq.io.mshrOrigin.zip(mshrCtl.io.toTXREQOrigin).foreach { case (in, out) => in := out }
+  io_prismOrigin.zip(txreq.io.outOrigin).foreach { case (out, in) => out := in }
   txreq.io.pipeStatusVec := status_vec_toTX
   txreq.io.sliceId := io.sliceId
 
@@ -80,7 +103,12 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
 
   txrsp.io.pipeRsp <> mainPipe.io.toTXRSP
   txrsp.io.mshrRsp <> mshrCtl.io.toTXRSP
+  txrsp.io.mshrPrismSource.zip(mshrCtl.io.txrspPrismSource).foreach { case (in, out) => in := out }
   txrsp.io.pipeStatusVec := status_vec_toTX
+  txreq.io.pipePrismSource.zip(mainPipe.io.prismTXREQSource).foreach { case (in, out) => in := out }
+  io_prismIdle.foreach(_ := reqBuf.io.prismIdle.get && reqArb.io.prismIdle.get &&
+    mainPipe.io.prismIdle.get && mshrCtl.io.prismIdle.get && txreq.io.prismIdle.get &&
+    txrsp.io.prismIdle.get && txdat.io.prismIdle.get)
 
   rxsnp.io.msInfo := mshrCtl.io.msInfo
 
@@ -149,6 +177,22 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mshrCtl.io.nestedwb := mainPipe.io.nestedwb
   mshrCtl.io.replResp := directory.io.replResp
   mshrCtl.io.aMergeTask := reqBuf.io.aMergeTask
+  io_prismDemand.zip(mainPipe.io.prismDemand).foreach { case (out, in) => out := in }
+  io_prismEviction.zip(mainPipe.io.prismEviction).foreach { case (out, in) => out := in }
+  io_prismMerged.foreach { merged =>
+    val task = grantBuf.io.d_task.bits.task
+    val request = task.aMergeTask
+    val block = Cat(task.tag, task.set, p(SliceIdKey).U(bankBits.W))
+    val completed = grantBuf.io.d_task.fire && task.mshrTask && task.fromA &&
+      task.opcode === freechips.rocketchip.tilelink.TLMessages.HintAck && task.mergeA && !task.denied && !task.corrupt
+    merged := xscache.prism.PrismDemand.observe(completed,
+      request.prismOrigin.get, block, false.B, false.B, true.B)
+    val diagnostic = new xscache.prism.PrismTrace(cacheParams.prism.get.trace)
+    diagnostic("merge_return", completed, "bank" -> p(SliceIdKey).U,
+      "seq" -> task.prismTicket.get.sequence, "source" -> task.prismSource.get,
+      "step" -> task.prismTicket.get.step, "block" -> block,
+      "pc" -> request.prismOrigin.get.pc, "eligible" -> merged.valid)
+  }
   // TODO: This is ugly
   mshrCtl.io.pipeStatusVec(0) := (reqArb.io.status_vec)(1) // s2 status
   mshrCtl.io.pipeStatusVec(1) := mainPipe.io.status_vec_toD(0) // s3 status

@@ -75,6 +75,8 @@ class RequestArb(implicit p: Parameters) extends L2Module
 
     /* MSHR Status */
     val msInfo = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo())))
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
   })
 
   /* ======== Reset ======== */
@@ -242,6 +244,17 @@ class RequestArb(implicit p: Parameters) extends L2Module
   noFreeWay := sameSetCnt >= cacheParams.ways.U
  */
   io.taskToPipe_s2 := task_s2
+  io.prismIdle.foreach(_ := !(mshr_task_s1.valid && mshr_task_s1.bits.prismSource.get.orR) &&
+    !(task_s2.valid && task_s2.bits.prismSource.get.orR))
+  io.prismPermission.foreach { permission =>
+    io.taskToPipe_s2.valid := task_s2.valid && !task_s2.bits.stalePrism(permission)
+  }
+  cacheParams.prism.foreach { params =>
+    val diagnostic = new xscache.prism.PrismTrace(params.trace)
+    diagnostic("s2_cancel", task_s2.valid && !io.taskToPipe_s2.valid,
+      "bank" -> p(SliceIdKey).U, "seq" -> task_s2.bits.prismTicket.get.sequence,
+      "source" -> task_s2.bits.prismSource.get, "step" -> task_s2.bits.prismTicket.get.step)
+  }
 
   // MSHR task
   val mshrTask_s2 = task_s2.valid && task_s2.bits.mshrTask

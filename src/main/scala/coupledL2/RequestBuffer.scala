@@ -93,6 +93,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
     val pfStatInMSHR = Output(new PfStatInMSHRBundle())
     val hasMergeA = Output(Bool())
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
   })
 
   /* ======== Data Structure ======== */
@@ -105,6 +107,10 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   ArbPerf(issueArb, "issueArb")
   val chosenQ = Module(new Queue(new ChosenQBundle(entries), entries = 1, pipe = true, flow = false))
   val chosenQValid = chosenQ.io.deq.valid
+  io.prismIdle.foreach(_ := !VecInit(buffer.map(entry =>
+    entry.valid && entry.task.prismSource.get.orR)).asUInt.orR &&
+    !(chosenQ.io.deq.valid && chosenQ.io.deq.bits.bits.task.prismSource.get.orR))
+  def stale(task: TaskBundle): Bool = io.prismPermission.map(task.stalePrism).getOrElse(false.B)
 
   /* ======== Enchantment ======== */
   val NWay = cacheParams.ways
@@ -154,7 +160,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   val mergeAMask = VecInit(io.mshrInfo.map { case s =>
     val mshrInflight = !(s.bits.w_grantlast && s.bits.w_grant)
     s.valid && s.bits.isPrefetch && sameAddr(in, s.bits) && !s.bits.dirHit && mshrInflight &&
-      in.fromA && (in.opcode === AcquireBlock || in.opcode === AcquirePerm) && !s.bits.mergeA && !(in.param === NtoT && s.bits.param === NtoB)
+      in.fromA && (in.opcode === AcquireBlock || in.opcode === AcquirePerm) && !s.bits.mergeA &&
+      s.bits.prismMergeAllowed.getOrElse(true.B) && !(in.param === NtoT && s.bits.param === NtoB)
   }).asUInt
   val mergeA = mergeAMask.orR
   assert(!mergeA || PopCount(mergeAMask) <= 1.U, "RequestBuffer: mergeAMask must be one-hot when mergeA is asserted")
@@ -192,7 +199,10 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   def prefetchBlockedByMSHR(task: TaskBundle): Bool = isPrefetchTask(task) && pfThrottleByMSHR
 
   // flow not allowed when full, or entries might starve
-  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR && !noFreeWay(in) && !prefetchBlocked(in)
+  val inputStale = stale(in)
+  val duplicateInput = WireDefault(false.B)
+  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR &&
+    !noFreeWay(in) && !prefetchBlocked(in) && !inputStale && !duplicateInput
   val doFlow  = canFlow && io.out.ready
 
   //  val depMask    = buffer.map(e => e.valid && sameAddr(io.in.bits, e.task))
@@ -206,6 +216,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     )
   )
   val dup        = isPrefetch && dupMask.asUInt.orR
+  duplicateInput := dup
   val dupHitSrc = ParallelPriorityMux(dupMask,
     io.mshrInfo.map(_.bits.reqSource) ++ buffer.map(_.task.reqSource)
   )
@@ -223,10 +234,10 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   //!! TODO: we can also remove those that duplicate with mainPipe
 
   /* ======== Alloc ======== */
-  io.in.ready   := !prefetchBlocked(in) && (!full || doFlow) || mergeA || dup
+  io.in.ready   := !prefetchBlocked(in) && (!full || doFlow) || mergeA || dup || inputStale
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
-  val alloc = !full && io.in.valid && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
+  val alloc = !full && io.in.valid && !prefetchBlocked(in) && !doFlow && !dup && !mergeA && !inputStale
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
     when(alloc && sel){
       val mpBlock = Cat(io.mainPipeBlock).orR
@@ -252,7 +263,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   /* ======== Issue ======== */
   issueArb.io.in zip buffer foreach {
     case(in, e) =>
-      in.valid := e.valid && e.rdy && !prefetchBlockedByMSHR(e.task)
+      in.valid := e.valid && e.rdy && !prefetchBlockedByMSHR(e.task) && !stale(e.task)
       in.bits  := e
   }
 
@@ -313,7 +324,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   // when entry.rdy is no longer true,
   // we cancel req in chosenQ, with the entry still held in buffer to issue later
 //  val cancel = (canFlow && sameSet(chosenQ.io.deq.bits.bits.task, io.in.bits)) || !buffer(chosenQ.io.deq.bits.id).rdy
-  val cancel = !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.rdy && !prefetchBlockedByMSHR(e.task)))
+  val cancel = stale(chosenQ.io.deq.bits.bits.task) ||
+    !Mux1H(chosenQ.io.deq.bits.idOH, buffer.map(e => e.valid && e.rdy && !prefetchBlockedByMSHR(e.task)))
 
   chosenQ.io.deq.ready := io.out.ready || cancel
   io.out.valid := chosenQValid && !cancel || io.in.valid && canFlow
@@ -327,6 +339,21 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
       when(chosenQ.io.deq.fire && y && !cancel) {
         e.valid := false.B
       }
+  }
+  buffer.foreach { entry =>
+    when(entry.valid && stale(entry.task)) { entry.valid := false.B }
+  }
+  cacheParams.prism.foreach { params =>
+    val diagnostic = new xscache.prism.PrismTrace(params.trace)
+    diagnostic("request_buffer", io.in.fire && in.opcode === Hint, "bank" -> p(SliceIdKey).U,
+      "seq" -> in.prismTicket.get.sequence, "source" -> in.prismSource.get,
+      "step" -> in.prismTicket.get.step, "duplicate" -> dup, "cancelled" -> inputStale,
+      "flow" -> canFlow, "block" -> Cat(in.tag, in.set, p(SliceIdKey).U(bankBits.W)))
+    for (entry <- buffer) {
+      diagnostic("buffer_cancel", entry.valid && stale(entry.task), "bank" -> p(SliceIdKey).U,
+        "seq" -> entry.task.prismTicket.get.sequence, "source" -> entry.task.prismSource.get,
+        "step" -> entry.task.prismTicket.get.step)
+    }
   }
 
   io.pfStatInMSHR.pfReleaseFromReqBuffer := chosenQ.io.deq.fire && !cancel &&

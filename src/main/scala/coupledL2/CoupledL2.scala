@@ -39,6 +39,7 @@ import freechips.rocketchip.tilelink.TLArbiter
 import xscache.coupledL2.utils._
 import xscache.common.BankBitsKey
 import xscache.chi._
+import xscache.prism._
 
 trait HasCoupledL2Parameters {
   val p: Parameters
@@ -476,6 +477,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       val decoupledCHI = Option.when(p(EnableL2DecoupledDownstreamCHI))(new DecoupledPortIO)
       val nodeID = Input(UInt())
       val cpu_wfi = Option.when(cacheParams.enableL2Flush)(Input(Bool()))
+      val prism = cacheParams.prism.map(_ => Flipped(new xscache.openLLC.PrismLlcPort(p(PrismDiagnosticKey).nonEmpty)))
+      val prismProtection = cacheParams.prism.map(_ => new PrismProtectionPort)
     })
 
     // Display info
@@ -731,6 +734,162 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         slice
     }
 
+    cacheParams.prism.foreach { params =>
+      PrismGeometry.l2(cacheParams, banks, node.in.head._2.bundle.addressBits, beatBytes)
+      require(banks == 4 && blockBytes == 64 && prefetcher.nonEmpty)
+      val port = io.prism.get
+      val ingress = Module(new PrismIngress(trace = params.trace))
+      val diagnosticSettings = p(PrismDiagnosticKey)
+      val controller = Module(new PrismController(params.interval, params.window, params.trace, diagnosticSettings))
+      val partition = Module(new PrismPartition)
+      val issue = Module(new PrismIssue(params.trace, diagnosticSettings.exists(_.suppress)))
+      val runtime = Module(new PrismRuntime(params))
+      port.reference.foreach { reference =>
+        val cycle = RegInit(0.U(64.W))
+        cycle := cycle + 1.U
+        reference.valid := RegNext(true.B, false.B)
+        reference.cycle := cycle
+        reference.retired := runtime.io.retiredTotal
+        reference.retire := io.debugTopDown.robTrueCommit
+        controller.io.reference.get := reference
+      }
+      runtime.io.control.valid := io.pfCtrlFromCore.l2_pf_control_valid
+      runtime.io.control.bits := io.pfCtrlFromCore.l2_pf_master_en
+      runtime.io.retired := io.debugTopDown.robTrueCommit
+      runtime.io.debtFree := issue.io.idle && prefetcher.get.io.prismIdle.get &&
+        slices.map(_.io_prismIdle.get).reduce(_ && _)
+      runtime.io.observationsEmpty := ingress.io.empty
+      runtime.io.controllerBusy := controller.io.busy
+      runtime.io.metadataIdle := port.metadataIdle
+      runtime.io.inputFault := issue.io.fault || controller.io.fault
+      runtime.io.allocation := partition.io.allocation
+      runtime.io.enabled := partition.io.enabled
+      runtime.io.partitionBusy := partition.io.busy
+      ingress.io.capture := runtime.io.observe
+      ingress.io.resetFilter := runtime.io.released || runtime.io.restart
+      ingress.io.startSampling := runtime.io.startSampling
+      ingress.io.startBefore := runtime.io.startBefore
+      controller.io.startSampling <> ingress.io.samplingStart
+      controller.io.restart := runtime.io.restart
+      controller.io.halt := runtime.io.fault || issue.io.fault
+      for (bank <- 0 until banks) {
+        ingress.io.demand(bank) := slices(bank).io_prismDemand.get
+        ingress.io.mergedDemand(bank) := slices(bank).io_prismMerged.get
+        ingress.io.eviction(bank) := slices(bank).io_prismEviction.get
+      }
+      ingress.io.llcLoad := port.load
+      ingress.io.llcHit := port.hit
+      controller.io.event.valid := ingress.io.event.valid && port.initialized && !partition.io.busy
+      controller.io.event.bits := ingress.io.event.bits
+      ingress.io.event.ready := controller.io.event.ready && port.initialized && !partition.io.busy
+      controller.io.clearFilterThrough := ingress.io.clearFilterThrough
+      port.metadata <> controller.io.metadata
+      controller.io.metadataResult <> port.metadataResult
+      controller.io.metadataIdle := port.metadataIdle
+      controller.io.epoch := partition.io.epoch
+      controller.io.permissionEpoch := issue.io.permissionEpoch
+      runtime.io.resize <> controller.io.resize
+      controller.io.resized := runtime.io.resized
+      partition.io.request <> runtime.io.request
+      runtime.io.complete <> partition.io.complete
+      partition.io.metadataIdle := port.metadataIdle
+      port.partition <> partition.io.command
+      port.commit := partition.io.commit
+      partition.io.response <> port.partitionResult
+      issue.io.candidate <> controller.io.candidate
+      controller.io.accepted <> issue.io.accepted
+      issue.io.protection <> io.prismProtection.get
+      issue.io.stop := runtime.io.stopIssue
+      val permission = Wire(new xscache.prism.PrismPermission)
+      permission.epoch := issue.io.permissionEpoch
+      permission.kill := io.prismProtection.get.changed || issue.io.fault || runtime.io.stopIssue
+      slices.foreach(_.io_prismPermission.get := permission)
+      val prefetch = prefetcher.get.io.prism.get
+      val block = issue.io.request.bits.candidate.block
+      val fullSetBits = prefetch.bits.set.getWidth
+      prefetch.valid := issue.io.request.valid
+      prefetch.bits := 0.U.asTypeOf(prefetch.bits)
+      prefetch.bits.tag := block >> fullSetBits
+      prefetch.bits.set := block(fullSetBits - 1, 0)
+      prefetch.bits.pfSource := MemReqSource.Prefetch2L2PRISM.id.U
+      prefetch.bits.prismSource.get := Mux(issue.io.request.bits.candidate.pat, 2.U, 1.U)
+      prefetch.bits.prismPermissionEpoch.get := issue.io.request.bits.permissionEpoch
+      prefetch.bits.prismTicket.get.sequence := issue.io.request.bits.candidate.sequence
+      prefetch.bits.prismTicket.get.step := issue.io.request.bits.candidate.step
+      prefetch.bits.prismTicket.get.permissionEpoch := issue.io.request.bits.permissionEpoch
+      issue.io.request.ready := prefetch.ready
+      prefetcher.get.io.prismPermissionEpoch.get := issue.io.permissionEpoch
+      prefetcher.get.io.prismKill.get := permission.kill
+      XSPerfAccumulate("prism_observed", ingress.io.demandAccepted)
+      XSPerfAccumulate("prism_demand_dropped", ingress.io.demandDropped)
+      XSPerfAccumulate("prism_eviction_dropped", ingress.io.evictionDropped)
+      XSPerfAccumulate("prism_pftqueue_enqueue_markov", prefetch.fire && prefetch.bits.prismSource.get === 1.U)
+      XSPerfAccumulate("prism_pftqueue_enqueue_pat", prefetch.fire && prefetch.bits.prismSource.get === 2.U)
+      XSPerfAccumulate("prism_aborted_observations", controller.io.aborted - RegNext(controller.io.aborted, 0.U))
+      XSPerfAccumulate("prism_runtime_fault_cycles", runtime.io.fault)
+      XSPerfAccumulate("prism_runtime_stopped_cycles", runtime.io.stopIssue)
+      val diagnostic = new PrismTrace(params.trace)
+      diagnostic("partition_commit", port.commit.valid, "epoch" -> port.commit.bits.epoch,
+        "sequence" -> port.commit.bits.sequence, "enabled" -> port.commit.bits.enable,
+        "markov" -> port.commit.bits.allocation.markovWays, "pat" -> port.commit.bits.allocation.patWays)
+      diagnostic("runtime_transition", runtime.io.stopIssue =/= RegNext(runtime.io.stopIssue, true.B),
+        "stopped" -> runtime.io.stopIssue, "fault" -> runtime.io.fault,
+        "retired" -> io.debugTopDown.robTrueCommit)
+      diagnosticSettings.foreach { settings =>
+        val reference = port.reference.get
+        val trace = new PrismTrace(true)
+        val reachedWarmup = runtime.io.retiredTotal < params.warmupInsts.U &&
+          runtime.io.retiredTotal +& io.debugTopDown.robTrueCommit >= params.warmupInsts.U
+        val reachedEnd = runtime.io.retiredTotal < 2000000.U &&
+          runtime.io.retiredTotal +& io.debugTopDown.robTrueCommit >= 2000000.U
+        val initialized = port.initialized && controller.io.initialized
+        trace("diagnostic_anchor", reference.valid && !RegNext(reference.valid, false.B),
+          "reference" -> reference.cycle, "retired" -> reference.retired,
+          "interval" -> params.interval.U, "window" -> params.window.U,
+          "warmup" -> params.warmupInsts.U, "sampleAtReset" -> params.sampleAtReset.B,
+          "replay" -> settings.replay.B, "suppress" -> settings.suppress.B,
+          "sourceWindows" -> settings.sourceWindows.U)
+        trace("diagnostic_initialized", initialized && !RegNext(initialized, false.B),
+          "reference" -> reference.cycle, "retired" -> reference.retired,
+          "markov" -> partition.io.allocation.markovWays, "pat" -> partition.io.allocation.patWays,
+          "epoch" -> partition.io.epoch, "enabled" -> partition.io.enabled)
+        trace("retirement_boundary", reachedWarmup || reachedEnd, "reference" -> reference.cycle,
+          "retired" -> reference.retired, "retire" -> reference.retire, "warmup" -> reachedWarmup,
+          "end" -> reachedEnd, "issueOccupancy" -> issue.io.occupancy,
+          "metadataIdle" -> port.metadataIdle, "observationsEmpty" -> ingress.io.empty,
+          "controllerBusy" -> controller.io.busy, "partitionBusy" -> partition.io.busy)
+        trace("partition_request", partition.io.request.fire, "reference" -> reference.cycle,
+          "retired" -> reference.retired, "enabled" -> partition.io.request.bits.enable,
+          "markov" -> partition.io.request.bits.allocation.markovWays,
+          "pat" -> partition.io.request.bits.allocation.patWays)
+        trace("partition_complete", partition.io.complete.fire, "reference" -> reference.cycle,
+          "retired" -> reference.retired, "success" -> partition.io.complete.bits,
+          "epoch" -> partition.io.epoch, "markov" -> partition.io.allocation.markovWays,
+          "pat" -> partition.io.allocation.patWays, "enabled" -> partition.io.enabled)
+        trace("quota_commit", port.commit.valid, "reference" -> reference.cycle,
+          "retired" -> reference.retired, "sequence" -> port.commit.bits.sequence,
+          "epoch" -> port.commit.bits.epoch, "markov" -> port.commit.bits.allocation.markovWays,
+          "pat" -> port.commit.bits.allocation.patWays, "enabled" -> port.commit.bits.enable)
+        for (bank <- 0 until banks) {
+          val command = port.partition(bank)
+          val response = port.partitionResult(bank)
+          trace("partition_command", command.fire, "bank" -> bank.U,
+            "reference" -> reference.cycle, "retired" -> reference.retired,
+            "sequence" -> command.bits.sequence, "phase" -> command.bits.phase,
+            "oldEpoch" -> command.bits.oldEpoch, "epoch" -> command.bits.epoch,
+            "enabled" -> command.bits.enable, "markov" -> command.bits.allocation.markovWays,
+            "pat" -> command.bits.allocation.patWays)
+          trace("partition_response", response.fire, "bank" -> bank.U,
+            "reference" -> reference.cycle, "retired" -> reference.retired,
+            "sequence" -> response.bits.sequence, "phase" -> response.bits.phase,
+            "epoch" -> response.bits.epoch, "error" -> response.bits.error)
+        }
+        if (settings.suppress) {
+          assert(!prefetch.valid && issue.io.occupancy === 0.U)
+        }
+      }
+    }
+
     val stashTxReqOpt = prefetcher.map { pf =>
       val req = Wire(DecoupledIO(new CHIREQ))
       req.valid := pf.io.stash_txreq.valid
@@ -749,6 +908,16 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     txreq <> txreq_arb.io.out
     val txreqFromMMIO = txreq_arb.io.chosen === mmioTxReqIndex.U
     val txreqFromStashPrefetch = prefetchOpt.map(_ => txreq_arb.io.chosen === stashTxReqIndex.U).getOrElse(false.B)
+    val prismOrigin = cacheParams.prism.map { _ =>
+      val origins = slices.map(_.io_prismOrigin.get) ++
+        Seq.fill(1 + stashTxReqOpt.size)(0.U.asTypeOf(new PrismOrigin))
+      val record = Wire(new PrismLinkRecord)
+      record.origin := VecInit(origins)(txreq_arb.io.chosen)
+      record.address := txreq.bits.addr
+      record.transaction := txreq.bits.txnID
+      record.source := io.nodeID
+      record
+    }
     txreq.bits.txnID := Mux(
       txreqFromStashPrefetch,
       txreq_arb.io.out.bits.txnID,
@@ -889,6 +1058,10 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       io.decoupledCHI.get.tx.req <> txreq
       io.decoupledCHI.get.tx.rsp <> txrsp
       io.decoupledCHI.get.tx.dat <> txdat
+      io.prism.zip(prismOrigin).foreach { case (port, in) =>
+        port.origin.valid := txreq.fire
+        port.origin.bits := in
+      }
       rxsnp <> io.decoupledCHI.get.rx.snp
       rxrsp <> Pipeline(io.decoupledCHI.get.rx.rsp)
       rxdat <> Pipeline(io.decoupledCHI.get.rx.dat)
@@ -897,6 +1070,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       val rxdatPipe = Pipeline(linkMonitor.io.in.rx.dat)
       val rxrspPipe = Pipeline(linkMonitor.io.in.rx.rsp)
       linkMonitor.io.in.tx.req <> txreq
+      linkMonitor.io.prismIn.zip(prismOrigin).foreach { case (in, record) => in := record }
+      io.prism.zip(linkMonitor.io.prismOut).foreach { case (out, record) => out.origin := record }
       linkMonitor.io.in.tx.rsp <> txrsp
       linkMonitor.io.in.tx.dat <> txdat
       rxsnp <> linkMonitor.io.in.rx.snp

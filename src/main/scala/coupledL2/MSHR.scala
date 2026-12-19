@@ -31,12 +31,16 @@ import xscache.coupledL2._
 import xscache.chi.CHICohStates._
 import xscache.chi.{CHIChannel, CHICohStateFwdedTransSet, CHICohStateTransSet, CHIDAT, CHIREQ, CHIRSP, HasCHIOpcodes, MPAM, MemAttr, OrderEncodings}
 import xscache.chi.RespErrEncodings._
+import xscache.prism.PrismOrigin
 
 
 class MSHRTasks(implicit p: Parameters) extends CoupledL2Bundle {
   // outer
   val txreq = DecoupledIO(new CHIREQ) //TODO: no need to use decoupled Shandshake
+  val txreqOrigin = cacheParams.prism.map(_ => Output(new PrismOrigin))
+  val prismFirst = cacheParams.prism.map(_ => Output(new PrismFirstRead))
   val txrsp = DecoupledIO(new CHIRSP) //TODO: no need to use decoupled handshake
+  val txrspPrismSource = cacheParams.prism.map(_ => Output(UInt(2.W)))
   val source_b = DecoupledIO(new SourceBReq)
   val mainpipe = DecoupledIO(new TaskBundle) // To Mainpipe (SourceC or SourceD)
   // val prefetchTrain = prefetchOpt.map(_ => DecoupledIO(new PrefetchTrain)) // To prefetcher
@@ -63,6 +67,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     val aMergeTask = Flipped(ValidIO(new TaskBundle))
     val replResp = Flipped(ValidIO(new ReplacerResult))
     val pCrd = new PCrdQueryBundle
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
+    val prismCommit = cacheParams.prism.map(_ => Flipped(Valid(new PrismFirstRead)))
+    val prismCancel = cacheParams.prism.map(_ => Flipped(Valid(new PrismFirstRead)))
+    val prismKilled = cacheParams.prism.map(_ => Output(Bool()))
+    val prismBusy = cacheParams.prism.map(_ => Output(Bool()))
   })
 
   require (chiOpt.isDefined)
@@ -77,11 +86,60 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   val req_valid = RegInit(false.B)
   val req       = RegInit(0.U.asTypeOf(new TaskBundle()))
+  io.tasks.txreqOrigin.foreach { origin =>
+    val readSent = RegInit(false.B)
+    val read = io.tasks.txreq.bits.opcode === ReadNotSharedDirty || io.tasks.txreq.bits.opcode === ReadUnique
+    origin := req.prismOrigin.get
+    origin.isLoad := req.prismOrigin.get.isLoad && !readSent && read
+    origin.isFetch := req.prismOrigin.get.isFetch && !readSent && read
+    when(io.tasks.txreq.fire && read) { readSent := true.B }
+    when(io.alloc.valid) { readSent := false.B }
+  }
   val dirResult = RegInit(0.U.asTypeOf(new DirResult()))
   val meta      = dirResult.meta
   val initState = Wire(new FSMState())
   initState.elements.foreach(_._2 := true.B)
   val state     = RegInit(new FSMState(), initState)
+  val prismQueued = cacheParams.prism.map(_ => RegInit(false.B))
+  val prismCommitted = cacheParams.prism.map(_ => RegInit(false.B))
+  val prismKilled = cacheParams.prism.map(_ => RegInit(false.B))
+  val prismCancelNow = WireDefault(false.B)
+  val prismStopFirst = WireDefault(false.B)
+  io.prismBusy.foreach(_ := req_valid && req.prismSource.get.orR)
+  io.tasks.txrspPrismSource.foreach(_ := req.prismSource.get)
+  cacheParams.prism.foreach { _ =>
+    val purePrefetch = req_valid && req.fromA && req.opcode === Hint &&
+      req.prismSource.get.orR && req.reqSource === MemReqSource.Prefetch2L2PRISM.id.U
+    val uncommitted = purePrefetch && !prismCommitted.get
+    val stale = xscache.prism.PrismPermission.stale(req.prismSource.get, req.prismTicket.get,
+      io.prismPermission.get) || prismKilled.get
+    prismStopFirst := uncommitted && stale
+    prismCancelNow := uncommitted && (io.prismCancel.get.valid || stale && !prismQueued.get)
+    io.prismKilled.get := prismKilled.get || prismStopFirst
+    io.tasks.prismFirst.get.first := uncommitted && !prismQueued.get
+    io.tasks.prismFirst.get.id := io.id
+    io.tasks.prismFirst.get.source := req.prismSource.get
+    io.tasks.prismFirst.get.ticket := req.prismTicket.get
+    when(uncommitted && stale) { prismKilled.get := true.B }
+    when(io.tasks.txreq.fire && io.tasks.prismFirst.get.first) { prismQueued.get := true.B }
+    when(io.prismCommit.get.valid || io.prismCancel.get.valid) {
+      val response = Mux(io.prismCommit.get.valid, io.prismCommit.get.bits, io.prismCancel.get.bits)
+      assert(uncommitted && prismQueued.get && response.id === io.id)
+      assert(response.ticket.asUInt === req.prismTicket.get.asUInt && response.source === req.prismSource.get)
+      when(io.prismCommit.get.valid) {
+        assert(!stale)
+        prismCommitted.get := true.B
+      }
+    }
+    when(uncommitted) {
+      assert(!dirResult.hit && state.s_rprobe && state.s_pprobe && state.s_release && !state.w_replResp)
+    }
+    when(io.alloc.valid) {
+      prismQueued.get := false.B
+      prismCommitted.get := false.B
+      prismKilled.get := false.B
+    }
+  }
 
   val req_released_chiOpcode = RegInit(0.U.asTypeOf(UInt(OPCODE_WIDTH.W)))
   val req_released_likelyShared = RegInit(false.B)
@@ -273,6 +331,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.tasks.txreq.valid := !state.s_acquire && !(cmo_cbo && (!state.w_rprobeacklast || !state.w_releaseack || !state.s_cmometaw || !state.s_cbwrdata.get)) || 
                           !state.s_reissue.getOrElse(false.B) && !state.w_grant && gotRetryAck && gotPCrdGrant ||
                           release_valid2
+  when(prismStopFirst) { io.tasks.txreq.valid := false.B }
   val rcompack_valid = !state.s_rcompack.get && state.w_grant &&
     // For issue B, CompAck must not be sent until all transfers of read data have been received.
     // For issue C and afterwards, CompAck is allowed to be sent after at least one CompData packet is received.
@@ -672,7 +731,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       clients = meta.clients & Fill(clientBits, !snpToN),
       alias = meta.alias, //[Alias] Keep alias bits unchanged
       prefetch = !snpToN && meta_pft,
-      accessed = !snpToN && meta.accessed
+      accessed = !snpToN && meta.accessed,
+      prismSource = Mux(snpToN, 0.U, meta.prismSource.getOrElse(0.U))
     )
     mp_probeack.metaWen := !req.snpHitReleaseToInval
     mp_probeack.tagWen := false.B
@@ -795,7 +855,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = req_prefetch || dirResult.hit && meta_pft,
       pfsrc = PfSource.fromMemReqSource(req.reqSource),
       accessed = req_acquire || req_get,
-      cdpPfDepth = req.cdpPfDepth.getOrElse(0.U)
+      cdpPfDepth = req.cdpPfDepth.getOrElse(0.U),
+      prismSource = Mux(req_prefetch, req.prismSource.getOrElse(0.U), meta.prismSource.getOrElse(0.U))
     )
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
@@ -841,6 +902,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       accessed = true.B
     )
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
+    mp_grant.aMergeTask.meta.prismSource.foreach(_ := req.prismSource.get)
+    mp_grant.prismOrigin.zip(req.prismOrigin).foreach { case (out, in) => out := in }
+    mp_grant.aMergeTask.prismOrigin.zip(merge_task.prismOrigin).foreach { case (out, in) => out := in }
+    mp_grant.prismSource.zip(req.prismSource).foreach { case (out, in) => out := in }
+    mp_grant.aMergeTask.prismSource.zip(merge_task.prismSource).foreach { case (out, in) => out := in }
 
     mp_grant
   }
@@ -983,6 +1049,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     )
   )
   io.tasks.mainpipe.bits.reqSource := req.reqSource
+  io.tasks.mainpipe.bits.prismOldLine.zip(req.prismOldLine).foreach { case (out, in) => out := in }
+  when(io.tasks.mainpipe.fire && io.tasks.mainpipe.bits.metaWen &&
+    io.tasks.mainpipe.bits.meta.state === INVALID) {
+    req.prismOldLine.foreach(_.valid := false.B)
+  }
+  io.tasks.mainpipe.bits.prismSource.zip(req.prismSource).foreach { case (out, in) => out := in }
+  io.tasks.mainpipe.bits.prismTicket.zip(req.prismTicket).foreach { case (out, in) => out := in }
   io.tasks.mainpipe.bits.isKeyword.foreach(_:= req.isKeyword.getOrElse(false.B))
 
   val mp_valid = io.tasks.mainpipe.valid
@@ -1305,7 +1378,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     state.s_cmometaw
   val no_wait = state.w_rprobeacklast && state.w_pprobeacklast && state.w_grantlast && state.w_grant &&
     state.w_releaseack && state.w_replResp
-  val will_free = no_schedule && no_wait
+  val will_free = no_schedule && no_wait || prismCancelNow
   when (will_free && req_valid) {
     req_valid := false.B
     timer := 0.U
@@ -1351,6 +1424,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.willFree := will_free
   io.msInfo.bits.isAcqOrPrefetch := req_acquire || req_prefetch
   io.msInfo.bits.isPrefetch := req_prefetch
+  io.msInfo.bits.prismMergeAllowed.foreach { allowed =>
+    allowed := !req.prismSource.get.orR || prismCommitted.get
+  }
   io.msInfo.bits.param := req.param
   io.msInfo.bits.mergeA := mergeA
   io.msInfo.bits.w_grantfirst := state.w_grantfirst
@@ -1412,6 +1488,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       meta.state := Mux(meta.state >= BRANCH, BRANCH, INVALID)
     }
     when (io.nestedwb.b_toN.get && req.fromA) {
+      req.prismOldLine.foreach(_.valid := false.B)
       meta.state := INVALID
       dirResult.hit := false.B
       meta.clients := Fill(clientBits, false.B)
@@ -1458,6 +1535,31 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   assert(!RegNext(weFire) || !state.s_cbwrdata.get, "There must be a CopyBackWrData after WriteEvictFull")
 
   /* ======== Performance counters ======== */
+  when(prismCancelNow) {
+    assert(!mergeA && !io.aMergeTask.valid && !io.alloc.valid)
+    assert(!io.tasks.source_b.valid && !io.tasks.txrsp.valid && !io.tasks.mainpipe.valid)
+    assert(!io.resps.rxdat.valid && !io.resps.rxrsp.valid)
+    req_valid := false.B
+    state := initState
+    timer := 0.U
+    beatCnt := 0.U
+    gotRetryAck := false.B
+    gotPCrdGrant := false.B
+    prismQueued.foreach(_ := false.B)
+    prismCommitted.foreach(_ := false.B)
+    prismKilled.foreach(_ := false.B)
+  }
+  cacheParams.prism.foreach { params =>
+    XSPerfAccumulate("prism_cancel_before_chi", prismCancelNow)
+    val diagnostic = new xscache.prism.PrismTrace(params.trace)
+    diagnostic("mshr_cancel", prismCancelNow, "bank" -> p(SliceIdKey).U,
+      "seq" -> req.prismTicket.get.sequence, "source" -> req.prismSource.get,
+      "step" -> req.prismTicket.get.step, "mshr" -> io.id, "queued" -> prismQueued.get)
+    diagnostic("merge_accept", io.aMergeTask.valid && req_valid, "bank" -> p(SliceIdKey).U,
+      "seq" -> req.prismTicket.get.sequence, "source" -> req.prismSource.get,
+      "step" -> req.prismTicket.get.step, "mshr" -> io.id,
+      "pc" -> io.aMergeTask.bits.prismOrigin.get.pc)
+  }
   // time stamp
   val acquire_period = Option.when(cacheParams.enablePerf)(IO(ValidIO(UInt(64.W))))
   val release_period = Option.when(cacheParams.enablePerf)(IO(ValidIO(UInt(64.W))))

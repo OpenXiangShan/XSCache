@@ -61,6 +61,7 @@ object PfSource extends Enumeration {
   val Berti   = Value("Berti")
   val NL      = Value("NL")  // Next-Line Prefetcher
   val CDP     = Value("CDP")
+  val PRISM   = Value("PRISM")
 
   val PfSourceCount = Value("PfSourceCount")
   val pfSourceBits = log2Ceil(PfSourceCount.id)
@@ -77,6 +78,7 @@ object PfSource extends Enumeration {
       is (MemReqSource.Prefetch2L2Berti.id.U) { pfsrc := Berti.id.U }
       is (MemReqSource.Prefetch2L2NL.id.U) { pfsrc := NL.id.U } // The global ID of memReqSource is converted to the internal ID of the prefetcher
       is (MemReqSource.Prefetch2L2CDP.id.U) { pfsrc := CDP.id.U }
+      is (MemReqSource.Prefetch2L2PRISM.id.U) { pfsrc := PRISM.id.U }
     }
     pfsrc
   }

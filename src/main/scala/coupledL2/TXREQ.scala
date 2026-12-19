@@ -22,6 +22,14 @@ import chisel3.util._
 import utility._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.{CHIREQ, SAM}
+import xscache.prism.PrismOrigin
+
+class PrismFirstRead(implicit p: Parameters) extends CoupledL2Bundle {
+  val first = Bool()
+  val id = UInt(mshrBits.W)
+  val source = UInt(2.W)
+  val ticket = new xscache.prism.PrismTicket
+}
 
 class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   // val blockSinkBReqEntrance = Bool()
@@ -35,6 +43,15 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
     val pipeReq = Flipped(DecoupledIO(new CHIREQ()))
     val mshrReq = Flipped(DecoupledIO(new CHIREQ()))
     val out = DecoupledIO(new CHIREQ())
+    val mshrOrigin = cacheParams.prism.map(_ => Input(new PrismOrigin))
+    val outOrigin = cacheParams.prism.map(_ => Output(new PrismOrigin))
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
+    val prismFirst = cacheParams.prism.map(_ => Input(new PrismFirstRead))
+    val prismKilled = cacheParams.prism.map(_ => Input(Vec(mshrsAll, Bool())))
+    val prismCommit = cacheParams.prism.map(_ => Valid(new PrismFirstRead))
+    val prismCancel = cacheParams.prism.map(_ => Valid(new PrismFirstRead))
+    val pipePrismSource = cacheParams.prism.map(_ => Input(UInt(2.W)))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXBlockBundle)
@@ -77,6 +94,60 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
 
   // Decoupled2LCredit(queue.io.deq, io.out)
   io.out <> queue.io.deq
+  cacheParams.prism.foreach { params =>
+    val first = Module(new Queue(new PrismFirstRead, entries = mshrsAll, flow = false))
+    first.io.enq.valid := queue.io.enq.valid
+    first.io.enq.bits := Mux(io.pipeReq.valid, 0.U.asTypeOf(new PrismFirstRead), io.prismFirst.get)
+    when(io.pipeReq.valid) { first.io.enq.bits.source := io.pipePrismSource.get }
+    val head = first.io.deq.bits
+    val headIndex = if (mshrsAll == 1) 0.U else head.id(log2Ceil(mshrsAll) - 1, 0)
+    val stale = xscache.prism.PrismPermission.stale(head.source, head.ticket, io.prismPermission.get) ||
+      io.prismKilled.get(headIndex)
+    val drop = queue.io.deq.valid && head.first && stale
+    io.out.valid := queue.io.deq.valid && !drop
+    queue.io.deq.ready := io.out.ready || drop
+    first.io.deq.ready := queue.io.deq.ready
+    io.prismCommit.get.valid := io.out.fire && head.first
+    io.prismCommit.get.bits := head
+    io.prismCancel.get.valid := drop
+    io.prismCancel.get.bits := head
+    assert(first.io.enq.ready === queue.io.enq.ready)
+    assert(first.io.deq.valid === queue.io.deq.valid)
+    when(queue.io.deq.valid && head.first) {
+      assert(head.id < mshrsAll.U)
+      assert(head.id === queue.io.deq.bits.txnID)
+    }
+    val pending = RegInit(0.U(log2Ceil(mshrsAll + 1).W))
+    val arrived = first.io.enq.fire && first.io.enq.bits.source.orR
+    val departed = first.io.deq.fire && head.source.orR
+    pending := pending + arrived.asUInt - departed.asUInt
+    io.prismIdle.get := pending === 0.U
+    assert(pending +& arrived.asUInt >= departed.asUInt)
+    assert(!(io.prismCommit.get.valid && io.prismCancel.get.valid))
+    val diagnostic = new xscache.prism.PrismTrace(params.trace)
+    diagnostic("read_queued", first.io.enq.fire && first.io.enq.bits.first,
+      "bank" -> p(SliceIdKey).U, "seq" -> first.io.enq.bits.ticket.sequence,
+      "source" -> first.io.enq.bits.source, "step" -> first.io.enq.bits.ticket.step,
+      "mshr" -> first.io.enq.bits.id)
+    diagnostic("read_commit", io.prismCommit.get.valid, "bank" -> p(SliceIdKey).U,
+      "seq" -> head.ticket.sequence, "source" -> head.source, "step" -> head.ticket.step,
+      "mshr" -> head.id, "address" -> io.out.bits.addr)
+    diagnostic("read_cancel", drop, "bank" -> p(SliceIdKey).U,
+      "seq" -> head.ticket.sequence, "source" -> head.source, "step" -> head.ticket.step, "mshr" -> head.id)
+    diagnostic("read_protocol", io.out.fire && head.source.orR && !head.first,
+      "bank" -> p(SliceIdKey).U, "seq" -> head.ticket.sequence, "source" -> head.source,
+      "step" -> head.ticket.step, "mshr" -> head.id, "opcode" -> io.out.bits.opcode,
+      "address" -> io.out.bits.addr)
+  }
+  io.outOrigin.zip(io.mshrOrigin).foreach { case (out, in) =>
+    val origins = Module(new Queue(new PrismOrigin, entries = mshrsAll, flow = false))
+    origins.io.enq.valid := queue.io.enq.valid
+    origins.io.enq.bits := Mux(io.pipeReq.valid, 0.U.asTypeOf(new PrismOrigin), in)
+    origins.io.deq.ready := queue.io.deq.ready
+    out := origins.io.deq.bits
+    assert(origins.io.enq.ready === queue.io.enq.ready)
+    assert(origins.io.deq.valid === queue.io.deq.valid)
+  }
   io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
   io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
   io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)

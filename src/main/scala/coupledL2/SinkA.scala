@@ -33,6 +33,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
   })
   assert(!(io.a.valid && (io.a.bits.opcode === PutFullData ||
                           io.a.bits.opcode === PutPartialData)),
@@ -85,6 +86,9 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.replTask := false.B
     task.vaddr.foreach(_ := a.user.lift(VaddrKey).getOrElse(0.U))
     task.pc.foreach(_ := a.user.lift(PCKey).getOrElse(0.U)) 
+    task.prismOrigin.foreach(_ := a.user.lift(xscache.prism.PrismOriginKey)
+      .getOrElse(0.U.asTypeOf(new xscache.prism.PrismOrigin)))
+    task.prismSource.foreach(_ := 0.U)
     //miss acquire keyword
     task.isKeyword.foreach(_ := a.echo.lift(IsKeywordKey).getOrElse(false.B))
     task.mergeA := false.B
@@ -124,6 +128,8 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.dsWen := false.B
     task.wayMask := 0.U(cacheParams.ways.W)
     task.reqSource := req.pfSource
+    task.prismSource.zip(req.prismSource).foreach { case (out, in) => out := in }
+    task.prismTicket.zip(req.prismTicket).foreach { case (out, in) => out := in }
     task.replTask := false.B
     task.vaddr.foreach(_ := req.vaddr.getOrElse(0.U))
     task.pc.foreach(_ := 0.U)  
@@ -133,14 +139,25 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task
   }
   if (prefetchOpt.nonEmpty) {
-    io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
+    val prefetchTask = fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits)
+    val stale = io.prismPermission.map(prefetchTask.stalePrism).getOrElse(false.B)
+    val selectPrefetch = !io.a.valid && (if (cacheParams.prism.nonEmpty) !cmoAllBlock else !cmoAllValid)
+    val prefetchValid = io.prefetchReq.get.valid && !stale &&
+      (if (cacheParams.prism.nonEmpty) selectPrefetch else true.B)
+    io.task.valid := io.a.valid && !cmoAllBlock || prefetchValid || cmoAllValid
     io.task.bits := Mux(
       io.a.valid || cmoAllValid,
       fromTLAtoTaskBundle(io.a.bits),
-      fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
-    ))
+      prefetchTask)
     io.a.ready := io.task.ready && !cmoAllBlock
-    io.prefetchReq.get.ready := io.task.ready && !io.a.valid
+    io.prefetchReq.get.ready := selectPrefetch && (io.task.ready || stale)
+    cacheParams.prism.foreach { params =>
+      val diagnostic = new xscache.prism.PrismTrace(params.trace)
+      diagnostic("hint", io.task.fire && selectPrefetch && prefetchValid,
+        "bank" -> p(SliceIdKey).U, "seq" -> prefetchTask.prismTicket.get.sequence,
+        "source" -> prefetchTask.prismSource.get, "step" -> prefetchTask.prismTicket.get.step,
+        "block" -> Cat(prefetchTask.tag, prefetchTask.set, p(SliceIdKey).U(bankBits.W)))
+    }
   } else {
     io.task.valid := io.a.valid && !cmoAllBlock || cmoAllValid
     io.task.bits := fromTLAtoTaskBundle(io.a.bits) 

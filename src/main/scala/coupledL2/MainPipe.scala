@@ -34,6 +34,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val io = IO(new Bundle() {
     /* receive task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
+    val prismTXREQSource = cacheParams.prism.map(_ => Output(UInt(2.W)))
     /* status from arbiter at stage1  */
     val mshrHintQInfo = Flipped(ValidIO(new TaskBundle))
     val sinkCHintQInfo = Flipped(ValidIO(new TaskBundle))
@@ -63,6 +65,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     val replResp = Flipped(ValidIO(new ReplacerResult()))
     val retryFastFwd_s2 = Input(Bool())
     val hint_s1QueueFull = Output(Bool())
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
 
     /* send task to MSHRCtl at stage 3 */
     val toMSHRCtl = new Bundle() {
@@ -113,6 +116,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
     /* send prefetchTrain to Prefetch to trigger a prefetch req */
     val prefetchTrain = prefetchOpt.map(_ => DecoupledIO(new PrefetchTrain))
+    val prismDemand = cacheParams.prism.map(_ => Valid(new xscache.prism.PrismDemand))
+    val prismEviction = cacheParams.prism.map(_ => Valid(UInt(42.W)))
     val replaceRecord = prefetchOpt.map(_ => Output(ValidIO(new ReplaceBundle)))
 
     /* top-down monitor */
@@ -151,10 +156,14 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val reqWayOH_s2 = UIntToOH(task_s2.bits.way, cacheParams.ways)
 
   /* ======== Stage 3 ======== */
-  val task_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
-  task_s3.valid := task_s2.valid
+  val savedTask_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
+  savedTask_s3.valid := task_s2.valid
   when (task_s2.valid) {
-    task_s3.bits := task_s2.bits
+    savedTask_s3.bits := task_s2.bits
+  }
+  val task_s3 = WireInit(savedTask_s3)
+  io.prismPermission.foreach { permission =>
+    task_s3.valid := savedTask_s3.valid && !savedTask_s3.bits.stalePrism(permission)
   }
   val reqWayOH_s3 = RegEnable(reqWayOH_s2, task_s2.valid)
 
@@ -312,6 +321,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.toMSHRCtl.mshr_alloc_s3.bits.state := alloc_state
   io.toMSHRCtl.mshr_alloc_s3.bits.task match { case task =>
     task := req_s3
+    task.prismOldLine.foreach { previousLine =>
+      // CBOInval invalidates this slot in the allocating S3 cycle.
+      previousLine.valid := dirResult_s3.hit && dirResult_s3.meta.state =/= INVALID && !req_cbo_inval_s3
+      previousLine.tag := dirResult_s3.tag
+      previousLine.set := req_s3.set
+      previousLine.way := dirResult_s3.way
+    }
     task.bufIdx := 0.U(bufIdxBits.W)
     task.mshrTask := false.B
     task.aliasTask.foreach(_ := cache_alias)
@@ -533,7 +549,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Write Directory ======== */
   // B, C: Requests from Channel B (RXSNP) and Channel C would only downgrade permission,
   //       so there is no need to use 'nestable_*'.
-  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 && !cmo_cbo_s3 // get & prefetch that hit will not write meta
+  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 && !cmo_cbo_s3
   // Also write directory on:
   //  1. SnpOnce nesting WriteCleanFull under UD (SnpOnceFwd always needs MSHR) for UD -> SC
   val metaW_valid_s3_b = sinkB_req_s3 && !need_mshr_s3_b && dirResult_s3.hit &&
@@ -562,6 +578,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     tagErr = metaOnHit_s3.tagErr,
     dataErr = metaOnHit_s3.dataErr,
     cdpPfDepth = 0.U,
+    prismSource = metaOnHit_s3.prismSource.getOrElse(0.U)
   )
   val metaW_s3_b = Mux(isSnpToN(req_s3.chiOpcode.get), MetaEntry(),
     MetaEntry(
@@ -573,7 +590,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       tagErr = metaOnHit_s3.tagErr,
       dataErr = metaOnHit_s3.dataErr,
       pfsrc = metaOnHit_s3.prefetchSrc.getOrElse(0.U),
-      cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U)
+      cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U),
+      prismSource = metaOnHit_s3.prismSource.getOrElse(0.U)
     )
   )
   val metaW_s3_c = MetaEntry(
@@ -585,7 +603,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     tagErr = Mux(wen_c, req_s3.denied, metaOnHit_s3.tagErr),
     dataErr = Mux(wen_c, req_s3.corrupt, metaOnHit_s3.dataErr), // update error when write DS
     pfsrc = metaOnHit_s3.prefetchSrc.getOrElse(0.U),
-    cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U)
+    cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U),
+    prismSource = metaOnHit_s3.prismSource.getOrElse(0.U)
   )
 
   // use merge_meta if mergeA
@@ -718,6 +737,98 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // TODO: add nested writeback from Snoop
 
   /* ======== prefetch ======== */
+  val prismPendingSource = cacheParams.prism.map(_ =>
+    RegInit(VecInit(Seq.fill(cacheParams.sets)(VecInit(Seq.fill(cacheParams.ways)(0.U(2.W)))))))
+  cacheParams.prism.foreach { _ =>
+    val pending = prismPendingSource.get
+    val diagnostic = new xscache.prism.PrismTrace(cacheParams.prism.get.trace)
+    val readHit = task_s3.valid && (req_acquire_s3 || req_get_s3) && dirResult_s3.hit &&
+      !acquire_on_hit_s3 && metaOnHit_s3.state =/= INVALID
+    val releaseHit = task_s3.valid && sinkC_req_s3 &&
+      (req_s3.opcode === Release || req_s3.opcode === ReleaseData) && dirResult_s3.hit
+    val consume = readHit || releaseHit
+    val hitPending = pending(req_s3.set)(dirResult_s3.way)
+    val first = consume && hitPending.orR
+    val block = Cat(req_s3.tag, req_s3.set, p(SliceIdKey).U(bankBits.W))
+    val demand = io.prismDemand.get
+    demand := xscache.prism.PrismDemand.observe(task_s3.valid && (req_acquire_s3 || req_get_s3),
+      req_s3.prismOrigin.get, block, dirResult_s3.hit, first, false.B)
+
+    val previousLine = Wire(new PrismOldLine)
+    previousLine.valid := dirResult_s3.hit && dirResult_s3.meta.state =/= INVALID
+    previousLine.tag := dirResult_s3.tag
+    previousLine.set := req_s3.set
+    previousLine.way := dirResult_s3.way
+    when(mshr_req_s3) { previousLine := req_s3.prismOldLine.get }
+    when(mshr_refill_s3 && req_s3.replTask) {
+      previousLine.valid := replResp_valid_hold && !retry && io.replResp.bits.meta.state =/= INVALID
+      previousLine.tag := io.replResp.bits.tag
+      previousLine.set := req_s3.set
+      previousLine.way := OHToUInt(io.dirReplWayOH_s3)
+      when(task_s3.valid && !retry) {
+        assert(io.replResp.bits.mshrId === req_s3.mshrId && io.replResp.bits.set === req_s3.set)
+      }
+    }
+    val metaWrite = io.metaWReq.valid && resetFinish
+    val tagWrite = io.tagWReq.valid && resetFinish
+    val losesOld = previousLine.valid && (metaWrite && io.metaWReq.bits.wmeta.state === INVALID ||
+      tagWrite && previousLine.tag =/= io.tagWReq.bits.wtag)
+    when((metaWrite || tagWrite) && previousLine.valid) {
+      val writeSet = Mux(metaWrite, io.metaWReq.bits.set, io.tagWReq.bits.set)
+      val writeWays = Mux(metaWrite, io.metaWReq.bits.wayOH, io.tagWReq.bits.wayOH)
+      assert(previousLine.set === writeSet && writeWays === UIntToOH(previousLine.way, cacheParams.ways))
+    }
+    val victimPending = pending(previousLine.set)(previousLine.way)
+    val sameConsumedSlot = first && previousLine.set === req_s3.set && previousLine.way === dirResult_s3.way
+    io.prismEviction.get.valid := task_s3.valid && losesOld
+    io.prismEviction.get.bits := Cat(previousLine.tag, previousLine.set, p(SliceIdKey).U(bankBits.W))
+
+    val newLine = !previousLine.valid || previousLine.tag =/= req_s3.tag || req_s3.replTask
+    val install = task_s3.valid && mshr_refill_s3 && !retry && metaWrite && newLine &&
+      io.metaWReq.bits.wmeta.state =/= INVALID && !req_s3.denied && !req_s3.corrupt
+    val purePrefetch = install && mshr_hintack_s3 && !req_s3.mergeA
+    val installedSource = Mux(req_s3.prismSource.get.orR, req_s3.prismSource.get, 3.U)
+    when(consume) { pending(req_s3.set)(dirResult_s3.way) := 0.U }
+    when(task_s3.valid && losesOld) { pending(previousLine.set)(previousLine.way) := 0.U }
+    when(install) {
+      pending(req_s3.set)(OHToUInt(metaW_wayOH)) := Mux(purePrefetch, installedSource, 0.U)
+    }
+    diagnostic("l2_observe", task_s3.valid && (req_acquire_s3 || req_get_s3),
+      "bank" -> p(SliceIdKey).U, "pc" -> req_s3.prismOrigin.get.pc,
+      "pcvalid" -> req_s3.prismOrigin.get.pcValid, "load" -> req_s3.prismOrigin.get.isLoad,
+      "fetch" -> req_s3.prismOrigin.get.isFetch, "block" -> block,
+      "hit" -> dirResult_s3.hit, "first" -> first, "source" -> hitPending, "eligible" -> demand.valid)
+    diagnostic("l2_first_use", first, "bank" -> p(SliceIdKey).U,
+      "block" -> block, "set" -> req_s3.set, "way" -> dirResult_s3.way,
+      "source" -> hitPending, "eligible" -> demand.valid)
+    diagnostic("l2_evict", io.prismEviction.get.valid, "bank" -> p(SliceIdKey).U,
+      "block" -> io.prismEviction.get.bits, "set" -> previousLine.set, "way" -> previousLine.way,
+      "source" -> victimPending, "unused" -> (!sameConsumedSlot && victimPending.orR))
+    diagnostic("l2_install", install, "bank" -> p(SliceIdKey).U,
+      "seq" -> req_s3.prismTicket.get.sequence, "source" -> req_s3.prismSource.get,
+      "step" -> req_s3.prismTicket.get.step, "block" -> block, "set" -> req_s3.set,
+      "way" -> OHToUInt(metaW_wayOH), "pure" -> purePrefetch, "merged" -> req_s3.mergeA,
+      "pending" -> Mux(purePrefetch, installedSource, 0.U))
+    diagnostic("l2_resident", task_s3.valid && req_prefetch_s3 && dirResult_s3.hit,
+      "bank" -> p(SliceIdKey).U, "seq" -> req_s3.prismTicket.get.sequence,
+      "source" -> req_s3.prismSource.get, "step" -> req_s3.prismTicket.get.step, "block" -> block)
+    diagnostic("l2_allocate", io.toMSHRCtl.mshr_alloc_s3.valid && req_prefetch_s3,
+      "bank" -> p(SliceIdKey).U, "seq" -> req_s3.prismTicket.get.sequence,
+      "source" -> req_s3.prismSource.get, "step" -> req_s3.prismTicket.get.step,
+      "block" -> block, "mshr" -> io.fromMSHRCtl.mshr_alloc_ptr)
+    diagnostic("s3_cancel", savedTask_s3.valid && !task_s3.valid,
+      "bank" -> p(SliceIdKey).U, "seq" -> req_s3.prismTicket.get.sequence,
+      "source" -> req_s3.prismSource.get, "step" -> req_s3.prismTicket.get.step, "block" -> block)
+    XSPerfAccumulate("prism_raw_first_use", first)
+    XSPerfAccumulate("prism_excluded_first_use", first && !demand.valid)
+    XSPerfAccumulate("prism_eligible_useful", demand.valid && demand.bits.useful)
+    for ((source, name) <- Seq(1 -> "markov", 2 -> "pat", 3 -> "other_l2")) {
+      XSPerfAccumulate(s"prism_${name}_first_use", first && hitPending === source.U)
+      XSPerfAccumulate(s"prism_${name}_fill", purePrefetch && installedSource === source.U)
+      XSPerfAccumulate(s"prism_${name}_unused_eviction", io.prismEviction.get.valid &&
+        !sameConsumedSlot && victimPending === source.U)
+    }
+  }
   io.replaceRecord.foreach { u =>
     val refillVictim = task_s3.valid && mshr_req_s3 && mshr_refill_s3 && !retry && need_repl && req_s3.fromA
     u.valid := refillVictim && replResp_valid_hold
@@ -1004,6 +1115,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   tx_task_s3.valid := task_s3.valid // TODO: review this
   tx_task_s3.bits := req_s3
   val tasks = Seq(tx_task_s3, task_s4, task_s5)
+  io.prismIdle.foreach(_ := !VecInit(Seq(task_s2, savedTask_s3, task_s4, task_s5).map(task =>
+    task.valid && task.bits.prismSource.get.orR)).asUInt.orR)
   io.status_vec_toTX.zip(tasks).foreach { case (status, task) =>
     status.valid := task.valid
     status.bits.channel := task.bits.channel
@@ -1065,7 +1178,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val txdat = Seq(txdat_s5, txdat_s4, txdat_s3)
   // DO NOT use TLArbiter because TLArbiter will send continuous beats for the same source
   arb(d, io.toSourceD, Some("toSourceD"))
-  arb(txreq, io.toTXREQ, Some("toTXREQ"))
+  val txreqOutArb = arb(txreq, io.toTXREQ, Some("toTXREQ"))
+  io.prismTXREQSource.foreach(_ := VecInit(Seq(task_s5, task_s4, task_s3).map(
+    _.bits.prismSource.get))(txreqOutArb.io.chosen))
   arb(txrsp, io.toTXRSP, Some("toTXRSP"))
   arb(txdat, io.toTXDAT, Some("toTXDAT"))
 

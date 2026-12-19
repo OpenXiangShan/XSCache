@@ -55,5 +55,8 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := io.recv_addr.bits.pfSource
   io.req.bits.cdpPfDepth.foreach(_ := 0.U)
+  io.req.bits.prismSource.foreach(_ := 0.U)
+  io.req.bits.prismPermissionEpoch.foreach(_ := 0.U)
+  io.req.bits.prismTicket.foreach(value => value := 0.U.asTypeOf(value))
 
 }

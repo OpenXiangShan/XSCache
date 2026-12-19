@@ -34,11 +34,13 @@ import chisel3.util._
 class OverwriteQueue[T <: Data](
   gen: T, 
   entries: Int, //Must be a power of 2
-  hasFlow: Boolean = true
+  hasFlow: Boolean = true,
+  trackOverwrite: Boolean = false
 ) extends Module {
   val io = IO(new Bundle {
     val enq = Flipped(DecoupledIO(gen))
     val deq = DecoupledIO(gen)
+    val overwritten = Option.when(trackOverwrite)(Valid(gen))
   })
   def wrapInc(ptr: UInt): UInt = Mux(ptr === (entries - 1).U, 0.U, ptr + 1.U)
   require(entries > 1, "Queue must have positive entries")
@@ -73,6 +75,10 @@ class OverwriteQueue[T <: Data](
   val flowHappens = if (hasFlow) empty && do_enq && io.deq.ready else false.B
 
   val overwriteHappens =  full &&  do_enq && !do_deq 
+  io.overwritten.foreach { dropped =>
+    dropped.valid := overwriteHappens
+    dropped.bits := queue(headPtr)
+  }
   
   when(overwriteHappens) {
     maybe_full := true.B // Overwrite: both pointers advance together, queue stays full
@@ -96,7 +102,7 @@ class OverwriteQueue[T <: Data](
 
   // Drive deq outputs
   io.deq.valid := deq_valid 
-  io.deq.bits := Mux(flowHappens, io.enq.bits, queue(headPtr)) 
+  io.deq.bits := Mux((if (hasFlow) empty else false.B), io.enq.bits, queue(headPtr))
 
   //add assert
   assert(!(overwriteHappens && !full), "Queue_Regs: overwriteHappens implies full")

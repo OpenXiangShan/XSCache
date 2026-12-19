@@ -45,6 +45,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
     val respInfo = Flipped(Vec(mshrs.response, ValidIO(new ResponseInfo())))
     val snpInfo = Flipped(Vec(mshrs.snoop, ValidIO(new BlockInfo())))
     val memInfo = Flipped(Vec(mshrs.memory, ValidIO(new MemInfo())))
+    val prism = cacheParams.prism.map(_ => Input(new PrismArbControl))
   })
 
   def isDemandReadOpcode(opcode: UInt): Bool = opcode === ReadNotSharedDirty || opcode === ReadUnique
@@ -130,11 +131,18 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
 
   val blockEntrance = blockByMainPipe || blockByRefill || blockByResp || blockByMem
 
-  task_s1.valid := io.dirRead_s1.ready && (io.busTask_s1.valid || io.refillTask_s1.valid) && !blockEntrance
+  val prismBlocked = io.prism.map { control =>
+    val selectedRefill = io.refillTask_s1.valid
+    val matchingSet = control.locked.valid && control.locked.bits === set_s1
+    control.reserveOne || (!selectedRefill && control.pauseNew) ||
+      (matchingSet && (!selectedRefill || !control.allowRefill))
+  }.getOrElse(false.B)
+  task_s1.valid := io.dirRead_s1.ready && (io.busTask_s1.valid || io.refillTask_s1.valid) &&
+    !blockEntrance && !prismBlocked
   task_s1.bits := Mux(io.refillTask_s1.valid, io.refillTask_s1.bits, io.busTask_s1.bits)
 
-  io.busTask_s1.ready := io.dirRead_s1.ready && !io.refillTask_s1.valid && !blockEntrance
-  io.refillTask_s1.ready := io.dirRead_s1.ready && !blockEntrance
+  io.busTask_s1.ready := io.dirRead_s1.ready && !io.refillTask_s1.valid && !blockEntrance && !prismBlocked
+  io.refillTask_s1.ready := io.dirRead_s1.ready && !blockEntrance && !prismBlocked
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)

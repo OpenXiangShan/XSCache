@@ -131,13 +131,16 @@ object LinkState {
 class LCredit2Decoupled[T <: Bundle](
   gen: T,
   lcreditNum: Int = 4, // the number of L-Credits that a receiver can provide
-  blocking: Boolean = true
+  blocking: Boolean = true,
+  sidebandBits: Int = 0
 )(implicit p: Parameters) extends Module {
   val io = IO(new Bundle() {
     val in = Flipped(ChannelIO(gen.cloneType))
     val out = DecoupledIO(gen.cloneType)
     val state = Input(new LinkState())
     val reclaimLCredit = Output(Bool())
+    val sidebandIn = Option.when(sidebandBits > 0)(Input(UInt(sidebandBits.W)))
+    val sidebandOut = Option.when(sidebandBits > 0)(Output(UInt(sidebandBits.W)))
   })
 
   require(lcreditNum <= 15)
@@ -204,8 +207,19 @@ class LCredit2Decoupled[T <: Bundle](
       }
     }
 
+    io.sidebandIn.zip(io.sidebandOut).foreach { case (in, out) =>
+      val sideband = Module(new Queue(UInt(sidebandBits.W), entries = lcreditNum, pipe = true, flow = false))
+      sideband.io.enq.valid := accept
+      sideband.io.enq.bits := in
+      sideband.io.deq.ready := queue.io.deq.ready
+      out := sideband.io.deq.bits
+      assert(sideband.io.enq.ready === queue.io.enq.ready)
+      assert(sideband.io.deq.valid === queue.io.deq.valid)
+    }
+
     QueuePerf(size = lcreditNum, utilization = queue.io.count, full = queue.io.count === lcreditNum.U)
   } else {
+    io.sidebandIn.zip(io.sidebandOut).foreach { case (in, out) => out := in }
     val lcreditReturn = WireInit(false.B)
     lcreditOut := (lcreditPool > 0.U) && enableLCredit && io.out.ready
 
@@ -256,12 +270,15 @@ object LCredit2Decoupled {
 class Decoupled2LCredit[T <: Bundle](
   gen: T,
   overlcreditNum: Option[Int] = None,
-  enableOverCredit: Boolean = false
+  enableOverCredit: Boolean = false,
+  sidebandBits: Int = 0
 )(implicit val p: Parameters) extends Module {
   val io = IO(new Bundle() {
     val in = Flipped(DecoupledIO(gen.cloneType))
     val out = ChannelIO(gen.cloneType)
     val state = Input(new LinkState())
+    val sidebandIn = Option.when(sidebandBits > 0)(Input(UInt(sidebandBits.W)))
+    val sidebandOut = Option.when(sidebandBits > 0)(Output(UInt(sidebandBits.W)))
   })
 
   val out = Wire(io.out.cloneType)
@@ -297,6 +314,9 @@ class Decoupled2LCredit[T <: Bundle](
   out.flitpend := RegNext(true.B, init = false.B) // TODO
   out.flitv := RegNext(flitv, init = false.B)
   out.flit := RegEnable(Mux(io.in.valid, Cat(io.in.bits.getElements.map(_.asUInt)), 0.U /* LCrdReturn */), flitv)
+  io.sidebandIn.zip(io.sidebandOut).foreach { case (in, sideband) =>
+    sideband := RegEnable(Mux(io.in.valid, in, 0.U(sidebandBits.W)), flitv)
+  }
 
   /**
     * performance counters

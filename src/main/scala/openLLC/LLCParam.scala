@@ -49,7 +49,8 @@ case class OpenLLCParam
   hartIds: Seq[Int] = Seq[Int](),
 
   // Network layer SAM
-  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0)
+  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
+  prism: Option[xscache.prism.PrismParams] = None
 ) {
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,

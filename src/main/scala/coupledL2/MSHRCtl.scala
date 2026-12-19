@@ -28,6 +28,7 @@ import xscache.coupledL2.prefetch.{BusContentionBundle, DemandRefillBundle, Pref
 import xscache.coupledL2._
 import xscache.coupledL2.utils._
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes}
+import xscache.prism.PrismOrigin
 
 class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
   val io = IO(new Bundle() {
@@ -54,6 +55,14 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
 
     /* send reqs */
     val toTXREQ = DecoupledIO(new CHIREQ())
+    val toTXREQOrigin = cacheParams.prism.map(_ => Output(new PrismOrigin))
+    val prismPermission = cacheParams.prism.map(_ => Input(new xscache.prism.PrismPermission))
+    val prismFirst = cacheParams.prism.map(_ => Output(new PrismFirstRead))
+    val prismKilled = cacheParams.prism.map(_ => Output(Vec(mshrsAll, Bool())))
+    val prismCommit = cacheParams.prism.map(_ => Flipped(Valid(new PrismFirstRead)))
+    val prismCancel = cacheParams.prism.map(_ => Flipped(Valid(new PrismFirstRead)))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
+    val txrspPrismSource = cacheParams.prism.map(_ => Output(UInt(2.W)))
     val toTXRSP = DecoupledIO(new CHIRSP()) // TODO: unify with main pipe, which should be TaskBundle
     val toSourceB = DecoupledIO(new TLBundleB(edgeIn.bundle))
 
@@ -154,6 +163,14 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
       m.io.nestedwb := io.nestedwb
       m.io.aMergeTask.valid := io.aMergeTask.valid && io.aMergeTask.bits.idOH(i)
       m.io.aMergeTask.bits := io.aMergeTask.bits.task
+      cacheParams.prism.foreach { _ =>
+        m.io.prismPermission.get := io.prismPermission.get
+        io.prismKilled.get(i) := m.io.prismKilled.get
+        m.io.prismCommit.get.valid := io.prismCommit.get.valid && io.prismCommit.get.bits.id === i.U
+        m.io.prismCommit.get.bits := io.prismCommit.get.bits
+        m.io.prismCancel.get.valid := io.prismCancel.get.valid && io.prismCancel.get.bits.id === i.U
+        m.io.prismCancel.get.bits := io.prismCancel.get.bits
+      }
 
       io.pCrd(i) <> m.io.pCrd
   }
@@ -165,10 +182,16 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   io.toReqArb.blockG_s1 := false.B
 
    /* Acquire downwards to TXREQ*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq")), "txreq_arb")
+  val txreqArb = twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq"))
+  ArbPerf(txreqArb, "txreq_arb")
+  io.toTXREQOrigin.foreach(_ := VecInit(mshrs.map(_.io.tasks.txreqOrigin.get))(txreqArb.io.chosen))
+  io.prismFirst.foreach(_ := VecInit(mshrs.map(_.io.tasks.prismFirst.get))(txreqArb.io.chosen))
 
   /* Response downwards to TXRSP*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txrsp), io.toTXRSP, Some("txrsp")), "txrsp_arb")
+  val txrspArb = twoLevelArb(mshrs.map(_.io.tasks.txrsp), io.toTXRSP, Some("txrsp"))
+  ArbPerf(txrspArb, "txrsp_arb")
+  io.txrspPrismSource.foreach(_ := VecInit(mshrs.map(_.io.tasks.txrspPrismSource.get))(txrspArb.io.chosen))
+  io.prismIdle.foreach(_ := !VecInit(mshrs.map(_.io.prismBusy.get)).asUInt.orR)
 
   /* Probe upwards */
   val sourceB = Module(new SourceB())

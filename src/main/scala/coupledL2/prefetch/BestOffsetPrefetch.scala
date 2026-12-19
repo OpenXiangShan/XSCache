@@ -809,6 +809,9 @@ class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
     req.source := source
     req.pfSource := MemReqSource.Prefetch2L2BOP.id.U
     req.cdpPfDepth.foreach(_ := 0.U)
+    req.prismSource.foreach(_ := 0.U)
+    req.prismPermissionEpoch.foreach(_ := 0.U)
+    req.prismTicket.foreach(value => value := 0.U.asTypeOf(value))
     req
   }
 
@@ -1280,6 +1283,9 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
     s1_req.set := parseFullAddress(s0_newAddr)._2
     s1_req.needT := io.train.bits.needT
     s1_req.source := io.train.bits.source
+    s1_req.prismSource.foreach(_ := 0.U)
+    s1_req.prismPermissionEpoch.foreach(_ := 0.U)
+    s1_req.prismTicket.foreach(value => value := 0.U.asTypeOf(value))
     s1_issueOffset := issueOffset.asSInt
     s1_req_valid := enable && !s0_crossPage && issueEnable // stop prefetch when prefetch req crosses pages
   }.elsewhen(s1_fire) {

@@ -35,6 +35,7 @@ class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
 }
 
 class Task(implicit p: Parameters) extends LLCBundle {
+  val prismOrigin = cacheParams.prism.map(_ => new xscache.prism.PrismOrigin)
   val set = UInt(setBits.W)
   val bank = UInt(bankBits.W)
   val tag = UInt(tagBits.W)

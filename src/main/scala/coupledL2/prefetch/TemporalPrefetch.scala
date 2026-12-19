@@ -396,6 +396,9 @@ class TemporalPrefetch(implicit p: Parameters) extends TPModule {
   io.req.bits.needT := true.B
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := MemReqSource.Prefetch2L2TP.id.U
+  io.req.bits.prismSource.foreach(_ := 0.U)
+  io.req.bits.prismPermissionEpoch.foreach(_ := 0.U)
+  io.req.bits.prismTicket.foreach(value => value := 0.U.asTypeOf(value))
 
   io.resp.ready := true.B
   io.train.ready := resetFinish

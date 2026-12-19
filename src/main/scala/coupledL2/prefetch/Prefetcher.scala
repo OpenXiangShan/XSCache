@@ -119,6 +119,9 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   val needT = Bool()
   val source = UInt(sourceIdBits.W)
   val pfSource = UInt(MemReqSource.reqSourceBits.W)
+  val prismSource = cacheParams.prism.map(_ => UInt(2.W))
+  val prismPermissionEpoch = cacheParams.prism.map(_ => UInt(32.W))
+  val prismTicket = cacheParams.prism.map(_ => new xscache.prism.PrismTicket)
 
   // CDP
   val cdpPfDepth = if (hasCDP) Some(UInt(cdpPfDepthBits.get.W)) else None
@@ -138,7 +141,8 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
       pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfSource === MemReqSource.Prefetch2L2TP.id.U  ||
       pfSource === MemReqSource.Prefetch2L2NL.id.U  ||
-      pfSource === MemReqSource.Prefetch2L2CDP.id.U
+      pfSource === MemReqSource.Prefetch2L2CDP.id.U ||
+      pfSource === MemReqSource.Prefetch2L2PRISM.id.U
 }
 
 class PrefetchResp(implicit p: Parameters) extends PrefetchBundle {
@@ -160,7 +164,8 @@ class PrefetchResp(implicit p: Parameters) extends PrefetchBundle {
       pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfSource === MemReqSource.Prefetch2L2TP.id.U  ||
       pfSource === MemReqSource.Prefetch2L2NL.id.U  ||
-      pfSource === MemReqSource.Prefetch2L2CDP.id.U
+      pfSource === MemReqSource.Prefetch2L2CDP.id.U ||
+      pfSource === MemReqSource.Prefetch2L2PRISM.id.U
 }
 
 class PrefetchTrain(implicit p: Parameters) extends PrefetchBundle {
@@ -215,6 +220,10 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
   }))
   val l3_recv = Input(new PrefetchRecv)
+  val prism = cacheParams.prism.map(_ => Flipped(Decoupled(new PrefetchReq)))
+  val prismPermissionEpoch = cacheParams.prism.map(_ => Input(UInt(32.W)))
+  val prismKill = cacheParams.prism.map(_ => Input(Bool()))
+  val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
 }
 
 class Prefetcher(implicit p: Parameters) extends PrefetchModule {
@@ -370,6 +379,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   // =================== Connection for each Prefetcher =====================
   // Rcv > NL > VBOP > PBOP > TP > CDP
   train.ready := true.B
+  resp.ready := true.B
   if (hasBOP) {
     val vbop_train_buf = Module(new Queue(new PrefetchTrain, entries = 4))
     vbop_train_buf.io.enq.valid := train.valid && train.bits.is_other_train.getOrElse(true.B)
@@ -475,7 +485,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     Module(new OverwriteQueue(
       gen = new PrefetchReq,
       entries = inflightEntries,
-      hasFlow = true
+      hasFlow = true,
+      trackOverwrite = cacheParams.prism.nonEmpty
     ))
   }
   val pipe = Seq.tabulate(banks) { _ => Module(new Pipeline(new PrefetchReq, 1)) }
@@ -490,15 +501,64 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     true.B
   )
 
+  val prismWinners = cacheParams.prism.map(_ => Wire(Vec(banks, Bool())))
+  val prismEmpty = cacheParams.prism.map(_ => Wire(Vec(banks, Bool())))
+  val prismDiagnostic = new xscache.prism.PrismTrace(cacheParams.prism.exists(_.trace))
   for (i <- 0 until banks) {
     select(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).map {
       case ((valid, addr), allowed) => valid && allowed && bank_eq(addr, i, bankBits)
     })
-    selectOH(i) := VecInit(PriorityEncoderOH(select(i).asUInt).asBools)
-    pftQueue(i).io.enq.valid := select(i).asUInt.orR
-    pftQueue(i).io.enq.bits := ParallelPriorityMux(select(i).asUInt, reqsBits)
+    val ordinary = select(i).asUInt.orR
+    val ordinaryBits = WireInit(ParallelPriorityMux(select(i).asUInt, reqsBits))
+    ordinaryBits.prismSource.foreach(_ := 0.U)
+    ordinaryBits.prismPermissionEpoch.foreach(_ := 0.U)
+    ordinaryBits.prismTicket.foreach(_ := 0.U.asTypeOf(new xscache.prism.PrismTicket))
+    val prismValid = io.prism.map(req => req.valid && !io.prismKill.get && bank_eq(req.bits.setaddr, i, bankBits)).getOrElse(false.B)
+    val preferPrism = RegInit(false.B)
+    val choosePrism = prismValid && (!ordinary || preferPrism)
+    prismWinners.foreach(_(i) := choosePrism && pftQueue(i).io.enq.ready)
+    selectOH(i) := VecInit((PriorityEncoderOH(select(i).asUInt) &
+      Fill(SRC_NUM, !choosePrism && pftQueue(i).io.enq.ready)).asBools)
+    pftQueue(i).io.enq.valid := ordinary || prismValid
+    pftQueue(i).io.enq.bits := Mux(choosePrism,
+      io.prism.map(_.bits).getOrElse(0.U.asTypeOf(new PrefetchReq)), ordinaryBits)
+    when(pftQueue(i).io.enq.fire && ordinary && prismValid) { preferPrism := !choosePrism }
+    pftQueue(i).io.overwritten.foreach { dropped =>
+      XSPerfAccumulate(s"prism_markov_overwrite_bank$i", dropped.valid && dropped.bits.prismSource.get === 1.U)
+      XSPerfAccumulate(s"prism_pat_overwrite_bank$i", dropped.valid && dropped.bits.prismSource.get === 2.U)
+    }
     pipe(i).io.in <> pftQueue(i).io.deq
     io.req(i) <> pipe(i).io.out
+    cacheParams.prism.foreach { _ =>
+      val stale = pipe(i).io.out.bits.prismSource.get.orR &&
+        (io.prismKill.get || pipe(i).io.out.bits.prismPermissionEpoch.get =/= io.prismPermissionEpoch.get)
+      io.req(i).valid := pipe(i).io.out.valid && !stale
+      pipe(i).io.out.ready := io.req(i).ready || stale
+      val pending = RegInit(0.U(log2Ceil(inflightEntries + 2).W))
+      val arrived = pftQueue(i).io.enq.fire && pftQueue(i).io.enq.bits.prismSource.get.orR
+      val overwritten = pftQueue(i).io.overwritten.get
+      val lost = overwritten.valid && overwritten.bits.prismSource.get.orR
+      val departed = pipe(i).io.out.fire && pipe(i).io.out.bits.prismSource.get.orR
+      val leaving = lost.asUInt +& departed.asUInt
+      pending := pending + arrived.asUInt - leaving
+      prismEmpty.get(i) := pending === 0.U
+      assert(pending +& arrived.asUInt >= leaving)
+      XSPerfAccumulate(s"prism_stale_bank$i", pipe(i).io.out.fire && stale)
+      val enqueued = pftQueue(i).io.enq.bits
+      prismDiagnostic("pft_enqueue", pftQueue(i).io.enq.fire, "bank" -> i.U,
+        "seq" -> enqueued.prismTicket.get.sequence, "source" -> enqueued.prismSource.get,
+        "step" -> enqueued.prismTicket.get.step, "block" -> Cat(enqueued.tag, enqueued.set),
+        "reqsource" -> enqueued.pfSource)
+      prismDiagnostic("pft_overwrite", overwritten.valid, "bank" -> i.U,
+        "seq" -> overwritten.bits.prismTicket.get.sequence, "source" -> overwritten.bits.prismSource.get,
+        "step" -> overwritten.bits.prismTicket.get.step,
+        "block" -> Cat(overwritten.bits.tag, overwritten.bits.set))
+      val leavingRequest = pipe(i).io.out.bits
+      prismDiagnostic("pft_depart", pipe(i).io.out.fire, "bank" -> i.U,
+        "seq" -> leavingRequest.prismTicket.get.sequence, "source" -> leavingRequest.prismSource.get,
+        "step" -> leavingRequest.prismTicket.get.step, "block" -> Cat(leavingRequest.tag, leavingRequest.set),
+        "cancelled" -> stale)
+    }
   }
 
   for ((reqOpt, j) <- reqs.zipWithIndex) {
@@ -506,6 +566,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
       req.ready := (0 until banks).map(i => selectOH(i)(j)).reduce(_ || _)
     }
   }
+
+  io.prism.foreach(_.ready := prismWinners.get.asUInt.orR)
+  io.prismIdle.foreach(_ := prismEmpty.get.asUInt.andR)
 
   val reqsFire = reqs.map(_.map(_.fire).getOrElse(false.B))
 

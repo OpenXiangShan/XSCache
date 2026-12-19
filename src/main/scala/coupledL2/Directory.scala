@@ -29,6 +29,7 @@ import freechips.rocketchip.tilelink.TLMessages._
 import freechips.rocketchip.util.SeqToAugmentedSeq
 
 class MetaEntry(implicit p: Parameters) extends L2Bundle {
+  val prismSource = cacheParams.prism.map(_ => UInt(2.W))
   val dirty = Bool()
   val state = UInt(stateBits.W)
   val clients = UInt(clientBits.W)  // valid-bit of clients
@@ -55,7 +56,7 @@ object MetaEntry {
   }
   def apply(dirty: Bool, state: UInt, clients: UInt, alias: Option[UInt], prefetch: Bool = false.B,
             pfsrc: UInt = PfSource.NoWhere.id.U, accessed: Bool = false.B,
-            tagErr: Bool = false.B, dataErr: Bool = false.B, cdpPfDepth: UInt = 0.U
+            tagErr: Bool = false.B, dataErr: Bool = false.B, cdpPfDepth: UInt = 0.U, prismSource: UInt = 0.U
   )(implicit p: Parameters) = {
     val entry = Wire(new MetaEntry)
     entry.dirty := dirty
@@ -68,6 +69,7 @@ object MetaEntry {
     entry.tagErr := tagErr
     entry.dataErr := dataErr
     entry.cdpPfDepth.foreach(_ := cdpPfDepth)
+    entry.prismSource.foreach(_ := prismSource)
     entry
   }
 }
@@ -146,6 +148,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     val replWayOH = Output(UInt(cacheParams.ways.W))
     val cmoHitInvalid = Output(Bool())
     val retryFastFwd = Output(Bool())
+    val prismCancelHint = cacheParams.prism.map(_ => Input(Bool()))
   })
 
   def invalid_way_sel(metaVec: Seq[MetaEntry]) = {
@@ -411,14 +414,14 @@ class Directory(implicit p: Parameters) extends L2Module {
   /* ====== Update ====== */
   // PLRU: update replacer only when A hit or refill, at stage 3
   // RRIP: update replacer when A/C hit or refill
-  val updateHit = if(cacheParams.replacement == "drrip" || cacheParams.replacement == "srrip"){
+  val updateHit = !io.prismCancelHint.getOrElse(false.B) && (if(cacheParams.replacement == "drrip" || cacheParams.replacement == "srrip"){
     reqValid_s3 && hit_s3 &&
     ((req_s3.replacerInfo.channel(0) && (req_s3.replacerInfo.opcode === AcquirePerm || req_s3.replacerInfo.opcode === AcquireBlock || req_s3.replacerInfo.opcode === Hint)) ||
      (req_s3.replacerInfo.channel(2) && (req_s3.replacerInfo.opcode === Release || req_s3.replacerInfo.opcode === ReleaseData)))
   } else {
     reqValid_s3 && hit_s3 && req_s3.replacerInfo.channel(0) &&
     (req_s3.replacerInfo.opcode === AcquirePerm || req_s3.replacerInfo.opcode === AcquireBlock)
-  }
+  })
   val updateRefill = refillReqValid_s3 && !refillRetry
   // update replacer when A/C hit or refill
   replacerWen := updateHit || updateRefill

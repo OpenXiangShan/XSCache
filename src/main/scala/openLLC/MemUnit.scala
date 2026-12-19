@@ -88,13 +88,17 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
     /* block info from ResponseUnit */
     val respInfo = Flipped(Vec(mshrs.response, ValidIO(new ResponseInfo())))
+    val prismWriteback = cacheParams.prism.map(_ => new Bundle {
+      val request = Flipped(Decoupled(new Task))
+      val data = Flipped(Decoupled(new TaskWithData))
+    })
   })
 
   val memResp    = io.snRxrsp
   val coreData   = io.rnRxdat
   val coreResp   = io.rnRxrsp
-  val txreq      = io.txreq
-  val txdat      = io.txdat
+  val txreq      = if (cacheParams.prism.nonEmpty) Wire(Decoupled(new Task)) else io.txreq
+  val txdat      = if (cacheParams.prism.nonEmpty) Wire(Decoupled(new TaskWithData)) else io.txdat
   val alloc_s6   = io.fromMainPipe.alloc_s6
   val alloc_s4   = io.fromMainPipe.alloc_s4
   val bypassData = io.bypassData
@@ -291,6 +295,17 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     m.bits.opcode := buffer(i).task.chiOpcode
     m.bits.reqID := buffer(i).task.reqID
     m.bits.w_datRsp := buffer(i).state.w_datRsp
+  }
+
+  io.prismWriteback.foreach { port =>
+    val requests = Module(new RRArbiter(new Task, 2))
+    requests.io.in(0) <> txreq
+    requests.io.in(1) <> port.request
+    io.txreq <> Queue(requests.io.out, 1, pipe = true)
+    val data = Module(new RRArbiter(new TaskWithData, 2))
+    data.io.in(0) <> txdat
+    data.io.in(1) <> port.data
+    io.txdat <> Queue(data.io.out, 1, pipe = true)
   }
 
   /* Performance Counter */

@@ -66,6 +66,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
     /* status of each pipeline stage */
     val pipeInfo = Output(new PipeStatus())
+    val prismLoad = cacheParams.prism.map(_ => Output(Bool()))
+    val prismHit = cacheParams.prism.map(_ => Output(Bool()))
   })
 
   val snp_s4    = io.snoopTask_s4
@@ -121,6 +123,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val readNotSharedDirty_s3 = !refill_task_s3 && opcode_s3 === ReadNotSharedDirty
   val readUnique_s3         = !refill_task_s3 && opcode_s3 === ReadUnique
+  io.prismLoad.foreach(_ := task_s3.valid && (readNotSharedDirty_s3 || readUnique_s3) &&
+    req_s3.prismOrigin.get.isLoad)
+  io.prismHit.zip(io.prismLoad).foreach { case (hit, load) => hit := load && self_hit_s3 }
   val makeUnique_s3         = !refill_task_s3 && opcode_s3 === MakeUnique
   val writeBackFull_s3      = !refill_task_s3 && opcode_s3 === WriteBackFull
   val evict_s3              = !refill_task_s3 && opcode_s3 === Evict

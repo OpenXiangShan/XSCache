@@ -23,6 +23,7 @@ import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2.utils.{SRAMTemplate, ReplacementPolicy}
 import utility.{ParallelPriorityMux}
 import xscache.chi.HasCHIOpcodes
+import xscache.prism.{PrismDirectoryControl, PrismWays}
 
 trait HasClientInfo { this: HasOpenLLCParameters =>
   def clientCacheParams = cacheParams.clientCaches
@@ -135,7 +136,8 @@ class SubDirectory[T <: Data](
   meta_init_fn: () => T,
   meta_valid_fn: T => Bool,
   invalid_way_sel: (Seq[T], UInt) => (Bool, UInt), // try to find a invalid way
-  replacement: String)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
+  replacement: String,
+  prismSelf: Boolean = false)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   override def setBits = log2Ceil(sets)
   override def wayBits = log2Ceil(ways)
@@ -147,6 +149,8 @@ class SubDirectory[T <: Data](
     val resp = ValidIO(new SubDirResult[T](tagBits, setBits, wayBits, meta_init))
     val tagWReq = Flipped(ValidIO(new TagWrite(setBits, wayBits, tagBits)))
     val metaWReq = Flipped(ValidIO(new MetaWrite[T](setBits, ways, meta_init)))
+    val prism = Option.when(prismSelf)(Input(new PrismDirectoryControl))
+    val initialized = Option.when(prismSelf)(Output(Bool()))
   })
 
   val tagWen  = io.tagWReq.valid
@@ -168,6 +172,7 @@ class SubDirectory[T <: Data](
 
   val resetFinish = RegInit(false.B)
   val resetIdx = RegInit((sets - 1).U)
+  io.initialized.foreach(_ := resetFinish)
 
   /*
    *  stage 1: io.read.fire, access Tag/Meta
@@ -179,6 +184,11 @@ class SubDirectory[T <: Data](
 
   val reqValid_s3 = RegNext(reqValid_s2, false.B)
   val req_s3 = RegEnable(req_s2, 0.U.asTypeOf(req_s2), reqValid_s2)
+  val prism_s3 = io.prism.map { control =>
+    require(ways == 16)
+    val stage2 = RegEnable(control, io.read.fire)
+    RegEnable(stage2, reqValid_s2)
+  }
 
   /* Tag Read/Write */
   tagRead := tagArray.io.r(io.read.fire, io.read.bits.set).resp.data
@@ -204,15 +214,25 @@ class SubDirectory[T <: Data](
   /* Way selection logic */
   val tagMatchVec = tagAll_s3.map(_ (tagBits - 1, 0) === req_s3.tag)
   val metaValidVec = metaAll_s3.map(meta_valid_fn)
-  val hitVec = tagMatchVec.zip(metaValidVec).map(x => x._1 && x._2)
+  val hitVec = tagMatchVec.zip(metaValidVec).zipWithIndex.map { case ((tagMatch, valid), way) =>
+    tagMatch && valid && prism_s3.map(_.readMask(way)).getOrElse(true.B)
+  }
 
   val hitWay = OHToUInt(hitVec)
   val replaceWay = Wire(UInt(wayBits.W))
-  val (inv, invalidWay) = invalid_way_sel(metaAll_s3, replaceWay)
+  val (inv, invalidWay) = prism_s3 match {
+    case Some(control) =>
+      val invalid = VecInit(metaValidVec.zipWithIndex.map { case (valid, way) =>
+        !valid && control.allocateMask(way)
+      }).asUInt
+      (invalid.orR, PriorityEncoder(invalid))
+    case None => invalid_way_sel(metaAll_s3, replaceWay)
+  }
   val chosenWay = Mux(inv, invalidWay, replaceWay)
 
   val hit_s3 = Cat(hitVec).orR
-  val way_s3 = Mux(hit_s3, hitWay, chosenWay)
+  val normalWay = Mux(hit_s3, hitWay, chosenWay)
+  val way_s3 = prism_s3.map(control => Mux(control.inspect, control.inspectWay, normalWay)).getOrElse(normalWay)
   val meta_s3 = metaAll_s3(way_s3)
   val tag_s3 = tagAll_s3(way_s3)
   val set_s3 = req_s3.set
@@ -231,7 +251,8 @@ class SubDirectory[T <: Data](
     repl_state
   }
 
-  replaceWay := repl.get_replace_way(repl_state_s3)
+  replaceWay := prism_s3.map(control => PrismWays.victim(repl_state_s3, control.allocateMask))
+    .getOrElse(repl.get_replace_way(repl_state_s3))
 
   /** Update replacer meta **/
   // PLRU: update replacer only when Snoopable-Read hit or refill, at stage 3
@@ -239,7 +260,7 @@ class SubDirectory[T <: Data](
     val updateHit = reqValid_s3 && hit_s3 &&
       (replacerInfo_s3.opcode === ReadUnique || replacerInfo_s3.opcode === ReadNotSharedDirty)
     val updateRefill = reqValid_s3 && req_s3.replacerInfo.refill
-    replacerWen := updateHit || updateRefill
+    replacerWen := (updateHit || updateRefill) && !prism_s3.map(_.inspect).getOrElse(false.B)
     val next_state_s3 = repl.get_next_state(repl_state_s3, way_s3)
     replacer_sram_opt.get.io.w(
       !resetFinish || replacerWen,
@@ -301,6 +322,8 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
     val read = Flipped(DecoupledIO(new DirRead()))
     val resp = ValidIO(new DirResult())
     val write = Flipped(new DirWriteIO())
+    val prism = cacheParams.prism.map(_ => Input(new PrismDirectoryControl))
+    val initialized = cacheParams.prism.map(_ => Output(Bool()))
   })
 
   def client_invalid_way_sel(metaVec: Seq[Vec[ClientMetaEntry]], repl: UInt): (Bool, UInt) = {
@@ -338,7 +361,8 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
       meta_init_fn = () => SelfMetaEntry(),
       meta_valid_fn = meta => meta.valid,
       invalid_way_sel = self_invalid_way_sel,
-      replacement = cacheParams.replacement
+      replacement = cacheParams.replacement,
+      prismSelf = cacheParams.prism.nonEmpty
     )
   )
 
@@ -346,6 +370,8 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
   selfDir.io.read.bits <> io.read.bits.self
   selfDir.io.metaWReq <> io.write.selfMetaWReq
   selfDir.io.tagWReq <> io.write.selfTagWReq
+  selfDir.io.prism.zip(io.prism).foreach { case (inner, outer) => inner := outer }
+  io.initialized.zip(selfDir.io.initialized).foreach { case (outer, inner) => outer := inner }
 
   clientDir.io.read.valid := io.read.valid
   clientDir.io.read.bits <> io.read.bits.clients
@@ -353,6 +379,10 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
   clientDir.io.tagWReq <> io.write.clientTagWReq
   
   io.read.ready := selfDir.io.read.ready && clientDir.io.read.ready
+  if (cacheParams.prism.nonEmpty) {
+    selfDir.io.read.valid := io.read.valid && io.read.ready
+    clientDir.io.read.valid := io.read.valid && io.read.ready
+  }
   io.resp.bits.self <> selfDir.io.resp.bits
   io.resp.bits.clients <> clientDir.io.resp.bits
   io.resp.valid := selfDir.io.resp.valid

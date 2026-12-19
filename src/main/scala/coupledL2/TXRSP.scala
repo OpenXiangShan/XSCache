@@ -36,6 +36,8 @@ class TXRSP(implicit p: Parameters) extends CoupledL2Module {
     val pipeRsp = Flipped(DecoupledIO(new TaskBundle))
     val mshrRsp = Flipped(DecoupledIO(new CHIRSP()))
     val out = DecoupledIO(new CHIRSP())
+    val mshrPrismSource = cacheParams.prism.map(_ => Input(UInt(2.W)))
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXRSPBlockBundle)
@@ -78,6 +80,20 @@ class TXRSP(implicit p: Parameters) extends CoupledL2Module {
 
   io.pipeRsp.ready := true.B
   io.mshrRsp.ready := !io.pipeRsp.valid && !noSpaceForSinkBReq && !noSpaceForMSHRReq
+  io.prismIdle.foreach { idle =>
+    val sources = Module(new Queue(UInt(2.W), mshrsAll))
+    sources.io.enq.valid := queue.io.enq.valid
+    sources.io.enq.bits := Mux(io.pipeRsp.valid, io.pipeRsp.bits.prismSource.get, io.mshrPrismSource.get)
+    sources.io.deq.ready := queue.io.deq.ready
+    assert(sources.io.enq.ready === queue.io.enq.ready)
+    assert(sources.io.deq.valid === queue.io.deq.valid)
+    val pending = RegInit(0.U(log2Ceil(mshrsAll + 1).W))
+    val arrived = sources.io.enq.fire && sources.io.enq.bits.orR
+    val departed = sources.io.deq.fire && sources.io.deq.bits.orR
+    pending := pending + arrived.asUInt - departed.asUInt
+    idle := pending === 0.U
+    assert(pending +& arrived.asUInt >= departed.asUInt)
+  }
 
   def toCHIRSPBundle(task: TaskBundle): CHIRSP = {
     val rsp = WireInit(0.U.asTypeOf(new CHIRSP()))

@@ -21,6 +21,7 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.{Decoupled2LCredit, DecoupledPortIO, HasCHIOpcodes, LCredit2Decoupled, LinkState, LinkStates, PortIO}
+import xscache.prism.PrismLinkRecord
 
 class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
@@ -28,6 +29,8 @@ class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
     val out = new PortIO
     val nodeID = Input(UInt(NODEID_WIDTH.W))
     val exitco = Option.when(cacheParams.enableL2Flush)(Input(Bool()))
+    val prismIn = cacheParams.prism.map(_ => Input(new PrismLinkRecord))
+    val prismOut = cacheParams.prism.map(_ => Output(Valid(new PrismLinkRecord)))
   })
 
   val txState = RegInit(LinkStates.STOP)
@@ -44,7 +47,25 @@ class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
 
   val rxsnpDeact, rxrspDeact, rxdatDeact = Wire(Bool())
   val rxDeact = rxsnpDeact && rxrspDeact && rxdatDeact
-  Decoupled2LCredit(setSrcID(io.in.tx.req, io.nodeID), io.out.tx.req, LinkState(txState), Some("txreq"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
+  if (cacheParams.prism.nonEmpty) {
+    val request = Module(new Decoupled2LCredit(new xscache.chi.CHIREQ, Some(8),
+      cacheParams.enableCHIAsyncBridge.getOrElse(false), (new PrismLinkRecord).getWidth))
+    request.io.in <> setSrcID(io.in.tx.req, io.nodeID)
+    request.io.state := LinkState(txState)
+    request.io.sidebandIn.get := io.prismIn.get.asUInt
+    io.out.tx.req <> request.io.out
+    io.prismOut.get.valid := RegNext(io.in.tx.req.fire, false.B)
+    io.prismOut.get.bits := request.io.sidebandOut.get.asTypeOf(new PrismLinkRecord)
+    when(io.prismOut.get.valid) {
+      val flit = xscache.prism.PrismChiFlit.unpack(io.out.tx.req.flit, new xscache.chi.CHIREQ)
+      assert(io.out.tx.req.flitv)
+      assert(io.prismOut.get.bits.address === flit.addr)
+      assert(io.prismOut.get.bits.transaction === flit.txnID)
+      assert(io.prismOut.get.bits.source === flit.srcID)
+    }
+  } else {
+    Decoupled2LCredit(setSrcID(io.in.tx.req, io.nodeID), io.out.tx.req, LinkState(txState), Some("txreq"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
+  }
   Decoupled2LCredit(setSrcID(io.in.tx.rsp, io.nodeID), io.out.tx.rsp, LinkState(txState), Some("txrsp"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
   Decoupled2LCredit(setSrcID(io.in.tx.dat, io.nodeID), io.out.tx.dat, LinkState(txState), Some("txdat"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
   LCredit2Decoupled(io.out.rx.snp, io.in.rx.snp, LinkState(rxState), rxsnpDeact, Some("rxsnp"))

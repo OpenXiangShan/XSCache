@@ -22,12 +22,15 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import utility.{FastArbiter}
 import xscache.chi._
+import xscache.prism.PrismLinkRecord
 
 class RNXbar(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val in = Vec(numRNs, Flipped(new DecoupledPortIO()))
     val out = Vec(banks, new DecoupledPortIO())
     val snpMasks = Input(Vec(banks, Vec(numRNs, Bool())))
+    val prismIn = cacheParams.prism.map(_ => Input(Vec(numRNs, new PrismLinkRecord)))
+    val prismOut = cacheParams.prism.map(_ => Output(Vec(banks, new PrismLinkRecord)))
   })
 
   val txreqArbs = Seq.fill(banks)(Module(new FastArbiter(new CHIREQ(), numRNs)))
@@ -48,6 +51,9 @@ class RNXbar(implicit p: Parameters) extends LLCModule {
     txreqArbs(i).io.out.ready := io.out(i).tx.req.ready
     io.out(i).tx.req.valid    := txreqArbs(i).io.out.valid
     io.out(i).tx.req.bits     := txreqArbs(i).io.out.bits
+    io.prismOut.zip(io.prismIn).foreach { case (out, in) =>
+      out(i) := in(txreqArbs(i).io.chosen)
+    }
 
     txrspArbs(i).io.in.zip(io.in.map(_.tx.rsp)).foreach { case (in, e) =>
       in.valid := e.valid && { if (banks == 1) true.B else

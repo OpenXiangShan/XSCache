@@ -35,6 +35,7 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val in = Flipped(DecoupledIO(new TaskWithData()))
     val out = DecoupledIO(new CHIDAT())
+    val prismIdle = cacheParams.prism.map(_ => Output(Bool()))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXDATBlockBundle)
@@ -105,6 +106,14 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   when (io.out.fire) {
     beatValids := VecInit(next_beatsOH.asBools)
+  }
+  io.prismIdle.foreach { idle =>
+    val pending = RegInit(0.U(log2Ceil(mshrsAll + 2).W))
+    val arrived = io.in.fire && io.in.bits.task.prismSource.get.orR
+    val departed = io.out.fire && !next_beatsOH.orR && taskR.task.prismSource.get.orR
+    pending := pending + arrived.asUInt - departed.asUInt
+    idle := pending === 0.U
+    assert(pending +& arrived.asUInt >= departed.asUInt)
   }
 
   def getBeat(data: UInt, beatsOH: UInt): (UInt, UInt) = {
