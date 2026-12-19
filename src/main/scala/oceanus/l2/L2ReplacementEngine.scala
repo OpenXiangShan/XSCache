@@ -710,7 +710,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val upd_reused    = (upd_origin & upd_operation.wayOH).orR
 
   // Leader sets force insertion at 2 (A) or 3 (B). Followers use the high PSEL bit.
-  // A prefetch hit sets origin but leaves the way's RRPV unchanged.
+  // Demand hits promote to 0; prefetch hits leave the way's RRPV unchanged.
   val policy_psel = RegInit(512.U(10.W))
   val upd_releaseInsert = upd_operation.DirRel &&
     (!upd_reused || (upd_operation.localValid && upd_operation.prefetch))
@@ -718,7 +718,10 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     (isLeader(upd_operation.set, true) || policy_psel(9))
   val upd_insertRrpv = Mux(upd_releaseInsert, Cat(true.B, upd_usePolicyB), 0.U(2.W))
 
-  val upd_nextRow = Cat(upd_origin | upd_operation.wayOH, VecInit(lanes.map(i =>
+  // Origin records a release since refill. Neither demand nor prefetch hits
+  // should make the first release look like a repeated release.
+  val upd_nextOrigin = Mux(upd_operation.DirRel, upd_origin | upd_operation.wayOH, upd_origin)
+  val upd_nextRow = Cat(upd_nextOrigin, VecInit(lanes.map(i =>
     Mux(upd_operation.wayOH(i) && !(upd_operation.DirRd && upd_operation.prefetch),
       upd_insertRrpv, upd_baseRow(2 * i + 1, 2 * i)))).asUInt)
 
