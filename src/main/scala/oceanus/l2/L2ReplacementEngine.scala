@@ -187,12 +187,13 @@ class L2ReplacementPort(c: L2DRRIPRSQConfig) extends Bundle {
 // Replacement policy SRAM storage
 // ============================================================================
 
-/** The two arrays share a grant. A snapshot or a physical commit always covers one generation. */
+/** Reads return a complete row. Hits commit only RRPV; releases and refills write both arrays. */
 class ReplacementRows(c: L2DRRIPRSQConfig)(implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
     val ready = Output(Bool())
     val read  = Input(Vec(c.banks, Bool()))
     val write = Input(Vec(c.banks, Bool()))
+    val writeOrigin = Input(Vec(c.banks, Bool()))
     val set   = Input(Vec(c.banks, UInt(c.setBits.W)))
     val data  = Input(Vec(c.banks, UInt((3 * c.ways).W)))
     val row   = Output(Vec(c.banks, UInt((3 * c.ways).W)))
@@ -209,15 +210,16 @@ class ReplacementRows(c: L2DRRIPRSQConfig)(implicit p: Parameters) extends Modul
       singlePort = true, shouldReset = true, hasMbist = c.hasMbist, hasSramCtl = c.hasSramCtl,
       suffix = Some(s"${c.sramSuffix}_orgb")))
 
-    // A bank reads or writes both arrays together: one origin bit above two RRPV bits per way.
+    // One origin bit above two RRPV bits per way.
     val mask = Fill(c.ways, true.B)
     repl.io.w(io.write(b), VecInit(Seq.tabulate(c.ways)(i => io.data(b)(2 * i + 1, 2 * i))), index, mask)
-    org.io.w(io.write(b), VecInit(io.data(b).head(c.ways).asBools), index, mask)
+    org.io.w(io.writeOrigin(b), VecInit(io.data(b).head(c.ways).asBools), index, mask)
     val rrpv   = repl.io.r(io.read(b), index).resp.data.asUInt
     val origin = org.io.r(io.read(b), index).resp.data.asUInt
     io.row(b) := Cat(origin, rrpv)
 
     assert(!(io.read(b) && io.write(b)))
+    assert(!io.writeOrigin(b) || io.write(b))
     when (io.read(b) || io.write(b)) {
       assert(io.ready)
       assert(c.bankIndex(io.set(b)) === b.U)
@@ -501,8 +503,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val bank_s_read           = Wire(UInt(n.W))
   val bank_writeRequestMask = Wire(UInt(n.W))
 
-  // One fixed-latency pipeline per row bank. The two arrays of a bank
-  // always move as a pair. Same-set grants are FIFO through both stages.
+  // One fixed-latency pipeline per row bank. Same-set grants are FIFO through both stages.
   val bank_targetMask = banks.map(b => toMask(trk_operation.map(h => inBank(h.set, b))))
   val bank_grantOH    = banks.map(b => RoundRobinSelectOH((bank_s_read | bank_writeRequestMask) & bank_targetMask(b)))
 
@@ -549,8 +550,12 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     val dispatchOH  = bank_dispatchOH(b)
     val debugAccess = dbg_readFire && inBank(io.debug.readSet, b)
 
+    // Register both SRAM enables at dispatch. A hit still forwards the full
+    // row and retires on the RRPV write, but leaves the origin SRAM idle.
+    val writeOH = dispatchOH & toMask(trk_s_write)
     val readEnable  = RegNext((dispatchOH & toMask(trk_pending)).orR, false.B)
-    val writeEnable = RegNext((dispatchOH & toMask(trk_s_write)).orR, false.B)
+    val writeEnable = RegNext(writeOH.orR, false.B)
+    val writeOrigin = RegNext((writeOH & ~toMask(trk_operation.map(_.DirRd))).orR, false.B)
     val accessSet   = RegNext(Mux(debugAccess, io.debug.readSet, Mux1H(dispatchOH, trk_operation.map(_.set))))
     val writeData   = RegNext(Mux1H(dispatchOH, trk_effectiveRow))
     val debugRead   = RegNext(debugAccess, false.B)
@@ -559,6 +564,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     memory.io.data(b)  := writeData
     memory.io.read(b)  := readEnable || debugRead
     memory.io.write(b) := writeEnable
+    memory.io.writeOrigin(b) := writeOrigin
 
     io.debug.bankRead(b) := readEnable
     io.debug.bankWrite(b) := writeEnable
@@ -1036,7 +1042,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     count("normal_admission_wait", PopCount(io.dirRd.map(x => x.valid && !x.ready)) +&
       PopCount(io.dirRel.map(x => x.valid && !x.ready)))
 
-    // One physical grant moves both the RRPV and origin rows.
+    // Count row grants once, including RRPV-only hit writes.
     count("row_read_wait", trackers(bank_s_read & ~perf_issuedMask))
     count("row_read_grants", trackers(bank_s_read & perf_issuedMask))
     count("row_write_wait", trackers(bank_writeRequestMask & ~perf_issuedMask))
