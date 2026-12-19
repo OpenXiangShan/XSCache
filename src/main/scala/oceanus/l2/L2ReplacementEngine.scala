@@ -39,6 +39,15 @@ case class L2DRRIPRSQConfig(
   val setBits: Int = log2Ceil(sets)
   val wayBits: Int = log2Ceil(ways)
   val tshrBits: Int = log2Ceil(tshrs) max 1
+
+  // Fold row bit 3 into the bank bit to distribute short sequential bursts.
+  // The row still holds every lower set bit, so opposite halves never alias.
+  // Small banks without row bit 3 keep the original high-bit selection.
+  def bankIndex(set: UInt): UInt = {
+    if (banks == 1) 0.U
+    else if (setBits > 4) set(setBits - 1) ^ set(3)
+    else set(setBits - 1)
+  }
 }
 
 object L2DRRIPRSQConfig {
@@ -211,7 +220,7 @@ class ReplacementRows(c: L2DRRIPRSQConfig)(implicit p: Parameters) extends Modul
     assert(!(io.read(b) && io.write(b)))
     when (io.read(b) || io.write(b)) {
       assert(io.ready)
-      if (c.banks == 2) assert(io.set(b)(c.setBits - 1) === b.U)
+      assert(c.bankIndex(io.set(b)) === b.U)
     }
 
     repl.io.resetDone && org.io.resetDone
@@ -244,7 +253,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   private def getSet(addr: UInt) = addr(config.offsetBits + config.setBits - 1, config.offsetBits)
 
   private def inBank(set: UInt, b: Int): Bool =
-    if (config.banks == 1) true.B else set(config.setBits - 1) === b.U
+    config.bankIndex(set) === b.U
 
   // Prefer the largest RRPV, breaking ties by way index. All zeros select way zero.
   private def getCandidate(row: UInt): UInt = {
@@ -980,7 +989,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   io.debug.respValid := RegNext(dbg_accessValid, false.B)
 
   val dbg_readRow = if (config.banks == 1) memory.io.row(0) else
-    memory.io.row(io.debug.respSet(config.setBits - 1))
+    memory.io.row(config.bankIndex(io.debug.respSet))
   io.debug.respRepl := dbg_readRow(2 * ways - 1, 0)
   io.debug.respOrigin := dbg_readRow.head(ways)
 
