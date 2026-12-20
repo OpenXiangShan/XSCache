@@ -15,6 +15,7 @@ struct Set {
   std::array<Page, 4> ways{};
   unsigned root = 0;
   unsigned next[2] = {};
+  unsigned replacementCount = 0;
 
   unsigned find(uint64_t page) const {
     for (unsigned i = 0; i < ways.size(); ++i)
@@ -28,9 +29,16 @@ struct Set {
     return 2 * root + next[root];
   }
 
-  void touch(unsigned way) {
-    root = (way >> 1) ^ 1;
-    next[way >> 1] = (way & 1) ^ 1;
+  void touch(unsigned way, bool replaced = false) {
+    const unsigned half = way >> 1;
+    next[half] = (way & 1) ^ 1;
+    // Keep new pages in the victim half. Rotate on every 16th replacement
+    // so a scan without hits still uses both halves of the set.
+    if (replaced) {
+      replacementCount = (replacementCount + 1) % 16;
+      if (replacementCount != 0) return;
+    }
+    root = half ^ 1;
   }
 };
 
@@ -53,7 +61,7 @@ struct Bitmap {
     const uint64_t bit = uint64_t{1} << (line & 63);
     set.ways[way].bits |= bit;
     set.ways[way].current |= bit;
-    set.touch(way);
+    set.touch(way, replaced);
     seen.insert(line);
     return replaced;
   }
