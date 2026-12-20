@@ -82,6 +82,8 @@ Usage: Top_L2Top [<--option> <values>]
                                 default; must be >= 4, power of two recommended
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
+      --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 0)
+      --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 0)
       --l2-update-direct-fire <0|1>
                                 finish selected hit/release hints at handshake;
                                 drop them if the tracker is unavailable (default 0)
@@ -111,6 +113,8 @@ Usage: Top_L2Top [<--option> <values>]
   var numSlices = 4
   var numTshr = 32
   var enableDRRIPReleaseUpdate = true
+  var earlyDirRead = false
+  var earlyDSRead = false
   var enableReplUpdateDirectFire = false
   var hitfpAll = true
   var hitfpDsRespFlow = true
@@ -128,6 +132,10 @@ Usage: Top_L2Top [<--option> <values>]
     case (Array("--tshr", value), i) => (numTshr = value.toInt, i)
     case (Array("--l2-drrip-release-update", value), i) =>
       (enableDRRIPReleaseUpdate = parseBoolean("--l2-drrip-release-update", value), i)
+    case (Array("--l2-early-ds-read", value), i) =>
+      (earlyDSRead = parseBoolean("--l2-early-ds-read", value), i)
+    case (Array("--l2-early-dir-read", value), i) =>
+      (earlyDirRead = parseBoolean("--l2-early-dir-read", value), i)
     case (Array("--l2-update-direct-fire", value), i) =>
       (enableReplUpdateDirectFire = parseBoolean("--l2-update-direct-fire", value), i)
     // hit fast paths default on; --l2-hitfp-all sets all four, the
@@ -179,6 +187,8 @@ Usage: Top_L2Top [<--option> <values>]
       hasSramCtl = false,
       dataECC = Some("secded"),
       enableDRRIPReleaseUpdate = enableDRRIPReleaseUpdate,
+      enableEarlyDirRead = earlyDirRead,
+      enableEarlyDSRead = earlyDSRead,
       enableReplUpdateDirectFire = enableReplUpdateDirectFire,
       hitFastPathDsRespFlow = hitfpDsRespFlow,
       hitFastPathDsRespIssue = hitfpDsRespIssue,

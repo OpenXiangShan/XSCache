@@ -77,6 +77,7 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val tshr_inactive = Input(Bool())
     val tshr_dealloc = Input(Bool())
 
+    val earlyReadAccepted = Option.when(paramL2.enableEarlyDSRead)(Input(Bool()))
     val ds_read_ahead_en = Input(Bool())
     val ds_read_ahead_way = Input(UInt(wayBits.W))
     val ds_read_ahead_arbed = Input(Bool())
@@ -190,11 +191,11 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
 
   when (state_dsRead.NotYet) {
 
-    /*
-    1.  
-    */
-    when (ds_read_nonAhead_en) {
-      // 1. [] -> DSRead_PreArb
+    // A normal read granted in Directory S4 already owns a response.
+    // Do not request it again from PreArb on the following cycle.
+    when (io.earlyReadAccepted.getOrElse(false.B)) {
+      state_dsRead_next.PostArb := true.B
+    }.elsewhen (ds_read_nonAhead_en) {
       state_dsRead_next.PreArb := true.B
     }.elsewhen (io.ds_read_ahead_en) {
       when (io.ds_read_ahead_arbed) {
