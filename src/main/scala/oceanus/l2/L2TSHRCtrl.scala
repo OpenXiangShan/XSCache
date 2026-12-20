@@ -54,6 +54,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))
     val UpTXRSP = Decoupled(new FlitDnRSP)
     val UpTXDAT = Decoupled(new FlitDnDAT)
+    val txdatSchedule = Option.when(paramL2.enablePairedUpTXDAT)(new L2DataSchedule)
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
@@ -330,7 +331,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
   }
   withReset(resetBranch("up_txdat_reset")) {
-    fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
+    if (paramL2.enablePairedUpTXDAT) {
+      L2UpTXDAT.local(tshrs, io.UpTXDAT, io.txdatSchedule.get)
+    } else {
+      fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
+    }
   }
   withReset(resetBranch("dn_txreq_reset")) {
     val arbOutput = Wire(Decoupled(new CHIBundleREQ))

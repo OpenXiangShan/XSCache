@@ -72,6 +72,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))       // DAT from L1
     val UpTXRSP = Decoupled(new FlitDnRSP)            // RSP to L1
     val UpTXDAT = Decoupled(new FlitDnDAT)            // DAT to L1
+    val txdatPair = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val txdatDirect = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))    // RSP from HN
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))    // DAT from HN
@@ -600,8 +602,11 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   vPipeSNP.io.DnRXSNP := rbeSNP.io.out
 
   // connections between RBEs / RX and REQ vPipe
-  rbeEVT.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVT
-  rbeSNP.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.SNP
+  // Preserve the direct DS response until both beats leave. New peers can
+  // queue, but cannot start a conflicting operation on the shared buffer.
+  val txdat_protect = WireDefault(false.B)
+  rbeEVT.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVT || txdat_protect
+  rbeSNP.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.SNP || txdat_protect
   rbeEVB.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVB
   rbeREQ.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.REQ
 
@@ -703,6 +708,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
   io.UpTXRSP <> UpTXRSP_arb.io.out
 
+  io.txdatPair.foreach(_ := vPipeREQ.io.txdatPair)
+  io.txdatDirect.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
   io.UpTXDAT.bits.Data := Mux(io.UpTXDAT.bits.DataID === 0.U, tshr_buffer_0, tshr_buffer_2)
 
@@ -909,6 +916,50 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
       assert(rbeREQ.io.out.bits.Opcode === ReadShared.U && !tshr_dealloc)
+    }
+  }
+
+  if (paramL2.enableL1Hint) {
+    // Only a fresh ReadShared with no client can promise a DS return. An
+    // ordinary grant carries the same obligation as an early one. A later
+    // arbitration loss never changes the source of the transaction.
+    val txdat_fresh = RegInit(false.B)
+    when (tshr_enter) {
+      txdat_fresh := io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
+    }
+    val txdat_start = rbeREQ.io.out.fire && txdat_fresh && !tshr_enter &&
+      rbeREQ.io.out.bits.Opcode === ReadShared.U && dirResult_flowable.hit &&
+      dirResult_flowable.state >= MetaState.S && !dirResult_flowable.clients.asUInt.orR &&
+      vPipeREQ.io.ds_rd_en && proxyDS.io.rd_idle && !proxyDS.io.RXDAT_fire &&
+      !snoop_active_ds_q && !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+    val txdat_direct = RegInit(false.B)
+    val txdat_granted = RegInit(false.B)
+    val txdat_no_snoop = RegInit(false.B)
+    val txdat_grant = io.fromDS.DSBufRdArbComp || early_ds_read_accepted
+    val txdat_done = io.UpTXDAT.fire && io.UpTXDAT.bits.DataID === 1.U
+    when (txdat_start) {
+      txdat_direct := true.B
+      txdat_granted := txdat_grant
+      txdat_no_snoop := false.B
+    }.elsewhen (txdat_done) {
+      txdat_direct := false.B
+      txdat_granted := false.B
+      txdat_no_snoop := false.B
+    }.elsewhen (txdat_direct) {
+      when (txdat_grant) { txdat_granted := true.B }
+      when (snoopAgent.io.fromSAForREQ.SnpNone) { txdat_no_snoop := true.B }
+    }
+    txdat_protect := txdat_direct
+    val txdat_confirmed = txdat_no_snoop || snoopAgent.io.fromSAForREQ.SnpNone
+    val txdat_ready = if (paramL2.hitFastPathDsRespFlow && paramL2.hitFastPathDsRespIssue) {
+      txdat_granted && txdat_confirmed
+    } else vPipeREQ.io.txdatPair
+    io.txdatDirect.get := txdat_direct && txdat_ready
+    when (txdat_direct) {
+      assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
+      assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
+      when (io.fromDS.DSBufRdResp) { assert(tshr_buffer_wen_DS) }
+      when (vPipeREQ.io.txdatPair) { assert(txdat_confirmed && txdat_granted) }
     }
   }
 

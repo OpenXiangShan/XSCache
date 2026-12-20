@@ -71,6 +71,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   val io = IO(new Bundle {
     val t1p = Vec(t1NIDs.size, new CCHIInterfaceType1)
+    val l1Hint = Vec(t1NIDs.size, Valid(new L2L1Hint))
     val t4p = Vec(t4NIDs.size, new CCHIInterfaceType4)
 
     val chi = new CHIRNFInterface
@@ -294,28 +295,34 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   val port_DnDATs = postSAM_t1p.map(_.DnDAT).toSeq.zip(t1NIDs) ++
                     postSAM_t4p.map(_.DnDAT).toSeq.zip(t4NIDs)
 
-  val postSAM_DnDATs = slices.map(_.io.UpTXDAT)
-  val preArb_DnDATs = Wire(Vec(port_DnDATs.size, Vec(postSAM_DnDATs.size, Decoupled(new FlitDnDAT))))
+  if (paramL2.enablePairedUpTXDAT) {
+    withReset(managedReset) {
+      L2UpTXDAT.global(slices, port_DnDATs, io.l1Hint.toSeq, paramL2.enableL1Hint)
+    }
+  } else {
+    io.l1Hint := 0.U.asTypeOf(io.l1Hint)
+    val postSAM_DnDATs = slices.map(_.io.UpTXDAT)
+    val preArb_DnDATs = Wire(Vec(port_DnDATs.size, Vec(postSAM_DnDATs.size, Decoupled(new FlitDnDAT))))
 
-  postSAM_DnDATs.zip(preArb_DnDATs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  port_DnDATs.zipWithIndex.foreach { case (port, i) => {
-    postSAM_DnDATs.zipWithIndex.foreach { case (postSAM_DnDAT, j) => {
-      preArb_DnDATs(i)(j).bits := postSAM_DnDAT.bits
-      preArb_DnDATs(i)(j).valid := postSAM_DnDAT.valid && postSAM_DnDAT.bits.TgtID === port._2.U
+    postSAM_DnDATs.zip(preArb_DnDATs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
     }}
-    fastArb(preArb_DnDATs(i), port._1, Some(s"DnDAT_$i"))
-  }}
 
-  // Assert: a slice-emitted UpTXDAT flit must target a configured upstream port
-  // NID (Type-1 or Type-4). Same stall-forever failure mode as UpTXRSP above.
-  postSAM_DnDATs.zipWithIndex.foreach { case (flit, j) => {
-    assert(!flit.valid || (t1NIDs ++ t4NIDs).map(n => flit.bits.TgtID === n.U).reduce(_ || _),
-      s"UpTXDAT flit from slice $j with TgtID matching no upstream port NID @ %m")
-  }}
+    port_DnDATs.zipWithIndex.foreach { case (port, i) => {
+      postSAM_DnDATs.zipWithIndex.foreach { case (postSAM_DnDAT, j) => {
+        preArb_DnDATs(i)(j).bits := postSAM_DnDAT.bits
+        preArb_DnDATs(i)(j).valid := postSAM_DnDAT.valid && postSAM_DnDAT.bits.TgtID === port._2.U
+      }}
+      fastArb(preArb_DnDATs(i), port._1, Some(s"DnDAT_$i"))
+    }}
 
+    // Assert: a slice-emitted UpTXDAT flit must target a configured upstream port
+    // NID (Type-1 or Type-4). Same stall-forever failure mode as UpTXRSP above.
+    postSAM_DnDATs.zipWithIndex.foreach { case (flit, j) => {
+      assert(!flit.valid || (t1NIDs ++ t4NIDs).map(n => flit.bits.TgtID === n.U).reduce(_ || _),
+        s"UpTXDAT flit from slice $j with TgtID matching no upstream port NID @ %m")
+    }}
+  }
 
   // - Downstream CHI Link
   val chiLink = withReset(managedReset) { Module(new L2DownstreamCHI()) }

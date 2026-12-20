@@ -1,0 +1,187 @@
+package oceanus.l2
+
+import chisel3._
+import chisel3.util._
+import oceanus.compactchi.FlitDnDAT
+import org.chipsalliance.cde.config.Parameters
+import xscache.oceanus.compactchi.HasCCHIParameters
+
+// The hint names the original L1 request, not the returning TSHR's DBID.
+// CCHI always returns the lower half first, so no keyword selector is needed.
+class L2L1Hint(implicit val p: Parameters) extends Bundle with HasCCHIParameters {
+  val txnId = UInt(paramCCHI.TxnID_Width.W)
+}
+
+class L2DataOffer(implicit val p: Parameters) extends Bundle with HasCCHIParameters {
+  val target = UInt(paramCCHI.UpstreamNodeID_Width.W)
+  val txnId = UInt(paramCCHI.TxnID_Width.W)
+}
+
+// Narrow slice-to-top nominations. Local selection holds the TSHR identity;
+// global selection holds the slice identity. No payload travels on this path.
+class L2DataSchedule(implicit p: Parameters) extends Bundle {
+  val ordinary = Valid(new L2DataOffer)
+  val direct = Valid(new L2DataOffer)
+  val bookDirect = Input(Bool())
+  val bookOrdinary = Input(Bool())
+}
+
+object L2UpTXDAT {
+  // One-hot round robin. The caller advances only on a successful choice.
+  private def choose(req: UInt, advance: Bool, hold: Boolean = false): UInt = {
+    val mask = RegInit(0.U(req.getWidth.W))
+    val above = req & mask
+    val selected = PriorityEncoderOH(Mux(above.orR, above, req))
+    val winner = if (hold) {
+      val held = RegInit(0.U(req.getWidth.W))
+      val owner = Mux(held.orR, held, selected)
+      held := Mux(advance, 0.U, owner)
+      assert((owner & ~req) === 0.U)
+      owner
+    } else selected
+    when (advance) {
+      mask := VecInit((0 until req.getWidth).map(i => if (i == 0) false.B else winner(i-1, 0).orR)).asUInt
+    }
+    winner
+  }
+
+  def local(tshrs: Seq[L2TSHR], out: DecoupledIO[FlitDnDAT], link: L2DataSchedule)
+           (implicit p: Parameters): Unit = {
+    val lanes = tshrs.map(_.io.UpTXDAT)
+    val n = lanes.size
+    val tail = RegInit(0.U(n.W))
+    val booked = RegInit(VecInit(Seq.fill(3)(0.U(n.W))))
+    val reserved = booked.reduce(_ | _)
+    val direct = VecInit(tshrs.map(_.io.txdatDirect.get)).asUInt
+    val pairs = VecInit(tshrs.map(_.io.txdatPair.get)).asUInt
+    val first = out.fire && !tail.orR
+    val ordinaryTaken = link.bookOrdinary || (first && !booked(2).orR)
+    val normalOH = choose(pairs & ~direct & ~reserved, ordinaryTaken, hold = true)
+    val directOH = choose(direct & ~reserved & ~tail, link.bookDirect, hold = true)
+
+    def offer(dest: ValidIO[L2DataOffer], selected: UInt): Unit = {
+      dest.valid := selected.orR
+      dest.bits.target := Mux1H(selected, lanes.map(_.bits.TgtID))
+      dest.bits.txnId := Mux1H(selected, lanes.map(_.bits.TxnID))
+    }
+    offer(link.ordinary, normalOH)
+    offer(link.direct, directOH)
+
+    // Bookings at H are due at H+3. The same selected TSHR drives H+4.
+    booked(0) := Mux(link.bookDirect, directOH, Mux(link.bookOrdinary, normalOH, 0.U))
+    booked(1) := booked(0)
+    booked(2) := booked(1)
+    val owner = Mux(tail.orR, tail, Mux(booked(2).orR, booked(2), normalOH))
+    out.valid := owner.orR
+    out.bits := Mux1H(owner, lanes.map(_.bits))
+    lanes.zipWithIndex.foreach { case (lane, i) => lane.ready := owner(i) && out.ready }
+    when (out.fire) { tail := Mux(tail.orR, 0.U, owner) }
+    assert(!(link.bookDirect && link.bookOrdinary))
+    assert(!booked(2).orR || (!tail.orR && out.fire && (pairs & booked(2)).orR))
+    when (out.valid) {
+      assert(PopCount(owner) === 1.U && Mux1H(owner, lanes.map(_.valid)))
+      assert(out.bits.DataID === tail.orR.asUInt)
+    }
+  }
+
+  def global(slices: Seq[L2TSHRCtrl], ports: Seq[(DecoupledIO[FlitDnDAT], Int)],
+             hints: Seq[ValidIO[L2L1Hint]], precise: Boolean): Unit = {
+    val n = slices.size
+    val links = slices.map(_.io.txdatSchedule.get)
+    val inputs = slices.map(_.io.UpTXDAT)
+    val booking = Wire(Vec(ports.size, UInt(n.W)))
+    val sending = Wire(Vec(ports.size, UInt(n.W)))
+    val accept = Wire(Vec(ports.size, UInt(n.W)))
+    val reserved = RegInit(VecInit(Seq.fill(3)(VecInit(Seq.fill(ports.size)(0.U(n.W))))))
+    val tail = RegInit(VecInit(Seq.fill(ports.size)(0.U(n.W))))
+    val busy = reserved.map(_.reduce(_ | _))
+    val occupied = tail.reduce(_ | _) | busy(1) | busy(2)
+    val booked = booking.reduce(_ | _)
+    val useOrdinary = Wire(Vec(n, Bool()))
+    reserved(0) := booking
+    reserved(1) := reserved(0)
+    reserved(2) := reserved(1)
+
+    def matches(port: Int, offer: ValidIO[L2DataOffer]): Bool =
+      offer.valid && offer.bits.target === port.U
+
+    links.zipWithIndex.foreach { case (link, s) =>
+      val ordinary = link.ordinary
+      val direct = link.direct
+      val done = accept.map(_(s)).reduce(_ || _)
+      inputs(s).ready := done
+      link.bookDirect := booked(s) && !useOrdinary(s)
+      link.bookOrdinary := booked(s) && useOrdinary(s)
+      assert(!ordinary.valid || ports.map(p => matches(p._2, ordinary)).reduce(_ || _))
+      assert(!direct.valid || ports.take(hints.size).map(p => matches(p._2, direct)).reduce(_ || _))
+      assert(PopCount(sending.map(_(s))) <= 1.U)
+      assert(PopCount(booking.map(_(s))) <= 1.U)
+
+      if (precise) {
+        // A pair starting next cycle already precludes ordinary service until
+        // H+3. Let the waiting line compete now for that slot. Bound repeated
+        // bypass by either class and keep the nomination stable until booked.
+        val nextBusy = busy(1)(s) || ports.indices.map { j =>
+          matches(ports(j)._2, ordinary) && reserved(1)(j).orR
+        }.reduce(_ || _)
+        val unavailable = occupied(s) || ports.indices.map { j =>
+          matches(ports(j)._2, ordinary) && (tail(j).orR || reserved(1)(j).orR || reserved(2)(j).orR)
+        }.reduce(_ || _)
+        val waitCount = RegInit(0.U(4.W))
+        val streak = RegInit(0.U(2.W))
+        val retry = RegInit(false.B)
+        val retriedOrdinary = Reg(Bool())
+        val immediate = done && !inputs(s).bits.DataID.orR && !busy(2)(s)
+        val urgent = ordinary.valid && (nextBusy || (waitCount(3) && unavailable))
+        useOrdinary(s) := Mux(retry, retriedOrdinary, urgent && (!streak(1) || !direct.valid))
+        retry := (useOrdinary(s) || direct.valid) && !booked(s)
+        retriedOrdinary := useOrdinary(s)
+        when (immediate || link.bookOrdinary || !ordinary.valid) { waitCount := 0.U }
+          .elsewhen (!waitCount(3)) { waitCount := waitCount + 1.U }
+        when (link.bookDirect || !direct.valid) { streak := 0.U }
+          .elsewhen (link.bookOrdinary && !streak(1)) { streak := streak + 1.U }
+      } else {
+        useOrdinary(s) := false.B
+      }
+    }
+
+    ports.zipWithIndex.foreach { case ((port, nid), j) =>
+      // Adjacent bookings would overlap. A booking two cycles ago is safe
+      // for H+3, but its two data slots exclude an ordinary start at H.
+      val future = VecInit(links.zipWithIndex.map { case (link, s) =>
+        !busy(0)(s) && Mux(useOrdinary(s), matches(nid, link.ordinary), matches(nid, link.direct))
+      }).asUInt
+      val book = future.orR && !reserved(0)(j).orR
+      booking(j) := Mux(book, choose(future, book), 0.U)
+      val now = VecInit(links.zipWithIndex.map { case (link, s) =>
+        !occupied(s) && !useOrdinary(s) && matches(nid, link.ordinary)
+      }).asUInt
+      val free = !tail(j).orR && !reserved(1)(j).orR && !reserved(2)(j).orR
+      val ordinary = choose(Mux(free, now, 0.U), free && port.fire, hold = !precise)
+      val winner = Mux(tail(j).orR, tail(j), Mux(reserved(2)(j).orR, reserved(2)(j), ordinary))
+      sending(j) := winner
+      port.valid := winner.orR
+      port.bits := Mux1H(winner, inputs.map(_.bits))
+      accept(j) := Mux(port.ready, winner, 0.U)
+      when (port.fire) { tail(j) := Mux(tail(j).orR, 0.U, winner) }
+      when (port.valid) {
+        assert(port.bits.TgtID === nid.U && port.bits.DataID === tail(j).orR.asUInt)
+        assert(Mux1H(winner, inputs.map(_.valid)))
+        if (precise) assert(port.ready, "Precise L1 hints require continuously accepting return ports")
+      }
+      val first = port.fire && !tail(j).orR
+      val id = Cat(port.bits.TxnID, port.bits.SrcID, port.bits.DBID)
+      val firstId = RegEnable(id, first)
+      when (tail(j).orR) { assert(port.valid && id === firstId) }
+      if (j < hints.size) {
+        val hint = hints(j)
+        hint.valid := (booking(j) & ~useOrdinary.asUInt).orR
+        hint.bits.txnId := Mux1H(booking(j), links.map(_.direct.bits.txnId))
+        val due = ShiftRegister(hint.valid, 3, false.B, true.B)
+        val txn = ShiftRegister(hint.bits.txnId, 3)
+        when (due) { assert(first && port.bits.TxnID === txn) }
+        when (RegNext(due, false.B)) { assert(port.fire && tail(j).orR) }
+      }
+    }
+  }
+}
