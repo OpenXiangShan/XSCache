@@ -14,6 +14,12 @@ import utility.mbist.MbistPipeline
 // ══════════════════════════════════════════════════════════════════════
 
 object L2DataStorage {
+  class EarlyRead(implicit val p: Parameters) extends Bundle with HasL2Params {
+    val set = UInt(setBits.W)
+    val way = UInt(wayBits.W)
+    val owner = UInt(log2Ceil(nMSHR).W)
+  }
+
   class WbDone(implicit val p: Parameters) extends Bundle with HasL2Params {
     val set = UInt(setBits.W)
     val way = UInt(wayBits.W)
@@ -265,6 +271,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   val MAX_AGE = 15.U(4.W)
   val io = IO(new Bundle {
     val fromTSHR = Input(Vec(nMSHR, new L2DataStorage.PathTSHRToDataStorage))
+    val earlyRead = Option.when(paramL2.enableEarlyDSRead)(Flipped(Decoupled(new L2DataStorage.EarlyRead)))
     val toTSHR   = Output(Vec(nMSHR, new L2DataStorage.PathDataStorageToTSHR))
     val error    = Output(Bool())
     val debugWinIdx = Output(UInt(log2Ceil(nMSHR).W))
@@ -376,9 +383,15 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   rdRR.io.out.ready := grantRd
   aheadRdRR.io.out.ready := grantAheadRd
 
-  anyGrant := grantWb || grantRd || grantAheadRd
+  // S4 has at most one owner. Use only an otherwise unused read slot;
+  // keep the existing write pipeline, fairness and MCP2 spacing intact.
+  io.earlyRead.foreach { early =>
+    early.ready := canIssue && !anyWb && !anyLevel2
+  }
+  val grantEarlyRd = io.earlyRead.map(_.fire).getOrElse(false.B)
+  anyGrant := grantWb || grantRd || grantAheadRd || grantEarlyRd
   wbPending := grantWb
-  launchNow := grantRd || grantAheadRd || wbPending
+  launchNow := grantRd || grantAheadRd || grantEarlyRd || wbPending
   sramEn_r := launchNow
 
   val winWbOH_r = RegEnable(winWbOH, 0.U(nMSHR.W), grantWb)
@@ -388,7 +401,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   val readLaunchWinIdx = Mux(rawLevel2WinIsRd, winRd, winAheadRd)
   val grantedWinIdx = Mux(grantWb, winWb, Mux(grantRd, winRd, winAheadRd))
   val idleAheadRdIdx = Mux(rrAheadRdDebug === (nMSHR - 1).U, 0.U, rrAheadRdDebug + 1.U)
-  val winIdx = Mux(anyGrant, grantedWinIdx, idleAheadRdIdx)
+  val winIdx = WireDefault(Mux(anyGrant, grantedWinIdx, idleAheadRdIdx))
   val issueReadFire = grantRd || grantAheadRd
   val issueReq = Wire(new IssuedDSControl)
   issueReq.set := Mux1H(launchWinnerOH, io.fromTSHR.map(_.SET))
@@ -397,6 +410,19 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   issueReq.owner := Mux(wbPending, OHToUInt(winWbOH_r), readLaunchWinIdx)
   issueReq.isRead := issueReadFire
   issueReq.isRd := grantRd
+  // Select the address by port availability, in parallel with the hit
+  // decision. Only a real grant enables capture. Use the ordinary response
+  // pipeline: this is a validated hit, not a predicted-way ahead read.
+  io.earlyRead.foreach { early =>
+    when (early.ready) {
+      issueReq.set := early.bits.set
+      issueReq.way := early.bits.way
+      issueReq.owner := early.bits.owner
+      issueReq.isRead := true.B
+      issueReq.isRd := true.B
+    }
+    when (early.fire) { winIdx := early.bits.owner }
+  }
   val issuedReq_r = RegEnable(issueReq, 0.U.asTypeOf(issueReq), launchNow)
   val issueWdata = Mux1H(winWbOH_r, io.fromTSHR.map(_.DATA))
   val issuedWdata_r = if (paramL2.enableResetPayloadPruning) {
@@ -522,11 +548,11 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     assert(PopCount(Seq(req.DSBufWb, req.DSBufRd, req.DSBufAheadRd)) <= 1.U,
       s"DataStorage: TSHR $i asserts multiple DS operation types")
   }
-  assert(PopCount(Seq(grantWb, grantRd, grantAheadRd)) <= 1.U,
+  assert(PopCount(Seq(grantWb, grantRd, grantAheadRd, grantEarlyRd)) <= 1.U,
     "DataStorage: multiple grants in same cycle")
   assert(!(anyGrant && wbPending),
     "DataStorage: new grant while the registered WB winner is pending")
-  assert(!((grantRd || grantAheadRd) && sramEn_r),
+  assert(!((grantRd || grantAheadRd || grantEarlyRd) && sramEn_r),
     "DataStorage: read grant during registered SRAM launch cycle")
   assert(!(wbPending && sramEn_r),
     "DataStorage: WB pending and SRAM launch overlap")
@@ -564,7 +590,8 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   // ══════════════════════════════════════════════════════════════════
 
   XSPerfAccumulate("ds_grant_wb",        grantWb)
-  XSPerfAccumulate("ds_grant_rd",        grantRd)
+  XSPerfAccumulate("ds_grant_rd",        grantRd || grantEarlyRd)
+  if (paramL2.enableEarlyDSRead) XSPerfAccumulate("ds_grant_early_rd", grantEarlyRd)
   XSPerfAccumulate("ds_grant_aheadRd",   grantAheadRd)
   XSPerfAccumulate("ds_stall_mcp2",      !canIssue)
   XSPerfAccumulate("ds_idle",            !anyGrant && canIssue)

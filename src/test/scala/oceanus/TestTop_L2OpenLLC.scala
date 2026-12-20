@@ -269,6 +269,8 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       --l2-replacement <pol>    L2 replacement policy (drrip only)
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
+      --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
+      --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 1)
       --l2-update-direct-fire <0|1>
                                 finish selected hit/release hints at handshake;
                                 drop them if the tracker is unavailable (default 0)
@@ -302,6 +304,8 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
   var l2Ways = 4
   var l2Replacement = "drrip"
   var l2DRRIPReleaseUpdate = true
+  var earlyDirRead = true
+  var earlyDSRead = true
   var l2ReplUpdateDirectFire = false
   var l2HitfpAll = true
   var l2HitfpDsRespFlow = true
@@ -326,6 +330,14 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       case "--l2-ways"  => l2Ways = args(i + 1).toInt; i += 2
       case "--l2-replacement" => l2Replacement = args(i + 1); i += 2
       case "--l2-drrip-release-update" => l2DRRIPReleaseUpdate = args(i + 1) == "1"; i += 2
+      case "--l2-early-ds-read" =>
+        require(i + 1 < args.length && Set("0", "1")(args(i + 1)),
+          "--l2-early-ds-read expects 0 or 1")
+        earlyDSRead = args(i + 1) == "1"; i += 2
+      case "--l2-early-dir-read" =>
+        require(i + 1 < args.length && Set("0", "1")(args(i + 1)),
+          "--l2-early-dir-read expects 0 or 1")
+        earlyDirRead = args(i + 1) == "1"; i += 2
       case "--l2-update-direct-fire" =>
         require(i + 1 < args.length && (args(i + 1) == "0" || args(i + 1) == "1"),
           "--l2-update-direct-fire expects 0 or 1")
@@ -369,6 +381,8 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       sets = l2Sets,
       replacement = l2Replacement,
       enableDRRIPReleaseUpdate = l2DRRIPReleaseUpdate,
+      enableEarlyDirRead = earlyDirRead,
+      enableEarlyDSRead = earlyDSRead,
       enableReplUpdateDirectFire = l2ReplUpdateDirectFire,
       hitFastPathDsRespFlow = l2HitfpDsRespFlow,
       hitFastPathDsRespIssue = l2HitfpDsRespIssue,

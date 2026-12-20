@@ -300,6 +300,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val fromDir = Output(Vec(nMSHR, new L2Directory.PathFromDirectory))
     val tshrIdle = Input(Vec(nMSHR, Bool()))
     val initialized = Output(Bool())
+    val earlyDSRead = Option.when(paramL2.enableEarlyDSRead)(Valid(new L2DataStorage.EarlyRead))
+    val earlyDirRead = Option.when(paramL2.enableEarlyDirRead)(Flipped(Decoupled(new Bundle {
+      val paddr = UInt(paramL2.physicalAddrWidth.W)
+      val ownerOH = UInt(nMSHR.W)
+    })))
     val replRead = Flipped(Decoupled(new L2DRRIPRSQReplDirectoryRead(config)))
     val replReadResp = Decoupled(new L2DRRIPRSQReplDirectoryReadResp(config))
     val replReadS3 = Output(Valid(UInt(idxW.W)))
@@ -436,7 +441,17 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val rdStarved = anyDirRd && ageRd === MAX_AGE
   val grantDirWb = normalSlot && anyDirWb && (!rdStarved || wbStarved)
   val grantDirRd = normalSlot && anyDirRd && !grantDirWb
-  val anyGrant = grantReplRd || grantDirWb || grantDirRd
+  // The incoming REQ can fill an unused slot only. It never competes with
+  // an existing read/write or changes their round-robin or age state.
+  io.earlyDirRead.foreach { early =>
+    early.ready := normalSlot && !anyDirWb && !anyDirRd
+    when (early.fire) {
+      assert(PopCount(early.bits.ownerOH) === 1.U)
+      assert((early.bits.ownerOH & io.tshrIdle.asUInt) === early.bits.ownerOH)
+    }
+  }
+  val grantEarlyDirRd = io.earlyDirRead.map(_.fire).getOrElse(false.B)
+  val anyGrant = grantReplRd || grantDirWb || grantDirRd || grantEarlyDirRd
 
   val rrDirWbUpper = RegInit(0.U(idxW.W))
   val rrDirRdUpper = RegInit(0.U(idxW.W))
@@ -474,13 +489,21 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val reqSet = requestSet(winReq)
   val dirWbTag = winReq.PADDR.head(tagWidth)
   val isDirWb = grantDirWb
-  val s2_valid = RegNext(grantReplRd || grantDirRd, false.B)
+  // Select the address on slot availability alone. Allocation qualifies
+  // valid, but neither its PA match nor its owner encoding drives the SRAM
+  // address mux. The SRAM needs the set now and the owner only on return.
+  def selectReadAddress(normal: UInt, field: UInt => UInt): UInt =
+    io.earlyDirRead.map(e => Mux(e.ready, field(e.bits.paddr), normal)).getOrElse(normal)
+
+  val s2_valid = RegNext(grantReplRd || grantDirRd || grantEarlyDirRd, false.B)
   val s2_isRepl = RegNext(grantReplRd, false.B)
   val s2_tshr = payloadNext(Mux(grantReplRd, req.bits.tracker, winDirRd))
-  val s2_set = payloadNext(Mux(grantReplRd, req.bits.set,
-    balancedOneHotMux(winDirRdOH, io.toDir.map(requestSet))))
-  val s2_tag = payloadNext(Mux(grantReplRd, req.bits.paddr.head(tagWidth),
-    balancedOneHotMux(winDirRdOH, io.toDir.map(_.PADDR.head(tagWidth)))))
+  val s2_set = payloadNext(selectReadAddress(Mux(grantReplRd, req.bits.set,
+    balancedOneHotMux(winDirRdOH, io.toDir.map(requestSet))),
+    addr => addr(offsetBits + setBits - 1, offsetBits)))
+  val s2_tag = payloadNext(selectReadAddress(Mux(grantReplRd, req.bits.paddr.head(tagWidth),
+    balancedOneHotMux(winDirRdOH, io.toDir.map(_.PADDR.head(tagWidth)))),
+    addr => addr.head(tagWidth)))
   when (grantReplRd) {
     assert(req.bits.tracker < nMSHR.U && !io.tshrIdle(req.bits.tracker))
     assert(req.bits.set === req.bits.paddr(offsetBits + setBits - 1, offsetBits))
@@ -496,7 +519,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
 
   val s3_valid = RegNext(s2_valid, false.B)
   val s3_isRepl = RegNext(s2_isRepl, false.B)
-  val s3_tshr = payloadNext(s2_tshr)
+  val s3_tshr = payloadNext(io.earlyDirRead.map { early =>
+    val s2_early = RegNext(early.fire, false.B)
+    val s2_ownerOH = payloadNext(early.bits.ownerOH)
+    Mux(s2_early, oneHotToIndex(s2_ownerOH, nMSHR), s2_tshr)
+  }.getOrElse(s2_tshr))
   val s3_set = payloadNext(s2_set)
   val s3_tag = payloadNext(s2_tag)
   io.replReadS3.valid := s3_isRepl
@@ -597,6 +624,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val hitVec   = VecInit(tagMatch.zip(validVec).map { case (t, v) => t && v })
   val hit_s4   = hitVec.asUInt.orR
   val hitWay   = PriorityEncoder(hitVec)
+
+  // Forward the single S4 address without dispatching it through all TSHRs.
+  // A client may have newer data, so keep those hits on the normal path.
+  io.earlyDSRead.foreach { early =>
+    val localHit = hitVec.zip(dirData_s4).map { case (hit, entry) =>
+      hit && !entry.meta.clients.asUInt.orR
+    }.reduce(_ || _)
+    early.valid := s4_isDirRd && localHit
+    early.bits.owner := s4_tshr
+    early.bits.set := s4_set
+    early.bits.way := hitWay
+  }
   val blockRefillMask_s2 = Wire(UInt(ways.W))
   blockRefillMask_s2 := VecInit((0 until ways).map { w =>
     VecInit(effectiveLockTable.map(e => e.valid && e.set === s2_set && e.wayOH(w))).asUInt.orR
@@ -889,7 +928,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     o.META.way := hitWay
     o.META.hit := true.B
   }
-  assert(PopCount(Seq(grantReplRd, grantDirWb, grantDirRd)) <= 1.U,
+  assert(PopCount(Seq(grantReplRd, grantDirWb, grantDirRd, grantEarlyDirRd)) <= 1.U,
     "Directory: multiple grants in one cycle")
   when(initActive) {
     assert(!anyGrant,
@@ -903,7 +942,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // ══════════════════════════════════════════════════════════════════
   // Perf
   // ══════════════════════════════════════════════════════════════════
-  XSPerfAccumulate("grant_dirRd",   grantDirRd)
+  XSPerfAccumulate("grant_dirRd",   grantDirRd || grantEarlyDirRd)
+  if (paramL2.enableEarlyDirRead) XSPerfAccumulate("grant_earlyDirRd", grantEarlyDirRd)
   XSPerfAccumulate("grant_replRd",  grantReplRd)
   XSPerfAccumulate("grant_dirWb",   grantDirWb)
   XSPerfAccumulate("victim_retry", replRetry)

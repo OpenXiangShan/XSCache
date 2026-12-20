@@ -100,6 +100,10 @@ case class L2Params(
     // The engine drops the hint if its tracker is busy or reserved for a
     // victim request; otherwise it completes the update in the background.
     enableReplUpdateDirectFire: Boolean = false,
+    // Admit a fresh, unmerged REQ at allocation when the Directory slot is idle. Enabled by default.
+    enableEarlyDirRead: Boolean = true,
+    // On a confirmed local ReadShared hit, use a free DS slot in Directory S4. Enabled by default.
+    enableEarlyDSRead: Boolean = true,
 ) {
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")

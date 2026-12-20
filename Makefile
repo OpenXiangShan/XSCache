@@ -104,7 +104,13 @@ ifneq ($(L2_REPLACEMENT),drrip)
 $(error Oceanus L2 supports only drrip)
 endif
 endif
-L2_HINT_ARGS = --l2-drrip-release-update $(L2_DRRIP_RELEASE_UPDATE) --l2-update-direct-fire $(L2_UPDATE_DIRECT_FIRE)
+ifneq ($(origin L2_EARLY_DIR_READ),command line)
+override L2_EARLY_DIR_READ := 1 # Default on; pass L2_EARLY_DIR_READ=0 to disable
+endif
+ifneq ($(origin L2_EARLY_DS_READ),command line)
+override L2_EARLY_DS_READ := 1 # Default on; pass L2_EARLY_DS_READ=0 to disable
+endif
+L2_HINT_ARGS = --l2-early-ds-read $(L2_EARLY_DS_READ) --l2-early-dir-read $(L2_EARLY_DIR_READ) --l2-drrip-release-update $(L2_DRRIP_RELEASE_UPDATE) --l2-update-direct-fire $(L2_UPDATE_DIRECT_FIRE)
 # Hit fast paths (all default ON): L2_HITFP_ALL=0 disables all four;
 # the individual knobs default to L2_HITFP_ALL and override it selectively.
 L2_HITFP_ALL ?= 1

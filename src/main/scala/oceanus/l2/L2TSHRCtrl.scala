@@ -393,11 +393,46 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
   directory.io.tshrIdle := tshrs.map(!_.io.valid)
 
+  // Only a fresh REQ owns an early read. A same-cycle merge also asserts
+  // alloc.REQ, but shares its slot with another allocation. Leave merged
+  // requests and active-slot reuse to the normal Directory proxy.
+  directory.io.earlyDirRead.foreach { early =>
+    val ownerOH = VecInit(tshrAlloc.io.toTSHR.map { slot =>
+      val a = slot.alloc
+      a.REQ && !a.EVT && !a.EVB && !a.SNP
+    }).asUInt
+    early.valid := ownerOH.orR
+    early.bits.paddr := upRxReqEntry.bits.Addr
+    early.bits.ownerOH := ownerOH
+    for ((t, i) <- tshrs.zipWithIndex) {
+      t.io.earlyDirReadAccepted.get := early.ready && ownerOH(i)
+      when (early.ready && ownerOH(i)) {
+        assert(upRxReqEntry.fire && !t.io.valid)
+        assert(tshrAlloc.io.toTSHR(i).paddr === early.bits.paddr)
+      }
+    }
+  }
+
   // ----------------------------------------------------------------
 
   // -- Data Storage connections
   val dataStorage = withReset(resetBranch("data_storage_reset")) {
     Module(new DataStorage)
+  }
+
+  // Qualify the Directory hit and DS slot once. Only the responding
+  // TSHR can accept; a busy DS leaves its normal read request intact.
+  dataStorage.io.earlyRead.foreach { early =>
+    val hit = directory.io.earlyDSRead.get
+    val eligible = VecInit(tshrs.map(_.io.earlyDSReadEligible.get)).asUInt
+    early.bits := hit.bits
+    early.valid := hit.valid && eligible.orR
+    tshrs.foreach(_.io.earlyDSReadReady.get := hit.valid && early.ready)
+    when (early.fire) {
+      assert(eligible === UIntToOH(hit.bits.owner, paramL2.mshrSize))
+      assert((directory.io.toDir(hit.bits.owner).PADDR >> offsetBits)(setBits - 1, 0) === hit.bits.set)
+      assert(directory.io.fromDir(hit.bits.owner).META.way === hit.bits.way)
+    }
   }
 
   dataStorage.io.fromTSHR.zip(tshrs.map(_.io.toDS)).foreach { case (sink, source) => {

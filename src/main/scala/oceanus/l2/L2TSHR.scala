@@ -46,9 +46,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val replacement = new L2ReplacementPort(L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width))
     val toDir = Output(new L2Directory.PathToDirectory)
     val fromDir = Input(new L2Directory.PathFromDirectory)
+    val earlyDirReadAccepted = Option.when(paramL2.enableEarlyDirRead)(Input(Bool()))
 
     val toDS = Output(new L2DataStorage.PathTSHRToDataStorage)
     val fromDS = Input(new L2DataStorage.PathDataStorageToTSHR)
+    val earlyDSReadEligible = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+    val earlyDSReadReady = Option.when(paramL2.enableEarlyDSRead)(Input(Bool()))
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
     val fromAlloc = Input(new L2TSHRAlloc.PathToTSHR)
@@ -326,7 +329,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val tshr_buffer_modified = tshr_buffer_fullModified_q || tshr_buffer_halfModified
 
   val tshr_buffer_rxdat_after_ds_arb_q = RegInit(false.B)
-  when (io.fromDS.DSBufRdArbComp) {
+  val early_ds_read_accepted = WireDefault(false.B)
+  when (io.fromDS.DSBufRdArbComp || early_ds_read_accepted) {
     tshr_buffer_rxdat_after_ds_arb_q := false.B
   }
   when (tshr_buffer_wen_RXDAT_0 || tshr_buffer_wen_RXDAT_2) {
@@ -736,7 +740,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.tshr_inactivate := tshr_inactivate
   proxyDir.io.tshr_dealloc := tshr_dealloc
 
-  proxyDir.io.read_arbed := false.B // TODO: S0 Directory Arbitration from L2TSHRCtrl
+  // A read accepted at allocation goes straight to PostArb. All other
+  // entries retain the normal PreArb path, including reuse after an EVT.
+  proxyDir.io.read_arbed := io.earlyDirReadAccepted.getOrElse(false.B)
   proxyDir.io.read_en := tshr_enter_dirRead
 
   proxyDir.io.meta := meta
@@ -880,6 +886,32 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDS.io.tshr_inactivate := tshr_inactivate
   proxyDS.io.tshr_dealloc := tshr_dealloc
 
+  // A ReadShared submits its own SnpToShared intent even on a no-client
+  // hit. Exclude prior activity and a simultaneous external snoop, while
+  // leaving the REQ's own snoop decision and response waits intact.
+  val snoop_active_ds_q = RegNext(snoopAgent.io.snoop_active, false.B)
+
+  // Track an unshared request until its own Directory response. A merge
+  // or reuse before S4 disqualifies this lifetime. Keep the tag match out
+  // of the per-TSHR reduction; the Directory supplies it once per slice.
+  io.earlyDSReadEligible.foreach { eligible =>
+    val early_read_shared = RegInit(false.B)
+    when (tshr_enter) {
+      early_read_shared := io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP &&
+        !tshr_enter_EVB && io.UpRXREQ.Opcode === ReadShared.U
+    }
+    eligible := early_read_shared && io.fromDir.DirRdResp && rbeREQ.io.out.fire &&
+      proxyDS.io.rd_idle && !tshr_buffer_modified && !proxyDS.io.RXDAT_fire &&
+      !tshr_enter && !snoop_active_ds_q && !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+    early_ds_read_accepted := eligible && io.earlyDSReadReady.get
+    proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
+    when (early_ds_read_accepted) {
+      assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
+      assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
+      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U && !tshr_dealloc)
+    }
+  }
+
   proxyDS.io.ds_read_ahead_en := false.B // TODO: S0 Data Storage Ahead Read from TSHRCtrl
   proxyDS.io.ds_read_ahead_way := 0.U // TODO: S0 Data Storage Ahead Read from TSHRCtrl
   proxyDS.io.ds_read_ahead_arbed := false.B // TODO: S0 Data Storage Ahead Read from TSHRCtrl
@@ -918,7 +950,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // FUNCFIX-DS-PENDING-WB-P2-STABILITY: terminate live data-owner cones
   // at DS-local registers before they can affect WB arbitration.
   val evt_data_pending_ds_q = RegNext(vPipeEVT.io.EVT_data_pending_flow, false.B)
-  val snoop_active_ds_q = RegNext(snoopAgent.io.snoop_active, false.B)
 
   proxyDS.io.wb_locked := vPipeREQ.io.ds_wb_locked || evt_data_pending_ds_q || snoop_active_ds_q
 
