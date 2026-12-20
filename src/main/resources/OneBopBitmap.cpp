@@ -5,6 +5,9 @@
 #include <unordered_set>
 
 namespace {
+constexpr uint8_t MaxRrpv = 3;
+constexpr uint8_t InsertRrpv = 2;
+
 struct Page {
   uint64_t number = 0;
   uint64_t bits = 0;
@@ -12,10 +15,9 @@ struct Page {
 };
 
 struct Set {
-  std::array<Page, 4> ways{};
-  unsigned root = 0;
-  unsigned next[2] = {};
-  unsigned replacementCount = 0;
+  static constexpr unsigned Ways = 4;
+  std::array<Page, Ways> ways{};
+  std::array<uint8_t, Ways> rrpv{};
 
   unsigned find(uint64_t page) const {
     for (unsigned i = 0; i < ways.size(); ++i)
@@ -23,22 +25,16 @@ struct Set {
     return ways.size();
   }
 
-  unsigned victim() const {
-    for (unsigned i = 0; i < ways.size(); ++i)
+  unsigned victim() {
+    unsigned oldest = 0;
+    for (unsigned i = 0; i < ways.size(); ++i) {
       if (!ways[i].bits) return i;
-    return 2 * root + next[root];
-  }
-
-  void touch(unsigned way, bool replaced = false) {
-    const unsigned half = way >> 1;
-    next[half] = (way & 1) ^ 1;
-    // Keep new pages in the victim half. Rotate on every 16th replacement
-    // so a scan without hits still uses both halves of the set.
-    if (replaced) {
-      replacementCount = (replacementCount + 1) % 16;
-      if (replacementCount != 0) return;
+      if (rrpv[i] > rrpv[oldest]) oldest = i;
     }
-    root = half ^ 1;
+    // Age all ways by the same amount until the oldest reaches MaxRrpv.
+    const uint8_t increment = MaxRrpv - rrpv[oldest];
+    for (auto &value : rrpv) value += increment;
+    return oldest;
   }
 };
 
@@ -50,6 +46,7 @@ struct Bitmap {
 
   bool write(uint64_t line) {
     const uint64_t page = line >> 6;
+    const uint64_t bit = uint64_t{1} << (line & 63);
     auto &set = sets[page & 63];
     unsigned way = set.find(page);
     bool replaced = false;
@@ -57,18 +54,20 @@ struct Bitmap {
       way = set.victim();
       replaced = set.ways[way].bits != 0;
       set.ways[way] = {page, 0, 0};
+      set.rrpv[way] = InsertRrpv;
+    } else if (!(set.ways[way].bits & bit)) {
+      // A distinct delayed training line adds history to the resident page.
+      set.rrpv[way] = 0;
     }
-    const uint64_t bit = uint64_t{1} << (line & 63);
     set.ways[way].bits |= bit;
     set.ways[way].current |= bit;
-    set.touch(way, replaced);
     seen.insert(line);
     return replaced;
   }
 
   // Each group of ten bits follows the query lane order, Teacher first.
   // [9:0] hits, [19:10] old hits, [29:20] lost to replacement, [30] bank conflict.
-  uint32_t query(uint32_t valid, const uint64_t *lines) {
+  uint32_t query(uint32_t valid, const uint64_t *lines) const {
     uint32_t result = 0;
     uint64_t banks[8] = {};
     unsigned used = 0;
@@ -81,13 +80,12 @@ struct Bitmap {
       used |= 1u << bank;
       banks[bank] = page;
 
-      auto &set = sets[page & 63];
+      const auto &set = sets[page & 63];
       const unsigned way = set.find(page);
       const uint64_t bit = uint64_t{1} << (line & 63);
       if (way != set.ways.size() && (set.ways[way].bits & bit)) {
         result |= 1u << i;
         if (!(set.ways[way].current & bit)) result |= 1u << (10 + i);
-        set.touch(way);
       } else if (seen.count(line)) {
         result |= 1u << (20 + i);
       }
