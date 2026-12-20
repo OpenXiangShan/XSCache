@@ -34,6 +34,7 @@ import xscache.chi.RespErrEncodings._
 
 
 class MSHRTasks(implicit p: Parameters) extends CoupledL2Bundle {
+  val icpTxOrigin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
   // outer
   val txreq = DecoupledIO(new CHIREQ) //TODO: no need to use decoupled Shandshake
   val txrsp = DecoupledIO(new CHIRSP) //TODO: no need to use decoupled handshake
@@ -365,6 +366,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val a_task = {
     val oa = io.tasks.txreq.bits
     oa := 0.U.asTypeOf(io.tasks.txreq.bits.cloneType)
+    io.tasks.icpTxOrigin.foreach { origin =>
+      origin := 0.U.asTypeOf(origin)
+      when(!release_valid2 && !cmo_cbo && !req_acquirePerm) { origin := req.icpOrigin.get }
+    }
     oa.qos := Fill(QOS_WIDTH, 1.U(1.W)) - 1.U // TODO
     oa.tgtID := Mux(!state.s_reissue.getOrElse(false.B), srcid_retryack, 0.U)
     oa.srcID := 0.U
@@ -672,7 +677,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       clients = meta.clients & Fill(clientBits, !snpToN),
       alias = meta.alias, //[Alias] Keep alias bits unchanged
       prefetch = !snpToN && meta_pft,
-      accessed = !snpToN && meta.accessed
+      accessed = !snpToN && meta.accessed,
+      icp = !snpToN && meta.icp.getOrElse(false.B)
     )
     mp_probeack.metaWen := !req.snpHitReleaseToInval
     mp_probeack.tagWen := false.B
@@ -754,6 +760,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.corrupt := corrupt
     mp_grant.mshrTask := true.B
     mp_grant.mshrId := io.id
+    mp_grant.icpMshrGeneration.foreach(_ := req.icpMshrGeneration.get)
+    mp_grant.icpOrigin.foreach(_ := req.icpOrigin.get)
+    mp_grant.pc.foreach(_ := req.pc.getOrElse(0.U))
     mp_grant.way := dirResult.way
     // if it is a Get or Prefetch, then we must keep alias bits unchanged
     // in case future probes gets the wrong alias bits
@@ -795,7 +804,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = req_prefetch || dirResult.hit && meta_pft,
       pfsrc = PfSource.fromMemReqSource(req.reqSource),
       accessed = req_acquire || req_get,
-      cdpPfDepth = req.cdpPfDepth.getOrElse(0.U)
+      cdpPfDepth = req.cdpPfDepth.getOrElse(0.U),
+      icp = Mux(dirResult.hit, meta.icp.getOrElse(false.B), req.icpOrigin.map(_.icp).getOrElse(false.B))
     )
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
@@ -841,6 +851,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       accessed = true.B
     )
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
+    mp_grant.aMergeTask.icpOrigin.foreach(_ := merge_task.icpOrigin.get)
+    mp_grant.aMergeTask.meta.icp.foreach(_ := req.icpOrigin.get.icp)
 
     mp_grant
   }

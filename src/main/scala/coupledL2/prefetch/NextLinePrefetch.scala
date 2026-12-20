@@ -650,6 +650,7 @@ class NextLinePrefetch(implicit p: Parameters) extends NLModule {
   io.req.bits.needT := true.B  
   io.req.bits.source := 0.U  
   io.req.bits.pfSource := MemReqSource.Prefetch2L2NL.id.U  
+  io.req.bits.icpOrigin.foreach(_ := 0.U.asTypeOf(new xscache.icp.IcpOrigin))
 
   // ========== performance counter==========
   XSPerfAccumulate("nlTotalTrainTimes", io.enable && io.train.fire)//nl accept req times

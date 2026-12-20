@@ -93,6 +93,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
     val pfStatInMSHR = Output(new PfStatInMSHRBundle())
     val hasMergeA = Output(Bool())
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletion)))
   })
 
   /* ======== Data Structure ======== */
@@ -192,9 +193,6 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   def prefetchBlockedByMSHR(task: TaskBundle): Bool = isPrefetchTask(task) && pfThrottleByMSHR
 
   // flow not allowed when full, or entries might starve
-  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR && !noFreeWay(in) && !prefetchBlocked(in)
-  val doFlow  = canFlow && io.out.ready
-
   //  val depMask    = buffer.map(e => e.valid && sameAddr(io.in.bits, e.task))
   // remove duplicate prefetch if same-addr A req in MSHR or ReqBuf
   val isPrefetch = in.fromA && in.opcode === Hint
@@ -206,6 +204,13 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     )
   )
   val dup        = isPrefetch && dupMask.asUInt.orR
+  val canFlow = flow.B && !full && !conflict(in) && !chosenQValid && !Cat(io.mainPipeBlock).orR &&
+    !noFreeWay(in) && !prefetchBlocked(in) && !(cacheParams.icp.B && dup)
+  val doFlow = canFlow && io.out.ready
+  io.icpCompleted.foreach { completed =>
+    completed.valid := io.in.fire && dup && in.icpOrigin.get.icp && in.icpOrigin.get.destination === 1.U
+    completed.bits := xscache.icp.IcpCompletion(in.icpOrigin.get, xscache.icp.IcpCompletionEvent.present)
+  }
   val dupHitSrc = ParallelPriorityMux(dupMask,
     io.mshrInfo.map(_.bits.reqSource) ++ buffer.map(_.task.reqSource)
   )

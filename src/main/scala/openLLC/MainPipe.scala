@@ -26,6 +26,9 @@ import xscache.chi.CHICohStates._
 
 class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val io = IO(new Bundle() {
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletion)))
+    val icpPending = Option.when(cacheParams.icp)(Input(Vec(9, Valid(new Task))))
     /* receive incoming task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new Task()))
 
@@ -243,6 +246,43 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     data = new_self_meta_s3
   )
 
+  io.icpControl.foreach { control =>
+    val selfSets = cacheParams.sets
+    val selfWays = cacheParams.ways
+    val owner = Module(new xscache.icp.IcpOwnerArray(selfSets, selfWays))
+    owner.io.read.valid := task_s2.valid
+    owner.io.read.bits := task_s2.bits.set
+    owner.io.flush := control.flush || !control.enable
+    val owned = (owner.io.row & UIntToOH(selfDirResp_s3.way, selfWays)).orR && self_meta_s3.valid
+    val origin = req_s3.icpOrigin.get
+    val current = !origin.stale(control)
+    val waiting = io.icpPending.get.map(request => request.valid && request.bits.icpOrigin.get.demand &&
+      !request.bits.icpOrigin.get.icp && !request.bits.icpOrigin.get.basic && !request.bits.refillTask &&
+      (request.bits.chiOpcode === ReadNotSharedDirty || request.bits.chiOpcode === ReadUnique) &&
+      request.bits.tag === req_s3.tag && request.bits.set === req_s3.set).reduce(_ || _)
+    val late = req_s3.icpLate.get || waiting
+    val insertion = task_s3.valid && refill_task_s3 && !self_hit_s3 &&
+      opcode_s3 === StashOnceShared && origin.icp && origin.destination === 2.U && current && !late
+    val read = task_s3.valid && !refill_task_s3 && (readNotSharedDirty_s3 || readUnique_s3)
+    val demand = origin.demand && !origin.icp && !origin.basic
+    val useful = read && self_hit_s3 && owned && demand
+    val otherUse = read && self_hit_s3 && owned && !demand
+    val eviction = task_s3.valid && refill_task_s3 && !self_hit_s3 && owned
+    val invalidation = selfMetaW_s3.valid && !new_self_meta_s3.valid && owned
+    owner.io.write.valid := selfMetaW_s3.valid || useful || otherUse
+    owner.io.write.bits.set := req_s3.set
+    owner.io.write.bits.wayOH := UIntToOH(selfDirResp_s3.way, selfWays)
+    owner.io.write.bits.owned := Mux(refill_task_s3 && !self_hit_s3, insertion,
+      owned && new_self_meta_s3.valid && !useful && !otherUse)
+    XSPerfAccumulate("icp_llc_insert", insertion)
+    XSPerfAccumulate("icp_llc_late", task_s3.valid && refill_task_s3 && opcode_s3 === StashOnceShared &&
+      origin.icp && origin.destination === 2.U && current && late)
+    XSPerfAccumulate("icp_llc_useful", useful)
+    XSPerfAccumulate("icp_llc_other_use", otherUse)
+    XSPerfAccumulate("icp_llc_unused_evict", eviction)
+    XSPerfAccumulate("icp_llc_unused_invalidate", invalidation && !useful && !otherUse)
+  }
+
   // assert(
   //   !releaseReq_s3 || releaseReq_s3 && clients_meta_s3(srcID_s3).valid,
   //   "Non-exist block release?(addr: 0x%x)",
@@ -294,8 +334,24 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val clients_hit_s4  = clientsDirResp_s4.hit
   val clients_meta_s4 = clientsDirResp_s4.meta
   val selfDirty_s4    = self_meta_s4.dirty
-  val stashMissRead_s4 = stashOnceShared_s4 && !self_hit_s4 && !clients_hit_s4
+  val staleIcpStash_s4 = io.icpControl.map(control => req_s4.icpOrigin.get.stale(control)).getOrElse(false.B)
+  val stashMissRead_s4 = stashOnceShared_s4 && !self_hit_s4 && !clients_hit_s4 && !staleIcpStash_s4
   val stashMissRefill_s4 = stashMissRead_s4
+  io.icpCompleted.foreach { completed =>
+    import xscache.icp.{IcpCompletion, IcpCompletionEvent}
+    val origin = req_s4.icpOrigin.get
+    val refill = refill_task_s4 && req_s4.chiOpcode === StashOnceShared
+    val present = stashOnceShared_s4 && !stashMissRead_s4
+    completed.valid := task_s4.valid && origin.icp && origin.destination === 2.U && (refill || present)
+    completed.bits := IcpCompletion(origin, Mux(refill, IcpCompletionEvent.filled,
+      Mux(staleIcpStash_s4, IcpCompletionEvent.cancelled, IcpCompletionEvent.present)))
+  }
+  if (cacheParams.icp) {
+    XSPerfAccumulate("icp_llc_cancel", task_s4.valid && stashOnceShared_s4 && staleIcpStash_s4)
+    XSPerfAccumulate("icp_llc_hit", task_s4.valid && stashOnceShared_s4 &&
+      req_s4.icpOrigin.get.icp && !staleIcpStash_s4 && (self_hit_s4 || clients_hit_s4))
+    XSPerfAccumulate("icp_llc_miss", task_s4.valid && stashMissRead_s4 && req_s4.icpOrigin.get.icp)
+  }
 
   /** Send Snoop task **/
   val clients_valids_vec_s4 = VecInit(clients_meta_s4.map(_.valid))

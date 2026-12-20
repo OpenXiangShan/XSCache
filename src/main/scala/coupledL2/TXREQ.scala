@@ -35,6 +35,8 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
     val pipeReq = Flipped(DecoupledIO(new CHIREQ()))
     val mshrReq = Flipped(DecoupledIO(new CHIREQ()))
     val out = DecoupledIO(new CHIREQ())
+    val icpMshrOrigin = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpOrigin))
+    val icpOutOrigin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXBlockBundle)
@@ -77,6 +79,16 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
 
   // Decoupled2LCredit(queue.io.deq, io.out)
   io.out <> queue.io.deq
+  io.icpOutOrigin.foreach { origin =>
+    val origins = Module(new Queue(new xscache.icp.IcpOrigin, entries = mshrsAll, flow = false))
+    origins.io.enq.valid := queue.io.enq.valid
+    origins.io.enq.bits := Mux(io.pipeReq.valid, 0.U.asTypeOf(new xscache.icp.IcpOrigin),
+      io.icpMshrOrigin.get)
+    origins.io.deq.ready := queue.io.deq.ready
+    origin := origins.io.deq.bits
+    assert(origins.io.enq.ready === queue.io.enq.ready)
+    assert(origins.io.deq.valid === queue.io.deq.valid)
+  }
   io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
   io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
   io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)

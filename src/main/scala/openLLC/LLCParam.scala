@@ -40,6 +40,7 @@ case class OpenLLCParam
   clientCaches: Seq[L2Param] = Nil,
   banks: Int = 4,
   FPGAPlatform: Boolean = false,
+  icp: Boolean = false,
 
   // Performance analysis
   enablePerf: Boolean = true,

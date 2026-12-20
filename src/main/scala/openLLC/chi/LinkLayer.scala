@@ -21,6 +21,7 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi._
+import xscache.icp.{IcpChiFlit, IcpLinkRecord}
 
 class DownwardsNoSnpLinkIO(implicit p: Parameters) extends Bundle with HasLinkSwitch {
   val req = ChannelIO(new CHIREQ)
@@ -63,6 +64,8 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
     val out = Flipped(new PortIO)
     val entranceID = Input(UInt(NODEID_WIDTH.W))
     val nodeID = Input(UInt(NODEID_WIDTH.W))
+    val icpIn = Option.when(cacheParams.icp)( Flipped(Valid(new IcpLinkRecord)))
+    val icpOut = Option.when(cacheParams.icp)( Output(new IcpLinkRecord))
   })
 
   val txOut = io.out.rx
@@ -75,7 +78,9 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
   val rxState = RegInit(LinkStates.STOP)
 
   // Record the upstream request node's ID
-  val rnID = RegEnable(rxOut.req.flit.asTypeOf(new CHIREQ()).elements.filter(_._1 == "srcID").head._2,
+  val requestFlit = if (cacheParams.icp) IcpChiFlit.unpack(rxOut.req.flit, new CHIREQ)
+    else rxOut.req.flit.asTypeOf(new CHIREQ)
+  val rnID = RegEnable(requestFlit.srcID,
     0.U(NODEID_WIDTH.W), rxOut.req.flitv)
 
   Seq(txState, rxState).zip(MixedVecInit(Seq(txOut, rxOut))).foreach { case (state, link) =>
@@ -93,8 +98,26 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
   Decoupled2LCredit(setSrcID(txIn.snp, io.nodeID), txOut.snp, LinkState(txState), Some("txsnp"))
   Decoupled2LCredit(setTgtID(setSrcID(txIn.rsp, io.nodeID), rnID.asUInt), txOut.rsp, LinkState(txState), Some("txrsp"))
   Decoupled2LCredit(setTgtID(setSrcID(txIn.dat, io.nodeID), rnID.asUInt), txOut.dat, LinkState(txState), Some("txdat"))
-  LCredit2Decoupled(setSrcID(setTgtID(rxOut.req, new CHIREQ(), rxOut.req.flit.asTypeOf(new CHIREQ()).srcID),
-      new CHIREQ(), io.entranceID), rxIn.req, LinkState(rxState), rxreqDeact, Some("rxreq"), maxLCreditNum)
+  if (cacheParams.icp) {
+    val request = Module(new LCredit2Decoupled(new CHIREQ, maxLCreditNum,
+      sidebandBits = (new IcpLinkRecord).getWidth))
+    request.io.in <> rxOut.req
+    rxIn.req <> request.io.out
+    request.io.state := LinkState(rxState)
+    rxreqDeact := request.io.reclaimLCredit
+    request.io.sidebandIn.get := io.icpIn.get.bits.asUInt
+    io.icpOut.get := request.io.sidebandOut.get.asTypeOf(new IcpLinkRecord)
+    when(rxOut.req.flitv && requestFlit.opcode =/= 0.U) {
+      assert(io.icpIn.get.valid)
+      val flit = requestFlit
+      assert(io.icpIn.get.bits.address === flit.addr)
+      assert(io.icpIn.get.bits.transaction === flit.txnID)
+      assert(io.icpIn.get.bits.source === flit.srcID)
+    }
+  } else {
+    LCredit2Decoupled(setSrcID(setTgtID(rxOut.req, new CHIREQ(), rxOut.req.flit.asTypeOf(new CHIREQ()).srcID),
+        new CHIREQ(), io.entranceID), rxIn.req, LinkState(rxState), rxreqDeact, Some("rxreq"), maxLCreditNum)
+  }
   LCredit2Decoupled(setSrcID(rxOut.rsp, new CHIRSP(), io.entranceID), rxIn.rsp,
     LinkState(rxState), rxrspDeact, Some("rxrsp"), maxLCreditNum)
   LCredit2Decoupled(setSrcID(rxOut.dat, new CHIRSP(), io.entranceID), rxIn.dat,
@@ -187,11 +210,13 @@ class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes
   }
 }
 
-class TransmitterLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
+class TransmitterLinkMonitor(sidebandBits: Int = 0)(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
   private val maxLCreditNum = 15
   val io = IO(new Bundle() {
     val in = Flipped(new DecoupledPortIO())
     val out = new PortIO
+    val sidebandIn = Option.when(sidebandBits > 0)(Input(UInt(sidebandBits.W)))
+    val sidebandOut = Option.when(sidebandBits > 0)(Output(UInt(sidebandBits.W)))
   })
 
   val txState = RegInit(LinkStates.STOP)
@@ -209,7 +234,16 @@ class TransmitterLinkMonitor(implicit p: Parameters) extends LLCModule with HasC
   /* IO assignment */
   val rxsnpDeact, rxrspDeact, rxdatDeact = Wire(Bool())
   val rxDeact = rxsnpDeact && rxrspDeact && rxdatDeact
-  Decoupled2LCredit(io.in.tx.req, io.out.tx.req, LinkState(txState), Some("txreq"))
+  if (sidebandBits > 0) {
+    val request = Module(new Decoupled2LCredit(new CHIREQ, sidebandBits = sidebandBits))
+    request.io.in <> io.in.tx.req
+    io.out.tx.req <> request.io.out
+    request.io.state := LinkState(txState)
+    request.io.sidebandIn.get := io.sidebandIn.get
+    io.sidebandOut.get := request.io.sidebandOut.get
+  } else {
+    Decoupled2LCredit(io.in.tx.req, io.out.tx.req, LinkState(txState), Some("txreq"))
+  }
   Decoupled2LCredit(io.in.tx.rsp, io.out.tx.rsp, LinkState(txState), Some("txrsp"))
   Decoupled2LCredit(io.in.tx.dat, io.out.tx.dat, LinkState(txState), Some("txdat"))
   LCredit2Decoupled(io.out.rx.snp, io.in.rx.snp, LinkState(rxState), rxsnpDeact, Some("rxsnp"), maxLCreditNum)

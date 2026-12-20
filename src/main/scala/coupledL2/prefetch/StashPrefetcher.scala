@@ -26,6 +26,7 @@ import xscache.coupledL2.PrefetchRecv
 import xscache.coupledL2.utils.OverwriteQueue
 
 class StashPrefetchReq(implicit p: Parameters) extends PrefetchBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val addr = UInt(fullAddressBits.W)
   val pfSource = UInt(MemReqSource.reqSourceBits.W)
 }
@@ -37,6 +38,7 @@ class StashPrefetchEntry(implicit p: Parameters) extends PrefetchModule with Has
     val rxrsp = Flipped(ValidIO(new CHIRSP))
     val id = Input(UInt(TXNID_WIDTH.W))
     val waitResp = Output(Bool())
+    val icpOrigin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
   })
 
   val s_invalid :: s_sendReq :: s_waitResp :: Nil = Enum(3)
@@ -66,6 +68,7 @@ class StashPrefetchEntry(implicit p: Parameters) extends PrefetchModule with Has
   }
 
   io.waitResp := state === s_waitResp
+  io.icpOrigin.foreach(_ := req.icpOrigin.get)
   io.txreq.valid := state === s_sendReq
   io.txreq.bits := 0.U.asTypeOf(new CHIREQ)
   io.txreq.bits.qos := 0.U(QOS_WIDTH.W)
@@ -104,9 +107,12 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
   require(stashPrefetchEntryCount <= (1 << stashPrefetchIdBits))
 
   val io = IO(new Bundle {
-    val recv = Input(new PrefetchRecv)
+    val recv = Input(new PrefetchRecv(cacheParams.icp))
     val txreq = DecoupledIO(new CHIREQ)
     val rxrsp = Flipped(DecoupledIO(new CHIRSP))
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Vec(3, Valid(new xscache.icp.IcpCompletion))))
+    val icpOrigin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
   })
 
   val l3PftQueue = Module(new OverwriteQueue(
@@ -114,9 +120,11 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
     entries = stashPrefetchEntryCount,
     hasFlow = true
   ))
-  l3PftQueue.io.enq.valid := io.recv.addr_valid && io.recv.pf_en
+  val staleInput = io.icpControl.map(control => io.recv.icpOrigin.get.stale(control)).getOrElse(false.B)
+  l3PftQueue.io.enq.valid := io.recv.addr_valid && io.recv.pf_en && !staleInput
   l3PftQueue.io.enq.bits.addr := io.recv.addr(fullAddressBits - 1, 0)
   l3PftQueue.io.enq.bits.pfSource := io.recv.pf_source
+  l3PftQueue.io.enq.bits.icpOrigin.foreach(_ := io.recv.icpOrigin.get)
 
   val stashPrefetchEntries = Seq.tabulate(stashPrefetchEntryCount) { i =>
     val entry = Module(new StashPrefetchEntry)
@@ -126,9 +134,10 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
 
   val allocReadys = VecInit(stashPrefetchEntries.map(_.io.alloc.ready))
   val allocOH = PriorityEncoderOH(allocReadys)
-  l3PftQueue.io.deq.ready := allocReadys.asUInt.orR
+  val staleQueued = io.icpControl.map(control => l3PftQueue.io.deq.bits.icpOrigin.get.stale(control)).getOrElse(false.B)
+  l3PftQueue.io.deq.ready := allocReadys.asUInt.orR || staleQueued
   stashPrefetchEntries.zipWithIndex.foreach { case (entry, i) =>
-    entry.io.alloc.valid := l3PftQueue.io.deq.valid && allocOH(i)
+    entry.io.alloc.valid := l3PftQueue.io.deq.valid && allocOH(i) && !staleQueued
     entry.io.alloc.bits := l3PftQueue.io.deq.bits
     entry.io.rxrsp.valid := io.rxrsp.valid && entry.io.waitResp && io.rxrsp.bits.txnID === i.U
     entry.io.rxrsp.bits := io.rxrsp.bits
@@ -143,6 +152,20 @@ class StashPrefetcher(implicit p: Parameters) extends PrefetchModule with HasCHI
   txreqArb.suggestName("stash_prefetch_txreq_arb")
   stashPrefetchEntries.map(_.io.txreq).zip(txreqArb.io.in).foreach { case (req, in) => in <> req }
   io.txreq <> txreqArb.io.out
+  io.icpOrigin.foreach(_ := Mux1H(txreqArb.io.chosenOH, stashPrefetchEntries.map(_.io.icpOrigin.get)))
+
+  if (cacheParams.icp) {
+    import xscache.icp.{IcpCompletion, IcpCompletionEvent}
+    val completed = io.icpCompleted.get
+    completed(0).valid := io.recv.addr_valid && io.recv.icpOrigin.get.icp && (staleInput || !io.recv.pf_en)
+    completed(0).bits := IcpCompletion(io.recv.icpOrigin.get, IcpCompletionEvent.cancelled)
+    completed(1).valid := l3PftQueue.io.overwritten.valid && l3PftQueue.io.overwritten.bits.icpOrigin.get.icp
+    completed(1).bits := IcpCompletion(l3PftQueue.io.overwritten.bits.icpOrigin.get, IcpCompletionEvent.dropped)
+    completed(2).valid := l3PftQueue.io.deq.fire && staleQueued
+    completed(2).bits := IcpCompletion(l3PftQueue.io.deq.bits.icpOrigin.get, IcpCompletionEvent.cancelled)
+    XSPerfAccumulate("icp_cancel_stash_input", io.recv.addr_valid && staleInput)
+    XSPerfAccumulate("icp_cancel_stash_queue", l3PftQueue.io.deq.fire && staleQueued)
+  }
 
   XSPerfAccumulate("l3_prefetch_recv", io.recv.addr_valid && io.recv.pf_en)
   XSPerfAccumulate("l3_prefetch_queue_fire", l3PftQueue.io.deq.fire)

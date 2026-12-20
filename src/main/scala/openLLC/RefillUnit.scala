@@ -51,6 +51,7 @@ class RefillEntry(implicit p: Parameters) extends TaskEntry {
 
 class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val io = IO(new Bundle() {
+    val icpPending = Option.when(cacheParams.icp)(Input(Vec(9, Valid(new Task))))
     /* receive refill requests from mainpipe */
     val alloc = Flipped(ValidIO(new RefillRequest()))
   
@@ -84,6 +85,19 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val full = Cat(buffer.map(_.valid)).andR
 
+  def demandWaiting(task: Task): Bool = io.icpPending.map(pending => pending.map(request =>
+    request.valid && request.bits.icpOrigin.get.demand && !request.bits.icpOrigin.get.icp &&
+    !request.bits.icpOrigin.get.basic && !request.bits.refillTask &&
+    (request.bits.chiOpcode === ReadNotSharedDirty || request.bits.chiOpcode === ReadUnique) &&
+    request.bits.tag === task.tag && request.bits.set === task.set).reduce(_ || _)).getOrElse(false.B)
+  if (cacheParams.icp) {
+    buffer.foreach { entry =>
+      when(entry.valid && entry.task.icpOrigin.get.icp && demandWaiting(entry.task)) {
+        entry.task.icpLate.get := true.B
+      }
+    }
+  }
+
   /* Alloc */
   val insertIdx = PriorityEncoder(buffer.map(!_.valid))
   val canAlloc = !full && io.alloc.valid
@@ -92,6 +106,7 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.valid := true.B
     entry.state := io.alloc.bits.state
     entry.task := io.alloc.bits.task
+    entry.task.icpLate.foreach(_ := io.alloc.bits.task.icpLate.get || demandWaiting(io.alloc.bits.task))
     entry.task.bufID := insertIdx
     entry.dirResult := io.alloc.bits.dirResult
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
@@ -220,6 +235,7 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val waitSnpRsp = !e.task.replSnp || e.task.replSnp && e.state.w_snpRsp
     in.valid := e.valid && e.state.w_datRsp && !e.state.s_refill && waitSnpRsp
     in.bits := e.task
+    in.bits.icpLate.foreach(_ := e.task.icpLate.get || demandWaiting(e.task))
   }
   issueArb.io.out.ready := true.B
   when(io.task.fire) {

@@ -26,7 +26,7 @@
 
 package xscache.coupledL2.prefetch
 
-import utility.{ChiselDB, Constantin, MemReqSource, ParallelPriorityMux, SelectByFn, XSPerfAccumulate, XSPerfHistogram, TwoLevelRRArbiter, ArbPerf}
+import utility.{ChiselDB, Constantin, MemReqSource, ParallelPriorityMux, SelectByFn, SignExt, XSPerfAccumulate, XSPerfHistogram, TwoLevelRRArbiter, ArbPerf}
 import utility.sram.SRAMTemplate
 import org.chipsalliance.cde.config.Parameters
 import chisel3.DontCare.:=
@@ -765,6 +765,7 @@ class StudentCoverageLearner(name: String = "")(implicit p: Parameters) extends 
 }
 
 class BopReqBundle(implicit p: Parameters) extends BOPBundle{
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val full_vaddr = UInt(fullVAddrBits.W)
   val needT = Bool()
   val source = UInt(sourceIdBits.W)
@@ -775,6 +776,7 @@ class BopReqBundle(implicit p: Parameters) extends BOPBundle{
 }
 
 class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   // for tlb req
   val paddrValid = Bool()
   val vaddrNoOffset = UInt((fullVAddrBits-offsetBits).W)
@@ -787,6 +789,7 @@ class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
   val issueOffset = SInt(offsetWidth.W)
 
   def fromBopReqBundle(req: BopReqBundle) = {
+    icpOrigin.foreach(_ := req.icpOrigin.get)
     vaddrNoOffset := get_block_addr(req.full_vaddr)
     replayEn := false.B
     replayCnt := 0.U
@@ -809,6 +812,15 @@ class BopReqBufferEntry(implicit p: Parameters) extends BOPBundle {
     req.source := source
     req.pfSource := MemReqSource.Prefetch2L2BOP.id.U
     req.cdpPfDepth.foreach(_ := 0.U)
+    req.icpOrigin.foreach { origin =>
+      origin := icpOrigin.get
+      origin.demand := false.B
+      origin.basic := true.B
+      origin.icp := false.B
+      origin.offset := 0.U
+      origin.sizeValid := false.B
+      origin.virtualAddress := SignExt(get_tlb_vaddr(), 64)
+    }
     req
   }
 
@@ -1162,6 +1174,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val s1_needT = RegEnable(io.train.bits.needT, s0_fire)
   val s1_source = RegEnable(io.train.bits.source, s0_fire)
   val s1_newFullAddr = RegEnable(s0_newFullAddr, s0_fire)
+  val s1_icpOrigin = io.train.bits.icpOrigin.map(RegEnable(_, s0_fire))
   val s1_newPaddr = RegEnable(s0_newPaddr, s0_fire)
   val s1_issueOffset = RegEnable(issueOffset.asSInt, s0_fire)
   val s1_samePagePaddrValid = RegEnable(!s0_crossPage, s0_fire)
@@ -1187,6 +1200,7 @@ class VBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   reqFilter.io.in_req.bits.issueOffset := s1_issueOffset
   reqFilter.io.in_req.bits.samePagePaddrValid := s1_samePagePaddrValid
   reqFilter.io.in_req.bits.samePagePaddr := s1_newPaddr
+  reqFilter.io.in_req.bits.icpOrigin.foreach(_ := s1_icpOrigin.get)
 
   io.tlb_req <> reqFilter.io.tlb_req
   io.req <> reqFilter.io.out_req
@@ -1277,9 +1291,22 @@ class PBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
 
   when(s0_fire) {
     s1_req.tag := parseFullAddress(s0_newAddr)._1
+    s1_req.icpOrigin.foreach { origin =>
+      origin := io.train.bits.icpOrigin.get
+      origin.demand := false.B
+      origin.basic := true.B
+      origin.icp := false.B
+      origin.offset := 0.U
+      origin.sizeValid := false.B
+      origin.virtualAddress := SignExt(Cat(io.train.bits.vaddr.get, 0.U(offsetBits.W)) +
+        signedExtend((issueOffset << offsetBits), fullVAddrBits), 64)
+    }
     s1_req.set := parseFullAddress(s0_newAddr)._2
     s1_req.needT := io.train.bits.needT
     s1_req.source := io.train.bits.source
+    s1_req.vaddr.foreach(_ := (Cat(io.train.bits.vaddr.getOrElse(0.U), 0.U(offsetBits.W)) +
+      signedExtend((issueOffset << offsetBits), fullVAddrBits)) >> offsetBits)
+    s1_req.cdpPfDepth.foreach(_ := 0.U)
     s1_issueOffset := issueOffset.asSInt
     s1_req_valid := enable && !s0_crossPage && issueEnable // stop prefetch when prefetch req crosses pages
   }.elsewhen(s1_fire) {

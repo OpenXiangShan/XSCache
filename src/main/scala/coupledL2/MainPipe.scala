@@ -32,6 +32,10 @@ import xscache.chi.CHICohStates._
 
 class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
   val io = IO(new Bundle() {
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletion)))
+    val icpAccess = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCacheAccess)))
+    val icpFill = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletedFill(mshrsAll))))
     /* receive task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
     /* status from arbiter at stage1  */
@@ -151,10 +155,18 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val reqWayOH_s2 = UIntToOH(task_s2.bits.way, cacheParams.ways)
 
   /* ======== Stage 3 ======== */
-  val task_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
-  task_s3.valid := task_s2.valid
+  val registeredTask_s3 = RegInit(0.U.asTypeOf(Valid(new TaskBundle)))
+  registeredTask_s3.valid := task_s2.valid
   when (task_s2.valid) {
-    task_s3.bits := task_s2.bits
+    registeredTask_s3.bits := task_s2.bits
+  }
+  val task_s3 = WireInit(registeredTask_s3)
+  val staleIcpPrefetch = io.icpControl.map(control => !registeredTask_s3.bits.mshrTask &&
+    registeredTask_s3.bits.opcode === Hint && registeredTask_s3.bits.icpOrigin.get.stale(control))
+    .getOrElse(false.B)
+  task_s3.valid := registeredTask_s3.valid && !staleIcpPrefetch
+  if (cacheParams.icp) {
+    XSPerfAccumulate("icp_cancel_before_l2", registeredTask_s3.valid && staleIcpPrefetch)
   }
   val reqWayOH_s3 = RegEnable(reqWayOH_s2, task_s2.valid)
 
@@ -238,6 +250,39 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val replResp_valid_hold = io.replResp.bits.validHold
   val retry = replResp_valid_hold && io.replResp.bits.retry
   val need_repl = replResp_valid_hold && io.replResp.bits.meta.state =/= INVALID && req_s3.replTask
+  // A valid victim delays the DS write, while this grant already has the original refill data.
+  val refillDone = task_s3.valid && mshr_refill_s3 && !retry
+
+  io.icpAccess.foreach { access =>
+    val control = io.icpControl.get
+    val origin = req_s3.icpOrigin.get
+    access.valid := task_s3.valid && (req_acquireBlock_s3 || req_get_s3) &&
+      origin.pcValid && origin.demand && origin.sizeValid && control.enable && !control.flush &&
+      origin.context === control.context && origin.transaction === control.transaction &&
+      !tagError_s3 && !(dirResult_s3.hit && dataError_s3)
+    access.bits.pc := origin.pc
+    access.bits.level := true.B
+    access.bits.offset := origin.offset
+    access.bits.lgSize := origin.lgSize
+    access.bits.miss := !dirResult_s3.hit
+    access.bits.firstBasicHit := dirResult_s3.hit && meta_s3.prefetch.getOrElse(false.B) &&
+      !meta_s3.accessed && !meta_s3.icp.get
+    access.bits.context := origin.context
+    access.bits.transaction := origin.transaction
+    access.bits.timestamp := control.timestamp
+  }
+
+  io.icpFill.foreach { fill =>
+    val bufferValid = Mux(req_s3.useProbeData, io.releaseBufResp_s3.valid, io.refillBufResp_s3.valid)
+    fill.valid := refillDone
+    fill.bits.mshr := req_s3.mshrId
+    fill.bits.generation := req_s3.icpMshrGeneration.get
+    fill.bits.line := restoreAddressUInt(Cat(req_s3.tag, req_s3.set, 0.U(offsetBits.W)),
+      p(SliceIdKey).U(bankBits.max(1).W))(47, 6)
+    fill.bits.data := Mux(req_s3.useProbeData, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)
+    fill.bits.usable := req_s3.dsWen && bufferValid && !req_s3.denied && !req_s3.corrupt &&
+      (mshr_grantdata_s3 || mshr_accessackdata_s3 || mshr_hintack_s3)
+  }
 
   /* ======== Interact with MSHR ======== */
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
@@ -264,6 +309,16 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val need_compack_s3_a = !cmo_cbo_s3
 
   val need_mshr_s3_a = need_acquire_s3_a || need_probe_s3_a || cache_alias
+
+  io.icpCompleted.foreach { completed =>
+    import xscache.icp.{IcpCompletion, IcpCompletionEvent}
+    val origin = req_s3.icpOrigin.get
+    val initialDone = registeredTask_s3.valid && !mshr_req_s3 && req_s3.fromA &&
+      req_s3.opcode === Hint && (staleIcpPrefetch || !need_mshr_s3_a)
+    completed.valid := origin.icp && origin.destination === 1.U && (initialDone || refillDone)
+    completed.bits := IcpCompletion(origin, Mux(staleIcpPrefetch, IcpCompletionEvent.cancelled,
+      Mux(refillDone, IcpCompletionEvent.filled, IcpCompletionEvent.present)))
+  }
   
   /**
     * 1. For SnpOnce/SnpOnceFwd, SnpQuery, and SnpStash, only the latest copy of the cacheline is needed without changing
@@ -562,6 +617,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     tagErr = metaOnHit_s3.tagErr,
     dataErr = metaOnHit_s3.dataErr,
     cdpPfDepth = 0.U,
+    icp = metaOnHit_s3.icp.getOrElse(false.B),
   )
   val metaW_s3_b = Mux(isSnpToN(req_s3.chiOpcode.get), MetaEntry(),
     MetaEntry(
@@ -573,7 +629,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       tagErr = metaOnHit_s3.tagErr,
       dataErr = metaOnHit_s3.dataErr,
       pfsrc = metaOnHit_s3.prefetchSrc.getOrElse(0.U),
-      cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U)
+      cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U),
+      icp = metaOnHit_s3.icp.getOrElse(false.B)
     )
   )
   val metaW_s3_c = MetaEntry(
@@ -585,7 +642,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     tagErr = Mux(wen_c, req_s3.denied, metaOnHit_s3.tagErr),
     dataErr = Mux(wen_c, req_s3.corrupt, metaOnHit_s3.dataErr), // update error when write DS
     pfsrc = metaOnHit_s3.prefetchSrc.getOrElse(0.U),
-    cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U)
+    cdpPfDepth = metaOnHit_s3.cdpPfDepth.getOrElse(0.U),
+    icp = metaOnHit_s3.icp.getOrElse(false.B)
   )
 
   // use merge_meta if mergeA
@@ -618,6 +676,35 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.tagWReq.bits.set := req_s3.set
   io.tagWReq.bits.wayOH := Mux(mshr_refill_s3 && req_s3.replTask, io.dirReplWayOH_s3, reqWayOH_s3)
   io.tagWReq.bits.wtag := req_s3.tag
+
+  io.icpControl.foreach { control =>
+    val owner = Module(new xscache.icp.IcpOwnerArray(cacheParams.sets, cacheParams.ways))
+    owner.io.read.valid := task_s2.valid
+    owner.io.read.bits := task_s2.bits.set
+    owner.io.flush := control.flush || !control.enable
+    val hitOwned = dirResult_s3.hit && (owner.io.row & io.dirWayOH_s3).orR
+    val origin = req_s3.icpOrigin.get
+    val demandOrigin = Mux(req_s3.mergeA, req_s3.aMergeTask.icpOrigin.get, origin)
+    val demand = demandOrigin.demand && !demandOrigin.icp && !demandOrigin.basic
+    val useful = task_s3.valid && !mshr_req_s3 && (req_acquire_s3 || req_get_s3) && demand && hitOwned
+    val insertion = refillDone && io.tagWReq.valid && io.metaWReq.valid &&
+      origin.icp && origin.destination === 1.U && !origin.stale(control) && !req_s3.mergeA &&
+      io.metaWReq.bits.wmeta.state =/= INVALID
+    val selectedOwned = (owner.io.row & metaW_wayOH).orR
+    owner.io.write.valid := resetFinish && (io.metaWReq.valid || useful)
+    owner.io.write.bits.set := req_s3.set
+    owner.io.write.bits.wayOH := Mux(io.metaWReq.valid, metaW_wayOH, io.dirWayOH_s3)
+    owner.io.write.bits.owned := Mux(io.tagWReq.valid, insertion,
+      selectedOwned && io.metaWReq.bits.wmeta.state =/= INVALID && !useful)
+    val replaced = task_s3.valid && mshr_refill_s3 && need_repl && !retry && io.replResp.bits.meta.state =/= INVALID
+    XSPerfAccumulate("icp_l2_insert", insertion)
+    XSPerfAccumulate("icp_l2_useful", useful)
+    XSPerfAccumulate("icp_l2_late", refillDone &&
+      origin.icp && origin.destination === 1.U && req_s3.mergeA && demand && !origin.stale(control))
+    XSPerfAccumulate("icp_l2_unused_evict", replaced && (owner.io.row & io.dirReplWayOH_s3).orR)
+    XSPerfAccumulate("icp_l2_unused_invalidate", io.metaWReq.valid && selectedOwned &&
+      io.metaWReq.bits.wmeta.state === INVALID && !replaced)
+  }
 
   sink_resp_s3_b_metaWen := metaW_valid_s3_b
   sink_resp_s3_b_meta := metaW_s3_b
@@ -763,6 +850,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       // --------------------- Train Detail ---------------------
       train.valid := is_other_train || (if (hasCDP) is_cdp_train else false.B)
       train.bits.tag := req_s3.tag
+      train.bits.icpOrigin.foreach(_ := Mux(req_s3.mergeA, req_s3.aMergeTask.icpOrigin.get,
+        req_s3.icpOrigin.get))
       train.bits.set := req_s3.set
       train.bits.needT := Mux(
         req_s3.mergeA,
@@ -943,6 +1032,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     cdp_trigger.bits.pfDepth     := Mux(is_hit_trigger_s5, hit_trigger_depth_s5, refill_trigger_depth_s5)
     cdp_trigger.bits.pfSource    := Mux(is_hit_trigger_s5, hit_trigger_pfsrc_s5, refill_trigger_pfsrc_s5)
     cdp_trigger.bits.isHit       := is_hit_trigger_s5
+    cdp_trigger.bits.icpOrigin.foreach(_ := RegNextN(Mux(req_s3.mergeA,
+      req_s3.aMergeTask.icpOrigin.get, req_s3.icpOrigin.get), 2))
   }
 
   /* ======== BlockInfo ======== */

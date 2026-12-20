@@ -21,6 +21,7 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.{Decoupled2LCredit, DecoupledPortIO, HasCHIOpcodes, LCredit2Decoupled, LinkState, LinkStates, PortIO}
+import xscache.icp.IcpLinkRecord
 
 class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
@@ -28,6 +29,8 @@ class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
     val out = new PortIO
     val nodeID = Input(UInt(NODEID_WIDTH.W))
     val exitco = Option.when(cacheParams.enableL2Flush)(Input(Bool()))
+    val icpIn = Option.when(cacheParams.icp)( Input(new IcpLinkRecord))
+    val icpOut = Option.when(cacheParams.icp)( Output(Valid(new IcpLinkRecord)))
   })
 
   val txState = RegInit(LinkStates.STOP)
@@ -44,7 +47,25 @@ class LinkMonitor(implicit p: Parameters) extends L2Module with HasCHIOpcodes {
 
   val rxsnpDeact, rxrspDeact, rxdatDeact = Wire(Bool())
   val rxDeact = rxsnpDeact && rxrspDeact && rxdatDeact
-  Decoupled2LCredit(setSrcID(io.in.tx.req, io.nodeID), io.out.tx.req, LinkState(txState), Some("txreq"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
+  if (cacheParams.icp) {
+    val request = Module(new Decoupled2LCredit(new xscache.chi.CHIREQ, Some(8),
+      cacheParams.enableCHIAsyncBridge.getOrElse(false), (new IcpLinkRecord).getWidth))
+    request.io.in <> setSrcID(io.in.tx.req, io.nodeID)
+    request.io.state := LinkState(txState)
+    request.io.sidebandIn.get := io.icpIn.get.asUInt
+    io.out.tx.req <> request.io.out
+    io.icpOut.get.valid := RegNext(io.in.tx.req.fire, false.B)
+    io.icpOut.get.bits := request.io.sidebandOut.get.asTypeOf(new IcpLinkRecord)
+    when(io.icpOut.get.valid) {
+      val flit = xscache.icp.IcpChiFlit.unpack(io.out.tx.req.flit, new xscache.chi.CHIREQ)
+      assert(io.out.tx.req.flitv)
+      assert(io.icpOut.get.bits.address === flit.addr)
+      assert(io.icpOut.get.bits.transaction === flit.txnID)
+      assert(io.icpOut.get.bits.source === flit.srcID)
+    }
+  } else {
+    Decoupled2LCredit(setSrcID(io.in.tx.req, io.nodeID), io.out.tx.req, LinkState(txState), Some("txreq"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
+  }
   Decoupled2LCredit(setSrcID(io.in.tx.rsp, io.nodeID), io.out.tx.rsp, LinkState(txState), Some("txrsp"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
   Decoupled2LCredit(setSrcID(io.in.tx.dat, io.nodeID), io.out.tx.dat, LinkState(txState), Some("txdat"), Some(8), enableOverCredit = cacheParams.enableCHIAsyncBridge.getOrElse(false))
   LCredit2Decoupled(io.out.rx.snp, io.in.rx.snp, LinkState(rxState), rxsnpDeact, Some("rxsnp"))

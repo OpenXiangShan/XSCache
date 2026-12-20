@@ -35,6 +35,8 @@ class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
 }
 
 class Task(implicit p: Parameters) extends LLCBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
+  val icpLate = Option.when(cacheParams.icp)(Bool())
   val set = UInt(setBits.W)
   val bank = UInt(bankBits.W)
   val tag = UInt(tagBits.W)

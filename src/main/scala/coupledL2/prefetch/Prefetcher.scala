@@ -112,6 +112,7 @@ trait HasPrefetcherHelper extends HasCircularQueuePtrHelper with HasCoupledL2Par
 }
 
 class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val tag = UInt(fullTagBits.W)
   val set = UInt(setBits.W)
   // NOTE: the vaddr is the virtual address of prefetch paddr without offset bits.
@@ -164,6 +165,7 @@ class PrefetchResp(implicit p: Parameters) extends PrefetchBundle {
 }
 
 class PrefetchTrain(implicit p: Parameters) extends PrefetchBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val tag = UInt(fullTagBits.W)
   val set = UInt(setBits.W)
   val needT = Bool()
@@ -198,12 +200,16 @@ class PrefetchIO(implicit p: Parameters) extends PrefetchBundle {
   val req = DecoupledIO(new PrefetchReq)
   val resp = Flipped(DecoupledIO(new PrefetchResp))
   val recv_addr = Flipped(ValidIO(new Bundle() {
+    val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
     val addr = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
   }))
 }
 
 class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
+  val icpCompleted = Option.when(cacheParams.icp)(Output(Vec(banks + 4, Valid(new xscache.icp.IcpCompletion))))
+  val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+  val stash_icp_origin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
   val train = Vec(banks, Flipped(DecoupledIO(new PrefetchTrain)))
   val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
   val req = Vec(banks, DecoupledIO(new PrefetchReq))
@@ -211,10 +217,11 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val stash_rxrsp = Flipped(DecoupledIO(new CHIRSP))
   val resp = Vec(banks, Flipped(DecoupledIO(new PrefetchResp)))
   val recv_addr = Flipped(ValidIO(new Bundle() {
+    val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
     val addr = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
   }))
-  val l3_recv = Input(new PrefetchRecv)
+  val l3_recv = Input(new PrefetchRecv(cacheParams.icp))
 }
 
 class Prefetcher(implicit p: Parameters) extends PrefetchModule {
@@ -286,6 +293,14 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
 
   val stashPrefetcher = Module(new StashPrefetcher)
   stashPrefetcher.io.recv := io.l3_recv
+  stashPrefetcher.io.icpControl.foreach(_ := io.icpControl.get)
+  io.icpCompleted.foreach { completed =>
+    completed := 0.U.asTypeOf(completed)
+    completed(banks + 1) := stashPrefetcher.io.icpCompleted.get(0)
+    completed(banks + 2) := stashPrefetcher.io.icpCompleted.get(1)
+    completed(banks + 3) := stashPrefetcher.io.icpCompleted.get(2)
+  }
+  io.stash_icp_origin.foreach(_ := stashPrefetcher.io.icpOrigin.get)
   io.stash_txreq <> stashPrefetcher.io.txreq
   stashPrefetcher.io.rxrsp <> io.stash_rxrsp
 
@@ -400,12 +415,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
   if (hasReceiver) {
     pfRcv.get.io.enable := pfRcv_en
+    pfRcv.get.io.icpControl.foreach(_ := io.icpControl.get)
+    io.icpCompleted.foreach(_(banks) := pfRcv.get.io.icpCompleted.get)
     pfRcv.get.io.recv_addr := ValidIODelay(io.recv_addr, 2)
     assert(!pfRcv.get.io.req.valid ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stream.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stride.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Berti.id.U
+      || pfRcv.get.io.req.bits.icpOrigin.map(_.icp).getOrElse(false.B)
     )
   }
 
@@ -497,6 +515,12 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     selectOH(i) := VecInit(PriorityEncoderOH(select(i).asUInt).asBools)
     pftQueue(i).io.enq.valid := select(i).asUInt.orR
     pftQueue(i).io.enq.bits := ParallelPriorityMux(select(i).asUInt, reqsBits)
+    io.icpCompleted.foreach { completed =>
+      val overwritten = pftQueue(i).io.overwritten
+      completed(i).valid := overwritten.valid && overwritten.bits.icpOrigin.get.icp
+      completed(i).bits := xscache.icp.IcpCompletion(overwritten.bits.icpOrigin.get,
+        xscache.icp.IcpCompletionEvent.dropped)
+    }
     pipe(i).io.in <> pftQueue(i).io.deq
     io.req(i) <> pipe(i).io.out
   }

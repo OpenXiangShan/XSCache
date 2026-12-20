@@ -31,6 +31,9 @@ class Slice()(implicit p: Parameters) extends LLCModule {
     val snpMask = Output(Vec(numRNs, Bool()))
     val msStatus = topDownOpt.map(_ => Vec(mshrs.response, ValidIO(new ResponseInfo())))
     val l3Miss = Output(Bool())
+    val icpOrigin = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpOrigin))
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletion)))
   })
 
   val txUp = io.in.rx
@@ -68,6 +71,11 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   
   /* Connect upwards channels */
   rxreqUp.io.req <> rxUp.req
+  rxreqUp.io.icpOrigin.foreach(_ := io.icpOrigin.get)
+  mainPipe.io.icpControl.foreach(_ := io.icpControl.get)
+  io.icpCompleted.foreach(_ := mainPipe.io.icpCompleted.get)
+  mainPipe.io.icpPending.foreach(_ := reqBuf.io.icpPending.get)
+  refillUnit.io.icpPending.foreach(_ := reqBuf.io.icpPending.get)
   rxrspUp.io.in <> rxUp.rsp
   rxdatUp.io.in <> rxUp.dat
   txUp.dat <> txdatUp.io.dat

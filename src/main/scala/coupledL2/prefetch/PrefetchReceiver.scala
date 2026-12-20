@@ -36,7 +36,10 @@ case class PrefetchReceiverParams(n: Int = 32) extends PrefetchParameters {
 class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   val io = IO(new Bundle {
     val enable = Input(Bool())
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpCompletion)))
     val recv_addr = Flipped(ValidIO(new Bundle() {
+      val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
       val addr = UInt(64.W)
       val pfSource = UInt(MemReqSource.reqSourceBits.W)
     }))
@@ -47,7 +50,20 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   private val cstEnable = Constantin.createRecord("pfRcv_enable"+cacheParams.hartId.toString, initValue = 1)
   val enable = io.enable && cstEnable.orR
 
-  io.req.valid := enable && io.recv_addr.valid
+  val stale = io.icpControl.map(control => io.recv_addr.bits.icpOrigin.get.stale(control)).getOrElse(false.B)
+  io.req.valid := enable && io.recv_addr.valid && !stale
+  io.icpCompleted.foreach { completed =>
+    import xscache.icp.{IcpCompletion, IcpCompletionEvent}
+    val origin = io.recv_addr.bits.icpOrigin.get
+    completed.valid := io.recv_addr.valid && origin.icp && (stale || !enable || !io.req.ready)
+    completed.bits := IcpCompletion(origin, Mux(stale, IcpCompletionEvent.cancelled,
+      IcpCompletionEvent.dropped))
+  }
+  if (cacheParams.icp) {
+    XSPerfAccumulate("icp_cancel_receiver", io.recv_addr.valid && stale)
+    XSPerfAccumulate("icp_receiver_disabled", io.recv_addr.valid &&
+      io.recv_addr.bits.icpOrigin.get.icp && !stale && !enable)
+  }
   io.req.bits.tag := parseFullAddress(io.recv_addr.bits.addr)._1
   io.req.bits.set := parseFullAddress(io.recv_addr.bits.addr)._2
   io.req.bits.vaddr.foreach(_ := 0.U)
@@ -55,5 +71,13 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
   io.req.bits.pfSource := io.recv_addr.bits.pfSource
   io.req.bits.cdpPfDepth.foreach(_ := 0.U)
+  io.req.bits.icpOrigin.foreach(_ := io.recv_addr.bits.icpOrigin.get)
+  io.recv_addr.bits.icpOrigin.foreach { origin =>
+    io.req.bits.vaddr.foreach { address =>
+      when(origin.pcValid) {
+        address := origin.virtualAddress
+      }
+    }
+  }
 
 }

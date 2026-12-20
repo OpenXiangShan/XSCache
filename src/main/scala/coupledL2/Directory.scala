@@ -29,6 +29,7 @@ import freechips.rocketchip.tilelink.TLMessages._
 import freechips.rocketchip.util.SeqToAugmentedSeq
 
 class MetaEntry(implicit p: Parameters) extends L2Bundle {
+  val icp = Option.when(cacheParams.icp)(Bool())
   val dirty = Bool()
   val state = UInt(stateBits.W)
   val clients = UInt(clientBits.W)  // valid-bit of clients
@@ -55,7 +56,8 @@ object MetaEntry {
   }
   def apply(dirty: Bool, state: UInt, clients: UInt, alias: Option[UInt], prefetch: Bool = false.B,
             pfsrc: UInt = PfSource.NoWhere.id.U, accessed: Bool = false.B,
-            tagErr: Bool = false.B, dataErr: Bool = false.B, cdpPfDepth: UInt = 0.U
+            tagErr: Bool = false.B, dataErr: Bool = false.B, cdpPfDepth: UInt = 0.U,
+            icp: Bool = false.B
   )(implicit p: Parameters) = {
     val entry = Wire(new MetaEntry)
     entry.dirty := dirty
@@ -68,6 +70,7 @@ object MetaEntry {
     entry.tagErr := tagErr
     entry.dataErr := dataErr
     entry.cdpPfDepth.foreach(_ := cdpPfDepth)
+    entry.icp.foreach(_ := icp)
     entry
   }
 }

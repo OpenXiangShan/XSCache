@@ -240,6 +240,7 @@ abstract class CDPBundle(implicit val p: Parameters) extends Bundle with HasCDPP
 abstract class CDPModule(implicit val p: Parameters) extends Module with HasCDPParams
 
 class CDPDetectTask(val dataBits: Int)(implicit p: Parameters) extends CDPBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   /**
    * dataBits specifies the data width used at different pipeline stages:
    * - blockBits: Full cacheline width. Used to receive detect triggers from MainPipe.
@@ -551,6 +552,7 @@ class FilterTable(implicit p: Parameters) extends CDPModule {
 }
 
 class CDPPrefetchReq(implicit p: Parameters) extends CDPBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   /**
     * Internal prefetchReq
     * Used in DetectPipe <> degreeBuf <> SentUnit
@@ -979,6 +981,7 @@ class DetectPipeline(name: String)(implicit p: Parameters) extends CDPModule {
   pftReq.bits.pfDepth := s3_depth
   pftReq.bits.pfSource := s3_req.bits.pfSource
   pftReq.bits.isHit := s3_req.bits.isHit
+  pftReq.bits.icpOrigin.foreach(_ := s3_req.bits.icpOrigin.get)
 
   // ------------------ Performance Counter ------------------
   // Valid VpnTable hit/miss and distribution
@@ -1014,6 +1017,7 @@ class DetectPipeline(name: String)(implicit p: Parameters) extends CDPModule {
 }
 
 class PrefetchFilterEntry(implicit p: Parameters) extends CDPBundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val paddrValid = Bool()
   val pTag = UInt(reqFilterPTagBits.W)   // paddr = [ pTag | blockOffset ]
   val vTag = UInt(reqFilterVTagBits.W)   // vaddr = [ vTag | blockOffset ]
@@ -1036,6 +1040,16 @@ class PrefetchFilterEntry(implicit p: Parameters) extends CDPBundle {
     req.set := parseFullAddress(fullAddr)._2
     req.pfSource := MemReqSource.Prefetch2L2CDP.id.U
     req.cdpPfDepth.foreach(_ := pfDepth)
+    req.icpOrigin.foreach { origin =>
+      origin := icpOrigin.get
+      origin.demand := false.B
+      origin.basic := true.B
+      origin.icp := false.B
+      origin.offset := 0.U
+      origin.sizeValid := false.B
+      origin.virtualAddress := SignExt(Cat(vTag, 0.U(log2Ceil(blockBytes).W)), 64)
+    }
+    req.vaddr.foreach(_ := vTag)
 
     req
   }
@@ -1105,6 +1119,7 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
     allocEntry.pfDepth := in.bits.pfDepth
     allocEntry.pfSource := in.bits.pfSource
     allocEntry.isHit := in.bits.isHit
+    allocEntry.icpOrigin.foreach(_ := in.bits.icpOrigin.get)
 
     entry := allocEntry
     valids(idx) := true.B
@@ -1426,12 +1441,14 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     detectTrigQueue.io.enq(0).bits.pfDepth := detectTrig.bits.pfDepth
     detectTrigQueue.io.enq(0).bits.pfSource := detectTrig.bits.pfSource
     detectTrigQueue.io.enq(0).bits.isHit := detectTrig.bits.isHit
+    detectTrigQueue.io.enq(0).bits.icpOrigin.foreach(_ := detectTrig.bits.icpOrigin.get)
 
     detectTrigQueue.io.enq(1).valid := detectTrig.valid && (hitTrigger || refillTrigger) && enable
     detectTrigQueue.io.enq(1).bits.data := detectTrig.bits.data(blockBits - 1, blockBits / 2)
     detectTrigQueue.io.enq(1).bits.pfDepth := detectTrig.bits.pfDepth
     detectTrigQueue.io.enq(1).bits.pfSource := detectTrig.bits.pfSource
     detectTrigQueue.io.enq(1).bits.isHit := detectTrig.bits.isHit
+    detectTrigQueue.io.enq(1).bits.icpOrigin.foreach(_ := detectTrig.bits.icpOrigin.get)
 
     detectTrigArb.io.in(i) <> detectTrigQueueSeq(i).io.deq(0)
 
@@ -1462,6 +1479,7 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     detectPipe.io.detectReq.bits.pfDepth := detectTrigArb.io.out.bits.pfDepth
     detectPipe.io.detectReq.bits.pfSource := detectTrigArb.io.out.bits.pfSource
     detectPipe.io.detectReq.bits.isHit := detectTrigArb.io.out.bits.isHit
+    detectPipe.io.detectReq.bits.icpOrigin.foreach(_ := detectTrigArb.io.out.bits.icpOrigin.get)
 
     detectPipe.io.addrState <> vtTrainPipe.io.addrState
   }

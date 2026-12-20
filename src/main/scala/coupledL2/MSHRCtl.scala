@@ -24,6 +24,7 @@ import utility._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.tilelink._
 import freechips.rocketchip.tilelink.TLMessages._
+import freechips.rocketchip.tilelink.TLHints.PREFETCH_READ
 import xscache.coupledL2.prefetch.{BusContentionBundle, DemandRefillBundle, PrefetchTrain}
 import xscache.coupledL2._
 import xscache.coupledL2.utils._
@@ -31,6 +32,9 @@ import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes}
 
 class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes with HasPerfEvents {
   val io = IO(new Bundle() {
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCapture = Option.when(cacheParams.icp)(Output(Vec(2,
+      Valid(new xscache.icp.IcpTargetCapture(mshrsAll)))))
     /* interact with req arb */
     val fromReqArb = Input(new Bundle() {
       val status_s1 = new PipeEntranceStatus()
@@ -54,6 +58,7 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
 
     /* send reqs */
     val toTXREQ = DecoupledIO(new CHIREQ())
+    val icpTxOrigin = Option.when(cacheParams.icp)(Output(new xscache.icp.IcpOrigin))
     val toTXRSP = DecoupledIO(new CHIRSP()) // TODO: unify with main pipe, which should be TaskBundle
     val toSourceB = DecoupledIO(new TLBundleB(edgeIn.bundle))
 
@@ -113,6 +118,31 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   val a_mshrFull = pipeReqCount + mshrCount >= (mshrsAll-1).U // the last idle mshr should not be allocated for channel A req
   val mshrSelector = Module(new MSHRSelector())
   val selectedMSHROH = mshrSelector.io.out.bits
+  val icpGenerations = Option.when(cacheParams.icp)(RegInit(VecInit(Seq.fill(mshrsAll)(0.U(8.W)))))
+
+  io.icpCapture.foreach { captures =>
+    val control = io.icpControl.get
+    val tasks = Seq(io.fromMainPipe.mshr_alloc_s3.bits.task, io.aMergeTask.bits.task)
+    val ids = Seq(OHToUInt(selectedMSHROH), OHToUInt(io.aMergeTask.bits.idOH))
+    val valids = Seq(io.fromMainPipe.mshr_alloc_s3.valid && selectedMSHROH.orR, io.aMergeTask.valid)
+    for (index <- 0 until 2) {
+      val capture = captures(index)
+      val origin = tasks(index).icpOrigin.get
+      val current = origin.context === control.context && origin.transaction === control.transaction
+      capture.valid := valids(index) && control.enable && !control.flush
+      capture.bits.mshr := ids(index)
+      capture.bits.generation := icpGenerations.get(ids(index)) + (index == 0).B
+      capture.bits.allocate := (index == 0).B
+      capture.bits.line := restoreAddressUInt(Cat(tasks(index).tag, tasks(index).set,
+        0.U(offsetBits.W)), p(SliceIdKey).U(bankBits.max(1).W))(47, 6)
+      capture.bits.context := control.context
+      capture.bits.transaction := control.transaction
+      capture.bits.target := origin.target
+      capture.bits.target.valid := origin.pcValid && current && (origin.demand || origin.basic) &&
+        (tasks(index).opcode === AcquireBlock || tasks(index).opcode === Get ||
+          tasks(index).opcode === Hint && tasks(index).param === PREFETCH_READ)
+    }
+  }
 
   io.l2Miss := Cat(mshrs.map { m =>
     m.io.status.valid && m.io.status.bits.channel(0) && (
@@ -136,6 +166,10 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
       m.io.id := i.U
       m.io.alloc.valid := selectedMSHROH(i) && io.fromMainPipe.mshr_alloc_s3.valid
       m.io.alloc.bits := io.fromMainPipe.mshr_alloc_s3.bits
+      m.io.alloc.bits.task.icpMshrGeneration.foreach { generation =>
+        generation := icpGenerations.get(i) + 1.U
+        when(m.io.alloc.valid) { icpGenerations.get(i) := generation }
+      }
       m.io.alloc.bits.task.isKeyword.foreach(_:= io.fromMainPipe.mshr_alloc_s3.bits.task.isKeyword.getOrElse(false.B))
 
       m.io.resps.sinkC.valid := io.resps.sinkC.valid && resp_sinkC_match_vec(i)
@@ -165,7 +199,9 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   io.toReqArb.blockG_s1 := false.B
 
    /* Acquire downwards to TXREQ*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq")), "txreq_arb")
+  val txreqArb = twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq"))
+  ArbPerf(txreqArb, "txreq_arb")
+  io.icpTxOrigin.foreach(_ := VecInit(mshrs.map(_.io.tasks.icpTxOrigin.get))(txreqArb.io.chosen))
 
   /* Response downwards to TXRSP*/
   ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txrsp), io.toTXRSP, Some("txrsp")), "txrsp_arb")

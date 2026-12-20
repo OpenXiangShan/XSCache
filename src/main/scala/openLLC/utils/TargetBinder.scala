@@ -24,15 +24,20 @@ import freechips.rocketchip.diplomacy.AddressSet
 import scala.collection.mutable.{Map}
 import utility.{FastArbiter}
 import xscache.chi._
+import xscache.icp.{IcpChiFlit, IcpLinkRecord}
 
 object TargetBinder {
-  def route(in: PortIO, map: Map[AddressSet, Int])(implicit p: Parameters): Map[Int, PortIO] = {
+  def route(in: PortIO, map: Map[AddressSet, Int],
+            origin: Option[ValidIO[IcpLinkRecord]] = None,
+            routedOrigins: Map[Int, ValidIO[IcpLinkRecord]] = Map.empty)
+           (implicit p: Parameters): Map[Int, PortIO] = {
     val sam = SAM(map.toSeq)
     val outSize = map.values.toSet.size
     val inner = Wire(new DecoupledPortIO())
     val outer = Wire(Vec(outSize, new DecoupledPortIO()))
     val out = Wire(Vec(outSize, new PortIO()))
-    val linkMonitor = Module(new ReceiverLinkMonitor())
+    val sidebandBits = origin.map(_.bits.getWidth).getOrElse(0)
+    val linkMonitor = Module(new ReceiverLinkMonitor(sidebandBits))
     val rxsnpArb = Module(new FastArbiter(new CHISNP(), outSize))
     val rxrspArb = Module(new FastArbiter(new CHIRSP(), outSize))
     val rxdatArb = Module(new FastArbiter(new CHIDAT(), outSize))
@@ -53,9 +58,19 @@ object TargetBinder {
     rxrspArb.io.out.ready := inner.rx.rsp.ready
     rxdatArb.io.out.ready := inner.rx.dat.ready
     linkMonitor.io.in <> in
+    origin.foreach { record =>
+      linkMonitor.io.sidebandIn.get := record.bits.asUInt
+      val request = IcpChiFlit.unpack(in.tx.req.flit, new CHIREQ)
+      when(in.tx.req.flitv && request.opcode =/= 0.U) {
+        assert(record.valid)
+        assert(record.bits.address === request.addr)
+        assert(record.bits.transaction === request.txnID)
+        assert(record.bits.source === request.srcID)
+      }
+    }
 
     for ((key, i) <- map.values.toSet.zipWithIndex) {
-      val linkMonitor = Module(new TransmitterLinkMonitor())
+      val outputMonitor = Module(new TransmitterLinkMonitor(sidebandBits))
       rxsnpArb.io.in(i).valid := outer(i).rx.snp.valid
       rxrspArb.io.in(i).valid := outer(i).rx.rsp.valid
       rxdatArb.io.in(i).valid := outer(i).rx.dat.valid
@@ -72,9 +87,15 @@ object TargetBinder {
       outer(i).tx.req.bits := inner.tx.req.bits
       outer(i).tx.rsp.bits := inner.tx.rsp.bits
       outer(i).tx.dat.bits := inner.tx.dat.bits
-      out(i) <> linkMonitor.io.out
+      out(i) <> outputMonitor.io.out
 
-      linkMonitor.io.in <> outer(i)
+      outputMonitor.io.in <> outer(i)
+      outputMonitor.io.sidebandIn.zip(linkMonitor.io.sidebandOut).foreach { case (sink, source) => sink := source }
+      routedOrigins.get(key).foreach { record =>
+        require(origin.nonEmpty)
+        record.valid := out(i).tx.req.flitv
+        record.bits := outputMonitor.io.sidebandOut.get.asTypeOf(new IcpLinkRecord)
+      }
 
       routerMap += (key -> out(i))
     }

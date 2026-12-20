@@ -36,6 +36,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
     override val out: OuterBundle = new OuterBundle
   })
   val io_pCrd = IO(Vec(mshrsAll, new PCrdQueryBundle))
+  val io_icpTxOrigin = Option.when(cacheParams.icp)(IO(Output(new xscache.icp.IcpOrigin)))
 
   val io_cdp_triggers = Option.when(hasCDP) (IO(ValidIO(new CDPDetectTask(dataBits=blockBits))))
 
@@ -62,6 +63,39 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val mainPipe = Module(new MainPipe())
   val reqBuf = Module(new RequestBuffer())
   val mshrCtl = Module(new MSHRCtl())
+  io.icp.foreach { port =>
+    val tracker = Module(new xscache.icp.IcpFillTracker(mshrsAll, 2, 1, 2, 1 + p(SliceIdKey)))
+    mainPipe.io.icpControl.get := port.control
+    port.completed := 0.U.asTypeOf(port.completed)
+    port.completed(0) := mainPipe.io.icpCompleted.get
+    port.completed(2) := reqBuf.io.icpCompleted.get
+    mshrCtl.io.icpControl.get := port.control
+    tracker.io.flush := port.control.flush || !port.control.enable
+    tracker.io.capture := mshrCtl.io.icpCapture.get
+    tracker.io.fill(0) := mainPipe.io.icpFill.get
+    port.descriptor <> Queue(tracker.io.descriptor, 2)
+    port.value <> Queue(tracker.io.value, 2)
+    tracker.io.extract <> Queue(port.extract, 2)
+    port.access(0) := mainPipe.io.icpAccess.get
+    val merge = reqBuf.io.aMergeTask
+    val origin = merge.bits.task.icpOrigin.get
+    val access = port.access(1)
+    access.valid := merge.valid && origin.pcValid && origin.demand && origin.sizeValid &&
+      merge.bits.task.opcode === freechips.rocketchip.tilelink.TLMessages.AcquireBlock &&
+      port.control.enable && !port.control.flush && origin.context === port.control.context &&
+      origin.transaction === port.control.transaction
+    access.bits.pc := origin.pc
+    access.bits.level := true.B
+    access.bits.offset := origin.offset
+    access.bits.lgSize := origin.lgSize
+    access.bits.miss := true.B
+    access.bits.firstBasicHit := false.B
+    access.bits.context := origin.context
+    access.bits.transaction := origin.transaction
+    access.bits.timestamp := port.control.timestamp
+    dontTouch(tracker.io.droppedTargets)
+    dontTouch(tracker.io.droppedFills)
+  }
   private val mbistPl = MbistPipeline.PlaceMbistPipeline(2, "L2Slice", p(L2ParamKey).hasMbist)
   sinkC.io.msInfo := mshrCtl.io.msInfo
 
@@ -72,6 +106,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val status_vec_toTX = reqArb.io.status_vec_toTX ++ mainPipe.io.status_vec_toTX
   txreq.io.pipeReq <> mainPipe.io.toTXREQ
   txreq.io.mshrReq <> mshrCtl.io.toTXREQ
+  txreq.io.icpMshrOrigin.foreach(_ := mshrCtl.io.icpTxOrigin.get)
+  io_icpTxOrigin.foreach(_ := txreq.io.icpOutOrigin.get)
   txreq.io.pipeStatusVec := status_vec_toTX
   txreq.io.sliceId := io.sliceId
 

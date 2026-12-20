@@ -369,10 +369,12 @@ class DummyLLCImp(numRNs: Int)(wrapper: DummyLLC) extends LazyModuleImp(wrapper)
   }
 }
 
-class ReceiverLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
+class ReceiverLinkMonitor(sidebandBits: Int = 0)(implicit p: Parameters) extends LLCModule with HasCHIMsgParameters {
   val io = IO(new Bundle() {
     val in = Flipped(new PortIO)
     val out = new DecoupledPortIO
+    val sidebandIn = Option.when(sidebandBits > 0)(Input(UInt(sidebandBits.W)))
+    val sidebandOut = Option.when(sidebandBits > 0)(Output(UInt(sidebandBits.W)))
   })
 
   val txState = RegInit(LinkStates.STOP)
@@ -390,7 +392,17 @@ class ReceiverLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIM
   /* IO assignment */
   val txreqDeact, txrspDeact, txdatDeact = Wire(Bool())
   val txDeact = txreqDeact && txrspDeact && txdatDeact
-  LCredit2Decoupled(io.in.tx.req, io.out.tx.req, LinkState(txState), txreqDeact, Some("rxreq"))
+  if (sidebandBits > 0) {
+    val request = Module(new LCredit2Decoupled(new CHIREQ, sidebandBits = sidebandBits))
+    request.io.in <> io.in.tx.req
+    io.out.tx.req <> request.io.out
+    request.io.state := LinkState(txState)
+    txreqDeact := request.io.reclaimLCredit
+    request.io.sidebandIn.get := io.sidebandIn.get
+    io.sidebandOut.get := request.io.sidebandOut.get
+  } else {
+    LCredit2Decoupled(io.in.tx.req, io.out.tx.req, LinkState(txState), txreqDeact, Some("rxreq"))
+  }
   LCredit2Decoupled(io.in.tx.rsp, io.out.tx.rsp, LinkState(txState), txrspDeact, Some("rxrsp"))
   LCredit2Decoupled(io.in.tx.dat, io.out.tx.dat, LinkState(txState), txdatDeact, Some("rxdat"))
   Decoupled2LCredit(io.out.rx.snp, io.in.rx.snp, LinkState(rxState), Some("txsnp"))

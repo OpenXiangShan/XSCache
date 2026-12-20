@@ -28,6 +28,8 @@ class RNXbar(implicit p: Parameters) extends LLCModule {
     val in = Vec(numRNs, Flipped(new DecoupledPortIO()))
     val out = Vec(banks, new DecoupledPortIO())
     val snpMasks = Input(Vec(banks, Vec(numRNs, Bool())))
+    val icpIn = Option.when(cacheParams.icp)(Input(Vec(numRNs, new xscache.icp.IcpLinkRecord)))
+    val icpOut = Option.when(cacheParams.icp)(Output(Vec(banks, new xscache.icp.IcpLinkRecord)))
   })
 
   val txreqArbs = Seq.fill(banks)(Module(new FastArbiter(new CHIREQ(), numRNs)))
@@ -48,6 +50,7 @@ class RNXbar(implicit p: Parameters) extends LLCModule {
     txreqArbs(i).io.out.ready := io.out(i).tx.req.ready
     io.out(i).tx.req.valid    := txreqArbs(i).io.out.valid
     io.out(i).tx.req.bits     := txreqArbs(i).io.out.bits
+    io.icpOut.foreach(_(i) := io.icpIn.get(txreqArbs(i).io.chosen))
 
     txrspArbs(i).io.in.zip(io.in.map(_.tx.rsp)).foreach { case (in, e) =>
       in.valid := e.valid && { if (banks == 1) true.B else

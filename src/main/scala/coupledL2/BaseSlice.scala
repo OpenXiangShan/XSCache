@@ -27,6 +27,7 @@ import xscache.coupledL2.prefetch._
 trait BaseOuterBundle
 
 abstract class BaseSliceIO[T_OUT <: BaseOuterBundle](implicit p: Parameters) extends L2Bundle {
+  val icp = Option.when(cacheParams.icp)(new xscache.icp.IcpCachePort(2, 7))
   val in = Flipped(TLBundle(edgeIn.bundle))
   val out: T_OUT
   val sliceId = Input(UInt(bankBits.W))

@@ -43,6 +43,9 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
       val addrMatch = Vec(cacheParams.hartIds.length, Output(Bool()))
     }
     val l3Miss = Output(Bool())
+    val icpLink = Option.when(cacheParams.icp)(Input(Vec(numRNs, Valid(new xscache.icp.IcpLinkRecord))))
+    val icpControl = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpCacheControl))
+    val icpCompleted = Option.when(cacheParams.icp)(Output(Vec(banks, Valid(new xscache.icp.IcpCompletion))))
   })
 
   println(s"CHI Issue Version: ${p(CHIIssue)}")
@@ -63,6 +66,9 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     slice.io.in <> rnXbar.io.out(i)
     rnXbar.io.snpMasks(i) := slice.io.snpMask 
     snXbar.io.in(i) <> slice.io.out
+    slice.io.icpOrigin.foreach(_ := rnXbar.io.icpOut.get(i).origin)
+    slice.io.icpControl.foreach(_ := io.icpControl.get)
+    io.icpCompleted.foreach(_(i) := slice.io.icpCompleted.get)
     slice
   }
 
@@ -71,6 +77,8 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     rnLinkMonitor.io.out <> io.rn(i)
     rnLinkMonitor.io.entranceID := i.U
     rnLinkMonitor.io.nodeID := io.nodeID
+    rnLinkMonitor.io.icpIn.foreach(_ := io.icpLink.get(i))
+    rnXbar.io.icpIn.foreach(_(i) := rnLinkMonitor.io.icpOut.get)
     mmioDiverger.io.in(i) <> rnLinkMonitor.io.in
     rnXbar.io.in(i) <> mmioDiverger.io.out.cache(i)
   }

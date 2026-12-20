@@ -42,6 +42,7 @@ trait HasTLChannelBits { this: Bundle =>
 }
 
 class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
   val off = UInt(offsetBits.W)
   val alias = aliasBitsOpt.map(_ => UInt(aliasBitsOpt.get.W)) // color bits in cache-alias issue
   val vaddr = vaddrBitsOpt.map(_ => UInt(vaddrBitsOpt.get.W)) // vaddr passed by client cache, for prefetcher train
@@ -59,6 +60,8 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   with HasTLChannelBits
   with HasCHIMsgParameters
   with HasCHIChannelBits {
+  val icpOrigin = Option.when(cacheParams.icp)(new xscache.icp.IcpOrigin)
+  val icpMshrGeneration = Option.when(cacheParams.icp)(UInt(8.W))
   val set = UInt(setBits.W)
   val tag = UInt(tagBits.W)
   val off = UInt(offsetBits.W)
@@ -396,7 +399,8 @@ class PrefetchCtrlFromCore extends Bundle {
   val l2_pf_delay_latency = UInt(10.W)
 }
 
-class PrefetchRecv extends Bundle {
+class PrefetchRecv(icpEnabled: Boolean = false) extends Bundle {
+  val icpOrigin = Option.when(icpEnabled)(new xscache.icp.IcpOrigin)
   val addr = UInt(64.W)
   val pf_source = UInt(MemReqSource.reqSourceBits.W)
   val addr_valid = Bool()

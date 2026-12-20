@@ -27,6 +27,7 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
   val io = IO(new Bundle() {
     val in = Flipped(DecoupledIO(new Task()))
     val out = DecoupledIO(new Task())
+    val icpPending = Option.when(cacheParams.icp)(Output(Vec(entries + 1, Valid(new Task))))
   })
 
   /* Data Structure */
@@ -36,6 +37,11 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
   val in   = io.in
   val out  = io.out
   val full = Cat(buffer.map(_.valid)).andR
+  io.icpPending.foreach { pending =>
+    pending.take(entries).zip(buffer).foreach { case (sink, source) => sink := source }
+    pending(entries).valid := io.in.valid
+    pending(entries).bits := io.in.bits
+  }
 
   /* Alloc */
   in.ready := !full

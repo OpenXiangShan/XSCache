@@ -343,9 +343,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
   val access = TransferSizes(1, blockBytes)
 
   val pf_recv_node: Option[BundleBridgeSink[PrefetchRecv]] =
-    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
+    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv(cacheParams.icp)))) else None
   val l3_pf_recv_node: Option[BundleBridgeSink[PrefetchRecv]] =
-    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
+    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv(cacheParams.icp)))) else None
 
   val addressRange = Seq(AddressSet(0x00000000L, 0xffffffffffffL)) // TODO: parameterize this
   val managerParameters = TLSlavePortParameters.v1(
@@ -365,7 +365,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    requestKeys = (cacheParams.reqKey ++ Option.when(cacheParams.icp)(xscache.icp.IcpOriginKey)).distinct,
     endSinkId = idsAll * (1 << bankBits)
   )
   val managerNode = TLManagerNode(Seq(managerParameters))
@@ -456,6 +456,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     )
 
     val io = IO(new Bundle {
+      val icp = Option.when(cacheParams.icp)(Vec(banks, new xscache.icp.IcpCachePort(2, 7)))
+      val icpLink = Option.when(cacheParams.icp)(Output(Valid(new xscache.icp.IcpLinkRecord)))
       val hartId = Input(UInt(hartIdLen.W))
       val pfCtrlFromCore = Input(new PrefetchCtrlFromCore)
       val l2_fdbk_pf_ctrl = Output(new L2ToL1PfCtrl)
@@ -542,6 +544,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     prefetchOpt.foreach {
       _ =>
         prefetcher.get.io.train <> prefetchTrains.get
+        prefetcher.get.io.icpControl.foreach(_ := io.icp.get.head.control)
         prefetcher.get.io.req.zip(prefetchReqsReady).foreach {
           case (r, ready) => r.ready := ready
         }
@@ -557,9 +560,11 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     }
     pf_recv_node match {
       case Some(x) =>
-        prefetcher.get.io.recv_addr.valid := x.in.head._1.addr_valid
+        prefetcher.get.io.recv_addr.valid := x.in.head._1.addr_valid &&
+          (if (cacheParams.icp) x.in.head._1.pf_en else true.B)
         prefetcher.get.io.recv_addr.bits.addr := x.in.head._1.addr
         prefetcher.get.io.recv_addr.bits.pfSource := x.in.head._1.pf_source
+        prefetcher.get.io.recv_addr.bits.icpOrigin.foreach(_ := x.in.head._1.icpOrigin.get)
       case None =>
         prefetcher.foreach{
           p =>
@@ -662,6 +667,14 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
           }))
         }
         slice.io.in <> in
+        slice.io.icp.foreach(_ <> io.icp.get(i))
+        io.icp.foreach { ports =>
+          val completed = prefetcher.get.io.icpCompleted.get
+          ports(i).completed(1) := completed(i)
+          if (i == 0) {
+            for (event <- 0 until 4) { ports(i).completed(event + 3) := completed(banks + event) }
+          }
+        }
         if (enableHintGuidedGrant) {
           // If the hint of slice X is selected at cycle T, then at cycle (T + 3) & (T + 4)
           // we will try our best to select the grant of slice X.
@@ -749,6 +762,15 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     txreq <> txreq_arb.io.out
     val txreqFromMMIO = txreq_arb.io.chosen === mmioTxReqIndex.U
     val txreqFromStashPrefetch = prefetchOpt.map(_ => txreq_arb.io.chosen === stashTxReqIndex.U).getOrElse(false.B)
+    val icpLink = Option.when(cacheParams.icp)(Wire(new xscache.icp.IcpLinkRecord))
+    icpLink.foreach { link =>
+      val origins = slices.map(_.io_icpTxOrigin.get) ++ Seq(0.U.asTypeOf(new xscache.icp.IcpOrigin)) ++
+        prefetcher.map(_.io.stash_icp_origin.get).toSeq
+      link.origin := VecInit(origins)(txreq_arb.io.chosen)
+      link.address := txreq.bits.addr
+      link.transaction := txreq.bits.txnID
+      link.source := io.nodeID
+    }
     txreq.bits.txnID := Mux(
       txreqFromStashPrefetch,
       txreq_arb.io.out.bits.txnID,
@@ -894,6 +916,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
       rxdat <> Pipeline(io.decoupledCHI.get.rx.dat)
     } else {
       val linkMonitor = Module(new LinkMonitor)
+      linkMonitor.io.icpIn.foreach(_ := icpLink.get)
+      io.icpLink.foreach(_ := linkMonitor.io.icpOut.get)
       val rxdatPipe = Pipeline(linkMonitor.io.in.rx.dat)
       val rxrspPipe = Pipeline(linkMonitor.io.in.rx.rsp)
       linkMonitor.io.in.tx.req <> txreq

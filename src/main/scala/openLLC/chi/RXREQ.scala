@@ -27,6 +27,7 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val req = Flipped(DecoupledIO(new CHIREQ()))
     val task = DecoupledIO(new Task())
+    val icpOrigin = Option.when(cacheParams.icp)(Input(new xscache.icp.IcpOrigin))
   })
 
   // Outer interface connection
@@ -75,4 +76,5 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     task
   }
   io.task.bits := fromCHIREQtoTaskBundle(io.req.bits)
+  io.task.bits.icpOrigin.foreach(_ := io.icpOrigin.get)
 }

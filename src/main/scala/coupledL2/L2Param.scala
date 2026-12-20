@@ -69,6 +69,7 @@ case class PCField(width: Int) extends BundleField[UInt](PCKey, Output(UInt(widt
 
 case class L2Param(
   name: String = "L2",
+  icp: Boolean = false,
   ways: Int = 4,
   sets: Int = 128,
   blockBytes: Int = 64,
