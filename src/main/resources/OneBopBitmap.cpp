@@ -6,7 +6,9 @@
 
 namespace {
 constexpr uint8_t MaxRrpv = 3;
-constexpr uint8_t InsertRrpv = 2;
+constexpr uint8_t SrripInsertRrpv = MaxRrpv - 1;
+constexpr uint16_t BrripThreshold = 512;
+constexpr uint16_t MaxPsel = 2 * BrripThreshold - 1;
 
 struct Page {
   uint64_t number = 0;
@@ -41,20 +43,42 @@ struct Set {
 struct Bitmap {
   // Low three page bits select the bank, the next three the set.
   std::array<Set, 64> sets{};
+  uint16_t psel = BrripThreshold - 1;
+  uint8_t brripLfsr = 1;
   // Measurement only. A hit here can never affect the finite table or its replacement.
   std::unordered_set<uint64_t> seen;
+
+  uint8_t insertionRrpv(unsigned setIndex) {
+    const unsigned bank = setIndex & 7;
+    const unsigned setInBank = setIndex >> 3;
+    // Each bank has one leader per policy. A leader's write miss votes for its rival.
+    if (setInBank == bank) {
+      if (psel < MaxPsel) ++psel;
+      return SrripInsertRrpv;
+    }
+    if (setInBank + bank == 7) {
+      if (psel > 0) --psel;
+    } else if (psel < BrripThreshold) {
+      return SrripInsertRrpv;
+    }
+
+    // BRRIP inserts at MaxRrpv except for 8 of the LFSR's 255 states.
+    brripLfsr = (brripLfsr >> 1) ^ ((brripLfsr & 1) ? 0xb8 : 0);
+    return (brripLfsr & 31) == 1 ? SrripInsertRrpv : MaxRrpv;
+  }
 
   bool write(uint64_t line) {
     const uint64_t page = line >> 6;
     const uint64_t bit = uint64_t{1} << (line & 63);
-    auto &set = sets[page & 63];
+    const unsigned setIndex = page & 63;
+    auto &set = sets[setIndex];
     unsigned way = set.find(page);
     bool replaced = false;
     if (way == set.ways.size()) {
       way = set.victim();
       replaced = set.ways[way].bits != 0;
       set.ways[way] = {page, 0, 0};
-      set.rrpv[way] = InsertRrpv;
+      set.rrpv[way] = insertionRrpv(setIndex);
     } else if (!(set.ways[way].bits & bit)) {
       // A distinct delayed training line adds history to the resident page.
       set.rrpv[way] = 0;
