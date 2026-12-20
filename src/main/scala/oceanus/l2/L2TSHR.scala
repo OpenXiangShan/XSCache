@@ -72,6 +72,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))       // DAT from L1
     val UpTXRSP = Decoupled(new FlitDnRSP)            // RSP to L1
     val UpTXDAT = Decoupled(new FlitDnDAT)            // DAT to L1
+    val txdatPrepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val txdatLaunch = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val txdatPair = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val txdatDirect = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
@@ -708,6 +710,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
   io.UpTXRSP <> UpTXRSP_arb.io.out
 
+  io.txdatPrepare.foreach(_ := vPipeREQ.io.txdatPrepare && !txdat_protect)
+  io.txdatLaunch.foreach(_ := false.B)
   io.txdatPair.foreach(_ := vPipeREQ.io.txdatPair)
   io.txdatDirect.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
@@ -955,6 +959,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
       txdat_granted && txdat_confirmed
     } else vPipeREQ.io.txdatPair
     io.txdatDirect.get := txdat_direct && txdat_ready
+    io.txdatLaunch.get := RegNext(txdat_grant, false.B)
     when (txdat_direct) {
       assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
       assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)

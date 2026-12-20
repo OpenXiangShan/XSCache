@@ -56,16 +56,36 @@ object L2UpTXDAT {
     val pairs = VecInit(tshrs.map(_.io.txdatPair.get)).asUInt
     val first = out.fire && !tail.orR
     val ordinaryTaken = link.bookOrdinary || (first && !booked(2).orR)
-    val normalOH = choose(pairs & ~direct & ~reserved, ordinaryTaken, hold = true)
-    val directOH = choose(direct & ~reserved & ~tail, link.bookDirect, hold = true)
+    // Select ordinary lines while the final half is being scheduled. The
+    // winner becomes visible in exactly the same cycle as its first beat.
+    val prepare = VecInit(tshrs.map(_.io.txdatPrepare.get)).asUInt
+    val launch = VecInit(tshrs.map(_.io.txdatLaunch.get)).asUInt
+    val normalOH = RegInit(0.U(n.W))
+    val queuedOH = RegInit(0.U(n.W))
+    val nextNormal = choose(prepare & ~reserved, !normalOH.orR && (prepare & ~reserved).orR)
+    when (ordinaryTaken) { normalOH := 0.U }
+      .elsewhen (!normalOH.orR) { normalOH := nextNormal }
 
-    def offer(dest: ValidIO[L2DataOffer], selected: UInt): Unit = {
-      dest.valid := selected.orR
+    // Only one DS read launches per slice. It bypasses the queued selector
+    // without a priority tree. If not booked, capture a persistent nominee.
+    val pending = direct & ~reserved & ~tail
+    val backlog = RegNext(pending.orR, false.B)
+    val fast = !backlog && (direct & launch).orR
+    val nextDirect = choose(pending, !queuedOH.orR && pending.orR && !fast)
+    val directOH = Mux(queuedOH.orR, queuedOH, launch)
+    when (link.bookDirect) { queuedOH := 0.U }
+      .elsewhen (!queuedOH.orR) { queuedOH := Mux(fast, launch, nextDirect) }
+
+    def offer(dest: ValidIO[L2DataOffer], selected: UInt, valid: Bool): Unit = {
+      dest.valid := valid
       dest.bits.target := Mux1H(selected, lanes.map(_.bits.TgtID))
       dest.bits.txnId := Mux1H(selected, lanes.map(_.bits.TxnID))
     }
-    offer(link.ordinary, normalOH)
-    offer(link.direct, directOH)
+    offer(link.ordinary, normalOH, normalOH.orR)
+    offer(link.direct, directOH, queuedOH.orR || fast)
+    assert((normalOH & ~pairs) === 0.U)
+    assert((queuedOH & ~pending) === 0.U)
+    assert(PopCount(launch) <= 1.U)
 
     // Bookings at H are due at H+3. The same selected TSHR drives H+4.
     booked(0) := Mux(link.bookDirect, directOH, Mux(link.bookOrdinary, normalOH, 0.U))
