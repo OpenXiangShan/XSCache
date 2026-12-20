@@ -82,8 +82,8 @@ Usage: Top_L2Top [<--option> <values>]
                                 default; must be >= 4, power of two recommended
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
-      --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 0)
-      --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 0)
+      --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
+      --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 1)
       --l2-update-direct-fire <0|1>
                                 finish selected hit/release hints at handshake;
                                 drop them if the tracker is unavailable (default 0)
@@ -113,8 +113,8 @@ Usage: Top_L2Top [<--option> <values>]
   var numSlices = 4
   var numTshr = 32
   var enableDRRIPReleaseUpdate = true
-  var earlyDirRead = false
-  var earlyDSRead = false
+  var earlyDirRead = true
+  var earlyDSRead = true
   var enableReplUpdateDirectFire = false
   var hitfpAll = true
   var hitfpDsRespFlow = true
