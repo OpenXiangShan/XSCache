@@ -94,6 +94,18 @@ object L2UpTXDAT {
     val owner = Mux(tail.orR, tail, Mux(booked(2).orR, booked(2), normalOH))
     out.valid := owner.orR
     out.bits := Mux1H(owner, lanes.map(_.bits))
+    // Register phase flags alongside the held owner and reservation. A
+    // complete pair consumes the same slot on the following cycle.
+    val upperValid = RegInit(false.B)
+    when (out.fire) { upperValid := !upperValid }
+    val dueValid = RegNext(booked(1).orR, false.B)
+    assert(upperValid === tail.orR && dueValid === booked(2).orR)
+    val upperSel = tail
+    val lowerSel = booked(2) | Mux(upperValid || dueValid, 0.U, normalOH)
+    when (out.valid) { assert(PopCount(Cat(upperSel,lowerSel)) === 1.U) }
+
+    out.bits.Data := Mux1H(lowerSel, tshrs.map(_.io.txdatLower.get)) | Mux1H(upperSel, tshrs.map(_.io.txdatUpper.get))
+
     lanes.zipWithIndex.foreach { case (lane, i) => lane.ready := owner(i) && out.ready }
     when (out.fire) { tail := Mux(tail.orR, 0.U, owner) }
     assert(!(link.bookDirect && link.bookOrdinary))
@@ -182,6 +194,16 @@ object L2UpTXDAT {
       sending(j) := winner
       port.valid := winner.orR
       port.bits := Mux1H(winner, inputs.map(_.bits))
+      if (precise) {
+        // At H-1 a previously accepted first beat owns H; otherwise a
+        // reservation in stage 1 is due at H. Ordinary ownership is still
+        // selected in H for immediate service. No extra cycle or data flop.
+        val fixedRoute = RegNext(Mux(port.fire && !tail(j).orR, winner, reserved(1)(j)), 0.U(n.W))
+        val payloadRoute = fixedRoute | ordinary
+        assert(payloadRoute === winner)
+        port.bits.Data := Mux1H(payloadRoute, inputs.map(_.bits.Data))
+      }
+
       accept(j) := Mux(port.ready, winner, 0.U)
       when (port.fire) { tail(j) := Mux(tail(j).orR, 0.U, winner) }
       when (port.valid) {
