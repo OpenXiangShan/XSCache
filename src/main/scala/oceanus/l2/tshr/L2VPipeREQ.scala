@@ -1693,9 +1693,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     Mux(readonce_hit_update, dirResult.cdpPfDepth,
       Mux(meta_wr_prefetched_set, requestPfDepth, 0.U)))
 
-  // Use the actual write mask so new metadata writers are covered automatically.
-  // During prefill only the replacement handoff writes the local metadata.
-  io.release_meta_when_quiet := io.tshr_meta_write_en.any
+  // Only first consumption may clear provenance alone and defer its writeback.
+  io.release_meta_when_quiet := io.tshr_meta_write_en.anyExceptPfSource
+  when (io.tshr_meta_write_en.pfSource && !io.release_meta_when_quiet) {
+    assert(prefetched_hit_consume && !p_prefill_any && !io.tshr_dealloc && !s_hit_lock_release)
+    assert(io.tshr_meta_write_meta.pfSource === L2PfSource.NoWhere.U && io.tshr_meta_write_meta.cdpPfDepth === 0.U)
+  }
   // ----------------------------------------------------------------
 
   // -- Interactions with TSHR local data and Data Storage Read

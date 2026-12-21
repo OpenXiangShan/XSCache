@@ -233,6 +233,7 @@ object L2Directory {
     val prefetch = Bool()
 
     def any = this.asUInt.orR
+    def anyExceptPfSource = state || dirty || clients.asUInt.orR || alias || prefetch
 
     def maskAndWrite(dst: Meta, src: Meta): Unit = {
       when (state) { dst.state := src.state }

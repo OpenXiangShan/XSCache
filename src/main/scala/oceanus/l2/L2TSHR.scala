@@ -252,10 +252,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     meta_write_REQ_mask.maskAndWrite(meta, meta_modified, meta_write_REQ_meta)
   }
 
+  // A REQ source clear stays in meta_modified without scheduling an early write.
+  val req_meta_modify = local_req_writes && meta_write_REQ_mask.anyExceptPfSource
   meta_modify := (local_peer_writes && (meta_write_SA_mask.asUInt.orR ||
                                         meta_write_EVT_mask.asUInt.orR ||
                                         meta_write_SNP_mask.asUInt.orR)) ||
-                 (local_req_writes && meta_write_REQ_mask.asUInt.orR)
+                 req_meta_modify
 
   // Local coherence fields and their modification masks freeze together during
   // prefill. The replacement handoff is the only REQ write allowed in that window.
@@ -911,7 +913,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   proxyDir.io.response_ready := io.UpTXRSP.ready
   when (!snoopAgent.io.snoop_active) {
     assert(!meta_write_SA_mask.asUInt.orR)
-    assert(vPipeREQ.io.release_meta_when_quiet === (local_req_writes && meta_write_REQ_mask.asUInt.orR))
+    assert(vPipeREQ.io.release_meta_when_quiet === req_meta_modify)
   }
   assert((snoopAgent.io.snoop_active || meta_modify) ===
     (snoopAgent.io.snoop_active || fixed_change || (response_change && io.UpTXRSP.ready)))
@@ -1000,7 +1002,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     repl_release_update_wait := false.B
   }
   assert(!(repl_release_update_pending && repl_release_update_wait))
-  tshr_wb_done_dir := proxyDir.io.wb_done && repl_release_update_idle && !repl_hit_update_pending
+  // The proxy may still report Done while a deferred source clear is pending.
+  tshr_wb_done_dir := proxyDir.io.wb_done && repl_release_update_idle &&
+    !repl_hit_update_pending && !meta_modified.pfSource
   rbeEVT.io.blockFromTSHR := !repl_release_update_idle
   XSPerfAccumulate(s"L2TSHR_${tshrId}_release_pending", repl_release_update_pending)
   XSPerfAccumulate(s"L2TSHR_${tshrId}_release_wait", repl_release_update_wait)
