@@ -102,7 +102,7 @@ case class L2Params(
     enableReplUpdateDirectFire: Boolean = false,
     // Admit a fresh, unmerged REQ at allocation when the Directory slot is idle. Enabled by default.
     enableEarlyDirRead: Boolean = true,
-    // On a confirmed local ReadShared hit, use a free DS slot in Directory S4. Enabled by default.
+    // Use an idle DS slot in S4 for local ReadShared or data-returning ReadUnique hits.
     enableEarlyDSRead: Boolean = true,
     // Hold a whole CompData line across both arbitration levels.
     enablePairedUpTXDAT: Boolean = true,

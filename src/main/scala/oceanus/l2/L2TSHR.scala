@@ -51,6 +51,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val toDS = Output(new L2DataStorage.PathTSHRToDataStorage)
     val fromDS = Input(new L2DataStorage.PathDataStorageToTSHR)
     val earlyDSReadEligible = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+    val earlyDSReadNeedsUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
     val earlyDSReadReady = Option.when(paramL2.enableEarlyDSRead)(Input(Bool()))
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
@@ -903,45 +904,45 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDS.io.tshr_inactivate := tshr_inactivate
   proxyDS.io.tshr_dealloc := tshr_dealloc
 
-  // A ReadShared submits its own SnpToShared intent even on a no-client
-  // hit. Exclude prior activity and a simultaneous external snoop, while
-  // leaving the REQ's own snoop decision and response waits intact.
+  // REQ submits its own snoop intent even on a no-client hit. Exclude
+  // prior activity and simultaneous external snoops, but still wait for SnpNone.
   val snoop_active_ds_q = RegNext(snoopAgent.io.snoop_active, false.B)
 
-  // Track an unshared request until its own Directory response. A merge
-  // or reuse before S4 disqualifies this lifetime. Keep the tag match out
-  // of the per-TSHR reduction; the Directory supplies it once per slice.
+  // Classify once at allocation for both early DS admission and hinting.
+  // Any merge or reuse before the REQ issues disqualifies this lifetime.
+  val fresh_read_shared = RegInit(false.B)
+  val fresh_read_unique = RegInit(false.B)
+  when (tshr_enter) {
+    val fresh_req = io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
+    fresh_read_shared := fresh_req && io.UpRXREQ.Opcode === ReadShared.U
+    fresh_read_unique := fresh_req && io.UpRXREQ.Opcode === ReadUnique.U && io.UpRXREQ.ExpCompData
+  }
+  val local_read = rbeREQ.io.out.fire && !tshr_enter && proxyDS.io.rd_idle &&
+    !tshr_buffer_modified && !proxyDS.io.RXDAT_fire && !snoop_active_ds_q &&
+    !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+
   io.earlyDSReadEligible.foreach { eligible =>
-    val early_read_shared = RegInit(false.B)
-    when (tshr_enter) {
-      early_read_shared := io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP &&
-        !tshr_enter_EVB && io.UpRXREQ.Opcode === ReadShared.U
-    }
-    eligible := early_read_shared && io.fromDir.DirRdResp && rbeREQ.io.out.fire &&
-      proxyDS.io.rd_idle && !tshr_buffer_modified && !proxyDS.io.RXDAT_fire &&
-      !tshr_enter && !snoop_active_ds_q && !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+    eligible := (fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
+    io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
     early_ds_read_accepted := eligible && io.earlyDSReadReady.get
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
     when (early_ds_read_accepted) {
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
-      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U && !tshr_dealloc)
+      assert(!tshr_dealloc)
+      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U ||
+        (rbeREQ.io.out.bits.Opcode === ReadUnique.U && rbeREQ.io.out.bits.ExpCompData &&
+         MetaState.atLeastU(io.fromDir.META.state)))
     }
   }
 
   if (paramL2.enableL1Hint) {
-    // Only a fresh ReadShared with no client can promise a DS return. An
-    // ordinary grant carries the same obligation as an early one. A later
-    // arbitration loss never changes the source of the transaction.
-    val txdat_fresh = RegInit(false.B)
-    when (tshr_enter) {
-      txdat_fresh := io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
-    }
-    val txdat_start = rbeREQ.io.out.fire && txdat_fresh && !tshr_enter &&
-      rbeREQ.io.out.bits.Opcode === ReadShared.U && dirResult_flowable.hit &&
-      dirResult_flowable.state >= MetaState.S && !dirResult_flowable.clients.asUInt.orR &&
-      vPipeREQ.io.ds_rd_en && proxyDS.io.rd_idle && !proxyDS.io.RXDAT_fire &&
-      !snoop_active_ds_q && !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+    // A client-free hit must already have the required permission. A busy
+    // DS may defer the grant, but the line still qualifies for a precise hint.
+    val txdat_satisfied = (fresh_read_shared && MetaState.atLeastS(dirResult_flowable.state)) ||
+                          (fresh_read_unique && MetaState.atLeastU(dirResult_flowable.state))
+    val txdat_start = local_read && txdat_satisfied && dirResult_flowable.hit &&
+      !dirResult_flowable.clients.asUInt.orR && vPipeREQ.io.ds_rd_en
     val txdat_direct = RegInit(false.B)
     val txdat_granted = RegInit(false.B)
     val txdat_no_snoop = RegInit(false.B)

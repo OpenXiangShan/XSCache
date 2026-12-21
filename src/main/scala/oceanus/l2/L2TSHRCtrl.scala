@@ -430,9 +430,13 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   dataStorage.io.earlyRead.foreach { early =>
     val hit = directory.io.earlyDSRead.get
     val eligible = VecInit(tshrs.map(_.io.earlyDSReadEligible.get)).asUInt
+    // Only the S4 owner reports its permission requirement. An S hit
+    // cannot start a ReadUnique while the downstream upgrade is pending.
+    val needsUnique = tshrs.map(_.io.earlyDSReadNeedsUnique.get).reduce(_ || _)
+    val permitted = hit.valid && (!needsUnique || directory.io.earlyDSReadUnique.get)
     early.bits := hit.bits
-    early.valid := hit.valid && eligible.orR
-    tshrs.foreach(_.io.earlyDSReadReady.get := hit.valid && early.ready)
+    early.valid := permitted && eligible.orR
+    tshrs.foreach(_.io.earlyDSReadReady.get := permitted && early.ready)
     when (early.fire) {
       assert(eligible === UIntToOH(hit.bits.owner, paramL2.mshrSize))
       assert((directory.io.toDir(hit.bits.owner).PADDR >> offsetBits)(setBits - 1, 0) === hit.bits.set)
