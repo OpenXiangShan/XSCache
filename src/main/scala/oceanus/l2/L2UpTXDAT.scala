@@ -53,12 +53,12 @@ object L2UpTXDAT {
     val booked = RegInit(VecInit(Seq.fill(3)(0.U(n.W))))
     val reserved = booked.reduce(_ | _)
     val direct = VecInit(tshrs.map(_.io.txdatDirect.get)).asUInt
-    val pairs = VecInit(tshrs.map(_.io.txdatPair.get)).asUInt
+    val pairs = VecInit(tshrs.map(_.io.UpTXDAT_pair.get)).asUInt
     val first = out.fire && !tail.orR
     val ordinaryTaken = link.bookOrdinary || (first && !booked(2).orR)
     // Select ordinary lines while the final half is being scheduled. The
     // winner becomes visible in exactly the same cycle as its first beat.
-    val prepare = VecInit(tshrs.map(_.io.txdatPrepare.get)).asUInt
+    val prepare = VecInit(tshrs.map(_.io.UpTXDAT_prepare.get)).asUInt
     val launch = VecInit(tshrs.map(_.io.txdatLaunch.get)).asUInt
     val normalOH = RegInit(0.U(n.W))
     val queuedOH = RegInit(0.U(n.W))

@@ -54,8 +54,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val UpTXRSP = Decoupled(new FlitDnRSP)
     val UpTXDAT = Decoupled(new FlitDnDAT)
-    val txdatPair = Output(Bool())
-    val txdatPrepare = Output(Bool())
+    val UpTXDAT_pair = Output(Bool())
+    val UpTXDAT_prepare = Output(Bool())
 
     val UpTXEVB = Decoupled(new L2VPipeREQ.FlitEVB)
     val evb_retry = Input(Bool())
@@ -1860,8 +1860,8 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // A pair may start only once both independent waits have completed. The
   // held owner still needs valid on the upper half after the lower fires.
-  io.txdatPair := s_rd_up_compdata0 && s_rd_up_compdata2
-  io.txdatPrepare := (s_rd_up_compdata0 || issue_up_rd_compdata0) &&
+  io.UpTXDAT_pair := s_rd_up_compdata0 && s_rd_up_compdata2
+  io.UpTXDAT_prepare := (s_rd_up_compdata0 || issue_up_rd_compdata0) &&
                      (s_rd_up_compdata2 || issue_up_rd_compdata2)
   io.UpTXDAT.valid := s_rd_up_compdata0 || s_rd_up_compdata2
   io.UpTXDAT.bits.TxnID := p_rxreq.TxnID

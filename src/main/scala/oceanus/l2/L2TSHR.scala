@@ -76,9 +76,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     // semantics on the individual TSHR port, including in legacy mode.
     val txdatLower = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
     val txdatUpper = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
-    val txdatPrepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_prepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val txdatLaunch = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
-    val txdatPair = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_pair = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val txdatDirect = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))    // RSP from HN
@@ -714,9 +714,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
   io.UpTXRSP <> UpTXRSP_arb.io.out
 
-  io.txdatPrepare.foreach(_ := vPipeREQ.io.txdatPrepare && !txdat_protect)
+  io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
   io.txdatLaunch.foreach(_ := false.B)
-  io.txdatPair.foreach(_ := vPipeREQ.io.txdatPair)
+  io.UpTXDAT_pair.foreach(_ := vPipeREQ.io.UpTXDAT_pair)
   io.txdatDirect.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
   io.txdatLower.foreach(_ := tshr_buffer_0)
@@ -963,14 +963,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val txdat_confirmed = txdat_no_snoop || snoopAgent.io.fromSAForREQ.SnpNone
     val txdat_ready = if (paramL2.hitFastPathDsRespFlow && paramL2.hitFastPathDsRespIssue) {
       txdat_granted && txdat_confirmed
-    } else vPipeREQ.io.txdatPair
+    } else vPipeREQ.io.UpTXDAT_pair
     io.txdatDirect.get := txdat_direct && txdat_ready
     io.txdatLaunch.get := RegNext(txdat_grant, false.B)
     when (txdat_direct) {
       assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
       assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
       when (io.fromDS.DSBufRdResp) { assert(tshr_buffer_wen_DS) }
-      when (vPipeREQ.io.txdatPair) { assert(txdat_confirmed && txdat_granted) }
+      when (vPipeREQ.io.UpTXDAT_pair) { assert(txdat_confirmed && txdat_granted) }
     }
   }
 
