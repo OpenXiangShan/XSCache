@@ -109,6 +109,11 @@ case class L2Params(
     // Precise hints require paired UpTXDAT and continuously ready return ports.
     // Disable hints if any upstream data sink can apply backpressure.
     enableL1Hint: Boolean = true,
+    // Entrance path: WayValid EVT entrances train immediately at allocation entrance.
+    enableDRRIPEntranceReleaseUpdate: Boolean = true,
+    // R01: per-slice cap on shared TSHRs that admitted internal prefetch work.
+    // None preserves the existing unlimited policy and adds no tracking state.
+    prefetchMaxSharedTSHRs: Option[Int] = None,
 ) {
     require(!enableL1Hint || enablePairedUpTXDAT, "Precise hints require paired UpTXDAT")
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
