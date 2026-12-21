@@ -117,6 +117,9 @@ case class L2Params(
     require(replacement == "drrip", s"Oceanus L2 supports only drrip, got $replacement")
 }
 
+// Standalone observation modules remain enabled; L2Top explicitly scopes this key.
+case object L2CDPObserveEnableKey extends Field[Boolean](true)
+
 case object L2ParamsKey extends Field[L2Params](L2Params())
 case object L2SliceDirStateProbeEnableKey extends Field[Boolean](false)
 
