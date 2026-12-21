@@ -104,6 +104,11 @@ case class L2Params(
     enableEarlyDirRead: Boolean = true,
     // On a confirmed local ReadShared hit, use a free DS slot in Directory S4. Enabled by default.
     enableEarlyDSRead: Boolean = true,
+    // Entrance path: WayValid EVT entrances train immediately at allocation entrance.
+    enableDRRIPEntranceReleaseUpdate: Boolean = true,
+    // R01: per-slice cap on shared TSHRs that admitted internal prefetch work.
+    // None preserves the existing unlimited policy and adds no tracking state.
+    prefetchMaxSharedTSHRs: Option[Int] = None,
 ) {
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")

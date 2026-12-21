@@ -1,5 +1,8 @@
 package oceanus.l2
 
+// Intent (1c-2): snapshot each eligible REQ scan context before old Meta clears;
+// emit once with full data, forwarding the arriving second half immediately.
+
 import chisel3._
 import chisel3.util._
 import utility._
@@ -26,13 +29,14 @@ class L2SliceConsts(val sliceNum: Int)(implicit val p: Parameters) extends Bundl
   val sliceNID = UInt(8.W) // CCHI flit SrcID width, see oceanus.compactchi Flit bundles
   val nodeId = UInt(paramCHI.nodeIdWidth.W)
   val clientNID = UInt(8.W) // NID of the (single) coherent upstream client, see L2ClientTable
+  val pfSrcID = UInt(p(xscache.oceanus.compactchi.CCHIParametersKey).UpstreamNodeID_Width.W)
 }
 
 class L2TSHRConsts(sliceNum: Int)(implicit p: Parameters) extends L2SliceConsts(sliceNum) {
   val tshrId = UInt(mshrIndexWidth.W)
 }
 
-class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) extends Module 
+class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params
     with HasCCHIParameters {
 
@@ -59,6 +63,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpRXEVT = Input(new FlitEVT)                    // L1 EVT
     val DnRXSNP = Input(new CHIBundleSNP)               // HN SNP
     val UpRXEVB = Input(new L2VPipeREQ.FlitEVB)         // L2 EVB
+    val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
     val UpRXREQ = Input(new FlitREQ)                    // L1/L2 REQ
 
     val DnTXREQ = Decoupled(new CHIBundleREQ)           // HN REQ
@@ -99,6 +104,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val self_unlock_dir_ack = Input(Bool())
 
     val valid = Output(Bool())
+
+    val bopPerf = Output(Vec(L2BOPPerf.names.size, Bool()))
+    val bopPerfSource = Output(Vec(L2BOPPerf.names.size, UInt(L2PfSource.Width.W)))
+
+    val bopTrain = Valid(new L2PrefetchTrain(pfTrainEnable))
+    val cdpData = Valid(new L2CDPLine)
+    val cdpTrain = Valid(new L2CDPTrain)
+    val cdpEvict = Valid(new L2CDPEvict)
   })
 
   // TSHR valid
@@ -144,7 +157,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   val tshr_inactive_vpipe = Wire(Bool())
   val tshr_inactive = tshr_inactive_rbe && tshr_inactive_vpipe
 
-  // combinational one-cycle-early prediction of the TSHR going inactive, 
+  // combinational one-cycle-early prediction of the TSHR going inactive,
   // resolving one cycle ahead of tshr_inactive.
   val tshr_inactivate = Wire(Bool())
 
@@ -171,7 +184,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   }
 
   val vPipeREQ = withReset(vPipeReset(io.req_reset)) {
-    Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum))
+    Module(new L2VPipeREQ(Seq(/*TODO: client devices*/), sliceNum, pfTrainEnable))
   }
   vPipeREQ.io.evb_retry := io.evb_retry
 
@@ -292,6 +305,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     local_peer_writes && meta_write_SNP_mask.dirty,
     local_req_writes && meta_write_REQ_mask.dirty
   )) <= 1.U, "TSHR @ %m multiple active local writes on meta.dirty")
+  assert(PopCount(Seq(
+    local_peer_writes && meta_write_SA_mask.pfSource,
+    local_peer_writes && meta_write_EVT_mask.pfSource,
+    local_peer_writes && meta_write_SNP_mask.pfSource,
+    local_req_writes && meta_write_REQ_mask.pfSource
+  )) <= 1.U, "TSHR @ %m multiple active local writes on meta.pfSource")
 
   assert(!(tshr_dealloc && meta_modified.asUInt.orR), "TSHR @ %m deallocated with un-committed modified meta")
 
@@ -453,11 +472,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   assert(!(tshr_buffer_wen_DnRXDAT_2 && tshr_buffer_halfWritten_UpRXDAT_2_q), "multiple source write on buffer from UpRXDAT then DnRXDAT (2, 2)")
   
 
+  // Phase 1b: request and optional context share one RBE Queue entry.
+  // A demand queued behind active prefetch keeps its own VPN until execution.
   // RBEs
   val rbeEVT = Module(new L2RBE(new FlitEVT /*TODO: strip PA here*/))
   val rbeSNP = Module(new L2RBE(new CHIBundleSNP /*TODO: strip PA here*/))
   val rbeEVB = Module(new L2RBE(new L2VPipeREQ.FlitEVB))
-  val rbeREQ = Module(new L2RBE(new FlitREQStripped))
+  val rbeREQ = Module(new L2RBE(new L2BufferedREQ(pfTrainEnable)))
 
   io.toAlloc.busy.EVT := !rbeEVT.io.in.ready
   io.toAlloc.busy.SNP := !rbeSNP.io.in.ready
@@ -478,7 +499,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   rbeEVT.io.in.bits := io.UpRXEVT
   rbeSNP.io.in.bits := io.DnRXSNP
   rbeEVB.io.in.bits := io.UpRXEVB
-  rbeREQ.io.in.bits := io.UpRXREQ
+  rbeREQ.io.in.bits.req := io.UpRXREQ
+  rbeREQ.io.in.bits.train.foreach(_ := io.UpRXREQTrain.get)
 
   rbeEVT.io.in.valid := tshr_enter_EVT
   rbeSNP.io.in.valid := tshr_enter_SNP
@@ -562,17 +584,15 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     prefillDirResult.clients := vPipeREQ.io.prefill_meta.clients
     prefillDirResult.alias := vPipeREQ.io.prefill_meta.alias
     prefillDirResult.prefetch := vPipeREQ.io.prefill_meta.prefetch
+    prefillDirResult.pfSource := vPipeREQ.io.prefill_meta.pfSource
+    prefillDirResult.cdpPfDepth := vPipeREQ.io.prefill_meta.cdpPfDepth
     prefillDirResult.hit := true.B
   }
 
   val evtCommitMeta = Wire(new L2Directory.Meta)
   evtCommitMeta := meta
   when (vPipeREQ.io.prefill_active) {
-    evtCommitMeta.state := prefillDirResult.state
-    evtCommitMeta.dirty := prefillDirResult.dirty
-    evtCommitMeta.clients := prefillDirResult.clients
-    evtCommitMeta.alias := prefillDirResult.alias
-    evtCommitMeta.prefetch := prefillDirResult.prefetch
+    evtCommitMeta := vPipeREQ.io.prefill_meta
   }
 
   // connections between TSHR local / RX and Snoop Agent
@@ -605,9 +625,138 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   rbeEVB.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVB
   rbeREQ.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.REQ
 
-  vPipeREQ.io.UpRXREQ := rbeREQ.io.out
+  vPipeREQ.io.UpRXREQ.valid := rbeREQ.io.out.valid
+  vPipeREQ.io.UpRXREQ.bits := rbeREQ.io.out.bits.req
+  vPipeREQ.io.UpRXREQTrain.foreach(_ := rbeREQ.io.out.bits.train.get)
   vPipeREQ.io.UpRXEVB := rbeEVB.io.out
   vPipeREQ.io.UpRXEVB_before_dir := rbeEVB.io.outBeforeDirectory
+
+  io.bopTrain := vPipeREQ.io.bopTrain
+  io.cdpTrain := vPipeREQ.io.cdpTrain
+  io.cdpEvict := vPipeREQ.io.cdpEvict
+
+  val cdpPending = if (p(L2CDPObserveEnableKey)) RegInit(false.B) else false.B
+  if (p(L2CDPObserveEnableKey)) {
+    val cdpContext = Reg(new L2CDPContext)
+    val cdpStart = vPipeREQ.io.cdpStart
+    // A data-bearing demand queued BEFORE the CDP prefetch completes owns
+    // one merged refill (MainPipe:592-595/925-937, MSHR:829-840). Keep old
+    // directory metadata for training, but scan the merged default meta only
+    // when that waiting demand executes. Hold a CDP prefetch scan through
+    // protocol completion as a demand can still enter its RBE after RXDAT.
+    // A demand arriving after completion retains the ordinary hit mapping.
+    val cdpMergedWait = RegInit(false.B)
+    val cdpMergeEnter = tshr_enter_REQ && io.fromAlloc.reuse.REQ &&
+      io.UpRXREQ.SrcID =/= io.consts.pfSrcID && io.UpRXREQ.ExpCompData &&
+      (io.UpRXREQ.Opcode === ReadShared.U || io.UpRXREQ.Opcode === ReadUnique.U) &&
+      vPipeREQ.io.bopPerf.activePrefetch && cdpPending &&
+      !cdpContext.isHit && cdpContext.pfSource === L2PfSource.CDP.U
+    val cdpMergeWaiting = cdpMergedWait || cdpMergeEnter
+    val cdpMergedStart = cdpMergedWait && cdpStart.valid && cdpStart.bits.isHit
+    when(tshr_dealloc || vPipeREQ.io.UpRXREQ.valid) { cdpMergedWait := false.B }
+    when(cdpMergeEnter) { cdpMergedWait := true.B }
+    val cdpCurrent = Mux(cdpStart.valid, cdpStart.bits, cdpContext)
+    val cdpHasContext = cdpStart.valid || (cdpPending && !vPipeREQ.io.UpRXREQ.valid)
+    // DS rd_done also asserts when the FIRST RXDAT cancels a pending read: it
+    // is not a full-line-valid bit. Track completeness independently of dirty
+    // commit bookkeeping, and reuse buffered data only for an actual hit.
+    val cdpBufferValid = RegInit(false.B)
+    val cdpRxData = tshr_buffer_wen_RXDAT_0 || tshr_buffer_wen_RXDAT_2
+    when(cdpRxData || tshr_dealloc) { cdpBufferValid := false.B }
+    when(tshr_buffer_wen_last || tshr_buffer_wen_DS) { cdpBufferValid := true.B }
+    val cdpPrefetchScan = !cdpCurrent.isHit && cdpCurrent.pfSource === L2PfSource.CDP.U
+    val cdpFull = tshr_buffer_wen_last || tshr_buffer_wen_DS ||
+      ((cdpCurrent.isHit || cdpPrefetchScan) && cdpBufferValid && !cdpRxData)
+    // Include a same-edge RBE acceptance in suppression. Buffered data can
+    // still satisfy the later hit execution even though its scan is a refill.
+    // A deferred prefetch may become idle on the deallocation edge itself.
+    // Its complete buffer/context are still valid before that edge; capture
+    // the final event then, without extending the TSHR lifetime.
+    val cdpRetiringScan = cdpPrefetchScan && cdpBufferValid && cdpPending
+    io.cdpData.valid := cdpHasContext && cdpFull && (!tshr_dealloc || cdpRetiringScan) &&
+      (!cdpMergeWaiting || cdpMergedStart) &&
+      !(cdpPrefetchScan && vPipeREQ.io.bopPerf.activePrefetch)
+    io.cdpData.bits.paddr := cdpCurrent.paddr
+    io.cdpData.bits.pfSource := Mux(cdpMergedStart, L2PfSource.NoWhere.U, cdpCurrent.pfSource)
+    io.cdpData.bits.pfDepth := Mux(cdpMergedStart, 0.U, cdpCurrent.pfDepth)
+    io.cdpData.bits.isHit := cdpCurrent.isHit && !cdpMergedStart
+    io.cdpData.bits.eventType := Mux(cdpMergedStart, L2CDPEvent.Refill.U, cdpCurrent.eventType)
+    // The buffer registers change AFTER this edge. Match their write priority
+    // (downstream over upstream over DS) when forwarding the completing beat.
+    val cdpLow = Mux(tshr_buffer_wen_DnRXDAT_0, io.DnRXDAT.bits.Data.get,
+      Mux(tshr_buffer_wen_UpRXDAT_0, io.UpRXDAT.bits.Data,
+        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(255, 0), tshr_buffer_0)))
+    val cdpHigh = Mux(tshr_buffer_wen_DnRXDAT_2, io.DnRXDAT.bits.Data.get,
+      Mux(tshr_buffer_wen_UpRXDAT_2, io.UpRXDAT.bits.Data,
+        Mux(tshr_buffer_wen_DS, io.fromDS.DATA(511, 256), tshr_buffer_2)))
+    io.cdpData.bits.data := Cat(cdpHigh, cdpLow)
+    when(vPipeREQ.io.UpRXREQ.valid || tshr_dealloc) { cdpPending := false.B }
+    when(cdpStart.valid) {
+      cdpContext := cdpStart.bits
+      when(cdpMergedStart) {
+        cdpContext.pfSource := L2PfSource.NoWhere.U
+        cdpContext.pfDepth := 0.U
+        cdpContext.isHit := false.B
+        cdpContext.eventType := L2CDPEvent.Refill.U
+      }
+      cdpPending := true.B
+    }
+    when(io.cdpData.valid) { cdpPending := false.B }
+  } else {
+    io.cdpData.valid := false.B
+    io.cdpData.bits := 0.U.asTypeOf(io.cdpData.bits)
+  }
+
+  // Count late once at allocator acceptance into an existing TSHR, with the
+  // internal StashShared REQ vPipe still active. Waiting before allocator
+  // acceptance is outside this metric. Only RS/RU/MU are BOP demand consumers.
+  val bopDemandEnter = io.UpRXREQ.SrcID =/= io.consts.pfSrcID &&
+    (io.UpRXREQ.Opcode === ReadShared.U || io.UpRXREQ.Opcode === ReadUnique.U ||
+      io.UpRXREQ.Opcode === MakeUnique.U)
+  val bopLate = tshr_enter_REQ && io.fromAlloc.reuse.REQ && bopDemandEnter &&
+    vPipeREQ.io.bopPerf.activePrefetch
+  // C3's symmetric qualifier is captured beside the ONE-entry, non-flow,
+  // non-pipe REQ RBE. It belongs to that queued request until REQ execution;
+  // subsequent entries always overwrite it, including ordinary allocations.
+  // A prefetch arriving after the demand TSHR was freed is resident instead.
+  val bopQueuedAfterDemand = RegInit(false.B)
+  when (tshr_enter_REQ) {
+    bopQueuedAfterDemand := io.fromAlloc.reuse.REQ &&
+      io.UpRXREQ.SrcID === io.consts.pfSrcID && io.UpRXREQ.Opcode === StashShared.U &&
+      vPipeREQ.io.bopPerf.activeDemand
+  }
+  io.bopPerf(L2BOPPerf.Useful) := vPipeREQ.io.bopPerf.useful
+  io.bopPerf(L2BOPPerf.Late) := bopLate
+  io.bopPerf(L2BOPPerf.Redundant) := vPipeREQ.io.bopPerf.redundant
+  io.bopPerf(L2BOPPerf.RedundantAfterDemand) := vPipeREQ.io.bopPerf.redundant && bopQueuedAfterDemand
+  io.bopPerf(L2BOPPerf.RedundantResident) := vPipeREQ.io.bopPerf.redundant && !bopQueuedAfterDemand
+  io.bopPerf(L2BOPPerf.IssuedDownstream) := vPipeREQ.io.bopPerf.issuedDownstream
+  io.bopPerf(L2BOPPerf.UselessEvict) := vPipeREQ.io.bopPerf.uselessEvict
+  // Attribute invalidation to the old line seen by the snoop, including prefill.
+  val bopUselessSnoop = meta_write_SNP_mask.state && meta_write_SNP_meta.state === MetaState.I &&
+    prefillDirResult.hit && prefillDirResult.state =/= MetaState.I &&
+    prefillDirResult.pfSource =/= L2PfSource.NoWhere.U
+  io.bopPerf(L2BOPPerf.UselessSnoop) := bopUselessSnoop
+
+  // Each pulse carries one source; inactive metrics use NoWhere so the
+  // observation layer can accumulate per-source counters without guessing.
+  io.bopPerfSource.foreach(_ := L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.Useful) := Mux(vPipeREQ.io.bopPerf.useful,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.Late) := Mux(bopLate,
+    vPipeREQ.io.bopPerf.activePrefetchSource, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.Redundant) := Mux(vPipeREQ.io.bopPerf.redundant,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.RedundantAfterDemand) := Mux(vPipeREQ.io.bopPerf.redundant && bopQueuedAfterDemand,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.RedundantResident) := Mux(vPipeREQ.io.bopPerf.redundant && !bopQueuedAfterDemand,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.IssuedDownstream) := Mux(vPipeREQ.io.bopPerf.issuedDownstream,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.UselessEvict) := Mux(vPipeREQ.io.bopPerf.uselessEvict,
+    vPipeREQ.io.bopPerf.source, L2PfSource.NoWhere.U)
+  io.bopPerfSource(L2BOPPerf.UselessSnoop) := Mux(bopUselessSnoop,
+    prefillDirResult.pfSource, L2PfSource.NoWhere.U)
 
   vPipeREQ.io.DnRXRSP := io.DnRXRSP
   vPipeREQ.io.DnRXDAT := io.DnRXDAT
@@ -908,7 +1057,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     when (early_ds_read_accepted) {
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
-      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U && !tshr_dealloc)
+      assert(rbeREQ.io.out.bits.req.Opcode === ReadShared.U && !tshr_dealloc)
     }
   }
 

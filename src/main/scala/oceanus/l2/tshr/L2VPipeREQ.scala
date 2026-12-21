@@ -1,5 +1,8 @@
 package oceanus.l2.tshr
 
+// Intent (1c-2): export qualified scan/old-meta training and actual victim
+// invalidation; carry request depth through refill and clear on first demand.
+
 import chisel3._
 import chisel3.util._
 import oceanus.l2._
@@ -26,7 +29,7 @@ object L2VPipeREQ {
 }
 
 class L2VPipeREQ(clientComponents: Seq[CCHIComponent], 
-                 val sliceNum: Int)(implicit val p: Parameters) 
+                 val sliceNum: Int, val pfTrainEnable: Boolean = false)(implicit val p: Parameters)
     extends Module 
     with CHIRNFOpcodesREQ 
     with CHIRNFOpcodesRSP
@@ -35,9 +38,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     with HasCCHIParameters {
 
   val io = IO(new Bundle {
+    val bopPerf = Output(new L2BOPReqPerf)
+
     val consts = Input(new L2TSHRConsts(sliceNum))
 
     val UpRXREQ = Flipped(Valid(new FlitREQStripped))
+    val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
     val UpRXEVB = Flipped(Valid(new L2VPipeREQ.FlitEVB))
     val UpRXEVB_before_dir = Input(Bool())
 
@@ -150,6 +156,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val L1EVT_data_pending = Input(Bool())
 
     val L2EVT_opcode = Valid(UInt(paramCHI.reqOpcodeWidth.W))
+
+    val bopTrain = Valid(new L2PrefetchTrain(pfTrainEnable))
+    val cdpStart = Valid(new L2CDPContext)
+    val cdpTrain = Valid(new L2CDPTrain)
+    val cdpEvict = Valid(new L2CDPEvict)
   })
 
   val dirResult_flowable = io.tshr_dirResult_flowable
@@ -216,6 +227,70 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val rxreq_makeunique = rxreq_opcode.is(CCHIOpcode.MakeUnique)
   val rxreq_stashshared = rxreq_opcode.is(CCHIOpcode.StashShared)
   val rxreq_stashunique = rxreq_opcode.is(CCHIOpcode.StashUnique)
+
+  val rxreq_demand = rxreq.SrcID =/= io.consts.pfSrcID
+  // Old-directory demand reads, including Type-4 ReadOnce/Get equivalents.
+  val demandRead = rxreq_fire && rxreq_demand &&
+    (rxreq_readshared || rxreq_readunique || rxreq_readonce || rxreq_makeunique)
+  XSPerfAccumulate("demand_read_access", demandRead)
+  XSPerfAccumulate("demand_read_hit", demandRead && dirResult_flowable.hit)
+  XSPerfAccumulate("demand_read_miss", demandRead && !dirResult_flowable.hit)
+  // Sample the executing request's old line, including a same-cycle DirRdResp.
+  // A permission upgrade also consumes the source, even if training is dropped.
+  val rxreqPfSource = L2PrefetchTxnID.decode(rxreq.TxnID)
+  val requestFromPrefetch = rxreq.SrcID === io.consts.pfSrcID && rxreqPfSource =/= L2PfSource.NoWhere.U
+  val demandAccess = rxreq_fire && rxreq_demand && (rxreq_readshared || rxreq_readunique || rxreq_makeunique)
+  val prefetched_hit_consume = demandAccess && dirResult_flowable.hit &&
+    dirResult_flowable.pfSource =/= L2PfSource.NoWhere.U
+  io.bopTrain.valid := (demandAccess && !dirResult_flowable.hit) || prefetched_hit_consume
+  io.bopTrain.bits.paddr := io.tshr_paddr
+  // Intent (3a): ReadUnique/MakeUnique correspond to reference Acquire-toT;
+  // carry CCHI SrcID+TxnID as the sourceId identity, separate from reqSource.
+  io.bopTrain.bits.needT.foreach(_ := rxreq_readunique || rxreq_makeunique)
+  io.bopTrain.bits.sourceId.foreach(_ := Cat(rxreq.SrcID, rxreq.TxnID))
+  io.UpRXREQTrain.foreach { context =>
+    // Zero context stays all zero even when the internal request PA has a
+    // nonzero page offset; only external Type-1 demands own a block VA.
+    io.bopTrain.bits.vaddr.get := Mux(rxreq_demand,
+      Cat(context.vpn, io.tshr_paddr(11, 6)), 0.U)
+    io.bopTrain.bits.reqSource.get := context.reqSource
+    io.bopTrain.bits.trainEnable.get := context.trainEnable
+  }
+  if (p(L2CDPObserveEnableKey)) {
+    // MainPipe s5 hit scans GrantData from CDP/SMS/BOP/PBOP, using OLD meta.
+    // Ordinary release/writeback is not a scan. Probe-supplied data is allowed
+    // only while completing one of these read/refill requests.
+    val cdpHitSource = Seq(L2PfSource.CDP, L2PfSource.SMS, L2PfSource.BOP, L2PfSource.PBOP)
+      .map(s => dirResult_flowable.pfSource === s.U).reduce(_ || _)
+    val cdpHit = rxreq_demand && dirResult_flowable.hit && cdpHitSource &&
+      (rxreq_readshared || rxreq_readunique) && rxreq.ExpCompData
+    // Scan data-bearing read refills and HintAck-equivalent Stash refills,
+    // including source zero. MakeUnique returns permission without line data.
+    val cdpRefill = !dirResult_flowable.hit && (rxreq_readshared || rxreq_readunique ||
+      rxreq_stashshared || rxreq_stashunique)
+    io.cdpStart.valid := rxreq_fire && (cdpHit || cdpRefill)
+    io.cdpStart.bits.paddr := io.tshr_paddr
+    io.cdpStart.bits.isHit := cdpHit
+    io.cdpStart.bits.eventType := Mux(cdpHit, L2CDPEvent.Hit.U, L2CDPEvent.Refill.U)
+    io.cdpStart.bits.pfSource := Mux(cdpHit, dirResult_flowable.pfSource,
+      Mux(requestFromPrefetch, rxreqPfSource, L2PfSource.NoWhere.U))
+    io.cdpStart.bits.pfDepth := Mux(cdpHit, dirResult_flowable.cdpPfDepth,
+      Mux(requestFromPrefetch, L2PrefetchTxnID.depth(rxreq.TxnID), 0.U))
+    // VPN/filter training includes ordinary demand hits as well as misses.
+    // Preserve trainEnable and reqSource for the eventual CDP input filter.
+    io.cdpTrain.valid := demandAccess
+    io.cdpTrain.bits.paddr := io.tshr_paddr
+    io.cdpTrain.bits.pfSource := Mux(dirResult_flowable.hit, dirResult_flowable.pfSource, 0.U)
+    io.cdpTrain.bits.pfDepth := Mux(dirResult_flowable.hit, dirResult_flowable.cdpPfDepth, 0.U)
+    io.cdpTrain.bits.hit := dirResult_flowable.hit
+    io.cdpTrain.bits.vaddr := io.bopTrain.bits.vaddr.getOrElse(0.U)
+    io.cdpTrain.bits.reqSource := io.bopTrain.bits.reqSource.getOrElse(0.U)
+    io.cdpTrain.bits.trainEnable := io.bopTrain.bits.trainEnable.getOrElse(true.B)
+  } else {
+    io.cdpStart := 0.U.asTypeOf(io.cdpStart)
+    io.cdpTrain := 0.U.asTypeOf(io.cdpTrain)
+  }
+  XSPerfAccumulate("prefetchedHitTrain", prefetched_hit_consume)
 
   // CCHI Stash is supported only as a fire-and-forget prefetch hint: with ExpCompStash=1 the
   // completer owes the requester a CompStash on DnRSP, which this vPipe never issues.
@@ -295,6 +370,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // -- Private payload registers and enchantment signals
   val p_rxreq = Reg(new FlitREQStripped)
+  val requestPfSource = L2PrefetchTxnID.decode(p_rxreq.TxnID)
+  val requestPfDepth = L2PrefetchTxnID.depth(p_rxreq.TxnID)
+  val p_rxreq_prefetch_refill = RegInit(false.B)
   val p_rxreq_opcode = p_rxreq.Opcode
   val p_rxreq_stashshared       = p_rxreq_opcode === CCHIOpcode.StashShared.U
   val p_rxreq_stashunique       = p_rxreq_opcode === CCHIOpcode.StashUnique.U
@@ -314,6 +392,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   when (rxreq_fire) {
     p_rxreq := rxreq
+    p_rxreq_prefetch_refill := rxreq_stashshared && !rxreq_demand && !dirResult_flowable.hit
   }
 
   // *NOTE: EvictBack opcode is not formally used in REQ channel,
@@ -1474,6 +1553,11 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                       meta_wr_alias_readshared ||
                       meta_wr_alias_makeunique
 
+  // Only an internal StashShared miss installs prefetch provenance.
+  // DRRIP tracks external Stash hints independently.
+  val meta_wr_prefetched_set = p_rxreq_prefetch_refill &&
+    (meta_wr_state_stashshared_UU || meta_wr_state_stashshared_US || meta_wr_state_stashshared_S)
+
   // Prefill is the only coherence-state writer while its transaction is active.
   // The next value also feeds the replacement handoff, so a peer update on the
   // repl_done edge is included without writing the frozen local meta first.
@@ -1516,25 +1600,14 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     prefill_meta_next.alias := p_rxreq.TagAlias
   }
 
+  when (p_prefill_any && meta_wr_prefetched_set) {
+    prefill_meta_next.pfSource := requestPfSource
+    prefill_meta_next.cdpPfDepth := requestPfDepth
+  }
+
   def updatePrefill(dst: L2Directory.Meta, mask: L2Directory.MetaWriteMask, value: L2Directory.Meta): Unit = {
     when (p_prefill_any) {
-      when (mask.state) {
-        dst.state := value.state
-      }
-      when (mask.dirty) {
-        dst.dirty := value.dirty
-      }
-      when (mask.alias) {
-        dst.alias := value.alias
-      }
-      when (mask.prefetch) {
-        dst.prefetch := value.prefetch
-      }
-      mask.clients.zipWithIndex.foreach { case (enable, i) =>
-        when (enable) {
-          dst.clients(i) := value.clients(i)
-        }
-      }
+      mask.maskAndWrite(dst, value)
     }
   }
 
@@ -1607,6 +1680,18 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.tshr_meta_write_meta.alias := Mux(p_prefill_any, prefill_meta_next.alias, p_rxreq.TagAlias)
   io.tshr_meta_write_en.prefetch := tshr_meta_wr_prefetch
   io.tshr_meta_write_meta.prefetch := Mux(p_prefill_any, prefill_meta_next.prefetch, false.B)
+
+  // A new tag must overwrite both fields, even for NoWhere. ReadOnce does
+  // not consume a hit, so a snoop-driven state or dirty update keeps its pair.
+  val readonce_hit_update = meta_wr_state_readonce_US_sat || (p_rxreq_readonce && meta_wr_dirty_sa_set)
+  io.tshr_meta_write_en.pfSource := repl_tshr_meta_wr ||
+    (!p_prefill_any && (meta_wr_prefetched_set || prefetched_hit_consume || readonce_hit_update))
+  io.tshr_meta_write_meta.pfSource := Mux(p_prefill_any, prefill_meta_next.pfSource,
+    Mux(readonce_hit_update, dirResult.pfSource,
+      Mux(meta_wr_prefetched_set, requestPfSource, L2PfSource.NoWhere.U)))
+  io.tshr_meta_write_meta.cdpPfDepth := Mux(p_prefill_any, prefill_meta_next.cdpPfDepth,
+    Mux(readonce_hit_update, dirResult.cdpPfDepth,
+      Mux(meta_wr_prefetched_set, requestPfDepth, 0.U)))
 
   // Use the actual write mask so new metadata writers are covered automatically.
   // During prefill only the replacement handoff writes the local metadata.
@@ -1924,6 +2009,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     p_prefill_miss_meta_stored.dirty := dirResult_flowable.dirty
     p_prefill_miss_meta_stored.clients := dirResult_flowable.clients
     p_prefill_miss_meta_stored.alias := dirResult_flowable.alias
+    // Install empty provenance unless the internal Stash response sets it.
+    p_prefill_miss_meta_stored.pfSource := L2PfSource.NoWhere.U
+    p_prefill_miss_meta_stored.cdpPfDepth := 0.U
     // The deferred decision and rxreq_fire are mutually exclusive.
     p_prefill_miss_meta_stored.prefetch := expect_miss_replace && (rxreq_stashshared || rxreq_stashunique)
   }
@@ -1933,6 +2021,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     p_prefill_miss_meta_conflict.dirty := dirResult.dirty
     p_prefill_miss_meta_conflict.clients := dirResult.clients
     p_prefill_miss_meta_conflict.alias := dirResult.alias
+    // The local copy now includes any first-demand clear from the execution edge.
+    p_prefill_miss_meta_conflict.pfSource := dirResult.pfSource
+    p_prefill_miss_meta_conflict.cdpPfDepth := dirResult.cdpPfDepth
     p_prefill_miss_meta_conflict.prefetch := p_rxreq_stashshared || p_rxreq_stashunique
   }
   when (delayed_hit_lock_conflict) { p_prefill_hit := true.B }
@@ -2270,4 +2361,38 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   assert(!(rxevb_unsatisfied_evictback && active), 
     "TSHR @ %m REQ vPipe passed unsatisfied EvictBack on active non-replace non-invalid transaction")
   // ----------------------------------------------------------------
+  // Prefetch effectiveness boundaries (observation only). useful counts the
+  // first RS/RU/MU consumption of the OLD source,
+  // including permission upgrades. Late consumption is included in useful;
+  // timely is useful - late (allocator-side late is defined in L2TSHR).
+  io.bopPerf.activePrefetch := active && p_rxreq_stashshared && p_rxreq.SrcID === io.consts.pfSrcID &&
+    requestPfSource =/= L2PfSource.NoWhere.U
+  io.bopPerf.activePrefetchSource := Mux(io.bopPerf.activePrefetch,
+    requestPfSource, L2PfSource.NoWhere.U)
+  io.bopPerf.activeDemand := active && p_rxreq.SrcID =/= io.consts.pfSrcID &&
+    (p_rxreq_readshared || p_rxreq_readunique || p_rxreq_makeunique)
+  io.bopPerf.useful := prefetched_hit_consume
+  // Count redundant only at REQ execution, never at allocation/queue issue.
+  io.bopPerf.redundant := rxreq_fire && requestFromPrefetch && rxreq_satisfied_stashshared
+  // First downstream send only; RetryAck/PCrdGrant reissues are excluded.
+  io.bopPerf.issuedDownstream := io.DnTXREQ.fire && io.bopPerf.activePrefetch && !p_txreq_reissue
+  // Count the victim host's actual valid -> I local meta write. Never use the
+  // replacer's victim snapshot or the number of loopback EvictBack requests.
+  val validEviction = meta_wr_state_evictback_I && io.tshr_meta_write_en.state &&
+    io.tshr_meta_write_meta.state === MetaState.I && dirResult.hit && dirResult.state =/= MetaState.I
+  io.bopPerf.uselessEvict := validEviction && dirResult.pfSource =/= L2PfSource.NoWhere.U
+
+  if (p(L2CDPObserveEnableKey)) {
+    io.cdpEvict.valid := validEviction
+    io.cdpEvict.bits.paddr := io.tshr_paddr
+    io.cdpEvict.bits.pfSource := dirResult.pfSource
+    io.cdpEvict.bits.pfDepth := dirResult.cdpPfDepth
+  } else io.cdpEvict := 0.U.asTypeOf(io.cdpEvict)
+
+  io.bopPerf.source := L2PfSource.NoWhere.U
+  when (io.bopPerf.useful) { io.bopPerf.source := dirResult_flowable.pfSource }
+  when (io.bopPerf.redundant) { io.bopPerf.source := rxreqPfSource }
+  when (io.bopPerf.issuedDownstream) { io.bopPerf.source := io.bopPerf.activePrefetchSource }
+  when (io.bopPerf.uselessEvict) { io.bopPerf.source := dirResult.pfSource }
+
 }
