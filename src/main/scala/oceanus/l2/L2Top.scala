@@ -71,8 +71,9 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   val io = IO(new Bundle {
     val t1p = Vec(t1NIDs.size, new CCHIInterfaceType1)
-    val l1Hint = Vec(t1NIDs.size, Valid(new L2L1Hint))
     val t4p = Vec(t4NIDs.size, new CCHIInterfaceType4)
+
+    val l1Hint = Vec(t1NIDs.size, Valid(new L2L1Hint))
 
     val chi = new CHIRNFInterface
     val resetDft = if (paramL2.hasMbist) Some(Input(new DFTResetSignals)) else None
