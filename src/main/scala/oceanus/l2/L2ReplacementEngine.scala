@@ -51,8 +51,11 @@ case class L2DRRIPRSQConfig(
 }
 
 object L2DRRIPRSQConfig {
-  def fromL2(paramL2: L2Params, tagAliasWidth: Int): L2DRRIPRSQConfig = {
+  def fromL2(paramL2: L2Params, tagAliasWidth: Int)(implicit p: Parameters): L2DRRIPRSQConfig = {
     require(paramL2.replacement == "drrip")
+    // The victim payload is the packed Directory Meta, including optional CDP depth.
+    val meta = new L2Directory.Meta
+    require(meta.alias.getWidth == tagAliasWidth, "Replacement and Directory alias widths differ")
     val offset = log2Ceil(paramL2.blockBytes)
     val sets = log2Ceil(paramL2.sets)
     L2DRRIPRSQConfig(
@@ -62,7 +65,7 @@ object L2DRRIPRSQConfig {
       ways = paramL2.ways,
       physicalAddrWidth = paramL2.physicalAddrWidth,
       tagWidth = paramL2.physicalAddrWidth - offset - sets,
-      metaWidth = 5 + tagAliasWidth,
+      metaWidth = meta.getWidth,
       offsetBits = offset,
       hasMbist = paramL2.hasMbist,
       hasSramCtl = paramL2.hasSramCtl,
