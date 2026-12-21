@@ -1,4 +1,9 @@
+// Intent (audit-fix-1): filter TSHR candidates before PriorityMux and omit
+// CDP half queues/counters when the top disables CDP observation.
 package oceanus.l2
+
+// Intent (1c-2): buffer lossy CDP half-lines per slice without cache backpressure;
+// preserve parallel training/eviction events and count all disabled training.
 
 import chisel3._
 import chisel3.util._
@@ -34,17 +39,20 @@ trait L2SliceLocatable {
   def getTxnIDFromTSHRId(tshrId: Int) = (tshrId.U << log2Ceil(sliceNum)) | sliceIdx.U(log2Ceil(sliceNum).W)
 }
 
-class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int)(implicit val p: Parameters) extends Module 
+class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int, val pfTrainEnable: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params 
     with L2SliceLocatable
     with HasCCHIParameters {
 
+  // Phase 1b: broadcast context beside REQ; only the allocator-selected RBE
+  // accepts it, using exactly the existing alloc/reuse REQ pulse.
   val io = IO(new Bundle {
     val consts = Input(new L2SliceConsts(sliceNum))
 
     val UpRXEVT = Flipped(Decoupled(new FlitEVT))
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
     val UpRXREQ = Flipped(Decoupled(new FlitREQ))
+    val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
 
     val UpTXSNP = Decoupled(new FlitSNP)
 
@@ -68,6 +76,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
     val toClientTableEVT = Output(Vec(paramL2.mshrSize, UInt(paramCCHI.UpstreamNodeID_Width.W)))
     val fromClientTableEVT = Input(Vec(paramL2.mshrSize, Vec(1, Bool()))) // TODO: parameterize with coherent l2 client count
+
+    val bopTrain = Valid(new L2PrefetchTrain(pfTrainEnable))
+    // R10: raw pulses and physical source identities before local selection.
+    val bopTrainRaw = if (pfTrainEnable) Some(Output(Vec(nMSHR, Bool()))) else None
+    val trainSourceNID = if (pfTrainEnable) Some(Output(Vec(nMSHR, UInt(paramCCHI.UpstreamNodeID_Width.W)))) else None
+    val cdpData = Decoupled(new L2CDPHalf)
+    val cdpTrain = Output(Vec(paramL2.mshrSize, Valid(new L2CDPTrain)))
+    val cdpEvict = Output(Vec(paramL2.mshrSize, Valid(new L2CDPEvict)))
+    val cdpHalfDrops = Output(UInt(64.W))
+    val cdpCollisionDrops = Output(UInt(64.W))
+    val trainDisabled = Output(UInt(64.W))
   })
 
   // ResetGen synchronizes the normal-mode root. Asynchronous trunks and equal-
@@ -160,8 +179,24 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
   val dnRxSnpEntry = entryPipeline(
     io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
-  val upRxReqEntry = entryPipeline(
-    io.UpRXREQ, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
+
+  // Keep the training context in the same entry as its REQ across stalls and refills.
+  val upRxReqInput = Wire(Decoupled(new Bundle {
+    val req = new FlitREQ
+    val train = if (pfTrainEnable) Some(new L2PrefetchTrainContext) else None
+  }))
+  upRxReqInput.valid := io.UpRXREQ.valid
+  upRxReqInput.bits.req := io.UpRXREQ.bits
+  upRxReqInput.bits.train.foreach(_ := io.UpRXREQTrain.get)
+  io.UpRXREQ.ready := upRxReqInput.ready
+
+  val upRxReqPayload = entryPipeline(
+    upRxReqInput, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
+  val upRxReqEntry = Wire(Decoupled(new FlitREQ))
+  upRxReqEntry.valid := upRxReqPayload.valid
+  upRxReqEntry.bits := upRxReqPayload.bits.req
+  upRxReqPayload.ready := upRxReqEntry.ready
+
   val upRxEvtEntry = entryPipeline(
     io.UpRXEVT, paramL2.upRxEvtInputMode, "up_rxevt_entry_queue")
 
@@ -186,7 +221,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
     withReset(tshrResetBranches(i / resetTshrGroupSize)) {
-      Module(new L2TSHR(sliceNum, i))
+      Module(new L2TSHR(sliceNum, i, pfTrainEnable))
     }
   }
 
@@ -199,6 +234,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.consts.sliceNID := io.consts.sliceNID
     t.io.consts.nodeId := io.consts.nodeId
     t.io.consts.clientNID := io.consts.clientNID
+    t.io.consts.pfSrcID := io.consts.pfSrcID
   }
 
   val dnRxRspValid = if (paramL2.enableDnRxInputPipeline) {
@@ -256,6 +292,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.DnRXSNP := dnRxSnpEntry.bits
     t.io.UpRXEVB := EVB.bits
     t.io.UpRXREQ := upRxReqEntry.bits
+    t.io.UpRXREQTrain.foreach(_ := upRxReqPayload.bits.train.get)
 
     t.io.UpRXRSP.valid := upRxRspValid && getTSHRIdFromUpTxnID(upRxRspBits.TxnID) === t.tshrId.U
     t.io.UpRXRSP.bits := upRxRspBits
@@ -274,7 +311,65 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   assert(!upRxDatValid || (PopCount(tshrs.map(_.io.UpRXDAT.valid)) =/= 0.U), "UpRXDAT valid but no TSHR selected, flit lost")
   assert(!dnRxRspValid || (PopCount(tshrs.map(_.io.DnRXRSP.valid)) =/= 0.U), "DnRXRSP valid but no TSHR selected, flit lost")
   assert(!dnRxDatValid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
+
+  io.bopTrain := L2PrefetchTrainSelect.local(tshrs.map(_.io.bopTrain))
+  val rawBopTrains = PopCount(tshrs.map(_.io.bopTrain.valid))
+  val eligibleBopTrains = PopCount(tshrs.map(t => L2PrefetchTrainSelect.enabled(t.io.bopTrain)))
+  XSPerfAccumulate("bop_train_raw", rawBopTrains)
+  XSPerfAccumulate("bop_train_eligible", eligibleBopTrains)
+  XSPerfAccumulate("bop_train_disabled", rawBopTrains - eligibleBopTrains)
+  XSPerfAccumulate("bop_train_local_unselected", eligibleBopTrains - io.bopTrain.valid.asUInt)
+  XSPerfAccumulate("bop_train_slice_selected", io.bopTrain.valid)
+
+  if (pfTrainEnable) {
+    tshrs.zipWithIndex.foreach { case (t,i) =>
+      io.bopTrainRaw.get(i) := t.io.bopTrain.valid
+      io.trainSourceNID.get(i) := t.io.bopTrain.bits.sourceId.get >> paramCCHI.TxnID_Width
+    }
+  }
+  if (p(L2CDPObserveEnableKey)) {
+    val cdpQueue = Module(new L2CDPHalfQueue)
+    val cdpValids = tshrs.map(_.io.cdpData.valid)
+    cdpQueue.io.in.valid := cdpValids.reduce(_ || _)
+    cdpQueue.io.in.bits := PriorityMux(tshrs.map(t => t.io.cdpData.valid -> t.io.cdpData.bits))
+    io.cdpData <> cdpQueue.io.out
+    io.cdpHalfDrops := cdpQueue.io.dropped
+    val cdpCollisionDrops = RegInit(0.U(64.W))
+    val cdpLineCount = PopCount(cdpValids)
+    when(cdpLineCount > 1.U) { cdpCollisionDrops := cdpCollisionDrops + ((cdpLineCount - 1.U) << 1) }
+    io.cdpCollisionDrops := cdpCollisionDrops
+    tshrs.zipWithIndex.foreach { case (t, i) =>
+      io.cdpTrain(i) := t.io.cdpTrain
+      io.cdpEvict(i) := t.io.cdpEvict
+    }
+    // Count all eligible demand training, including ordinary CDP hits, before
+    // any lossy arbiter; simultaneous disabled events all count independently.
+    val trainDisabled = RegInit(0.U(64.W))
+    val disabledThisCycle = PopCount(tshrs.map(t => t.io.cdpTrain.valid &&
+      !t.io.cdpTrain.bits.trainEnable))
+    trainDisabled := trainDisabled + disabledThisCycle
+    io.trainDisabled := trainDisabled
+    XSPerfAccumulate("trainEnableZero", disabledThisCycle)
+  } else {
+    io.cdpData.valid := false.B
+    io.cdpData.bits := 0.U.asTypeOf(io.cdpData.bits)
+    io.cdpTrain := 0.U.asTypeOf(io.cdpTrain)
+    io.cdpEvict := 0.U.asTypeOf(io.cdpEvict)
+    io.cdpHalfDrops := 0.U
+    io.cdpCollisionDrops := 0.U
+    io.trainDisabled := 0.U
+  }
   // ----------------------------------------------------------------
+
+  // Per-slice BOP effectiveness. Sum EVERY TSHR event: OR would lose
+  // simultaneous completions. Each metric has one counting boundary only;
+  // REQ/TSHR/SNP provide pulses, and XSPerf accumulates only here. Nested
+  // eviction/snoop ownership follows the first actual valid -> I local write.
+  val bopPerf = Wire(Vec(L2BOPPerf.names.size, UInt(log2Ceil(paramL2.mshrSize + 1).W)))
+  L2BOPPerf.names.zipWithIndex.foreach { case (name, i) =>
+    bopPerf(i) := PopCount(tshrs.map(_.io.bopPerf(i)))
+    XSPerfAccumulate(s"bop_$name", bopPerf(i))
+  }
 
   // -- TSHR Allocation connections
   val tshrAlloc = withReset(resetBranch("tshr_alloc_reset")) {
@@ -291,6 +386,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXSNP <> dnRxSnpEntry
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
+  tshrAlloc.io.pfSrcID.foreach(_ := io.consts.pfSrcID)
 
   tshrs.foreach { case t =>
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
