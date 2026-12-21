@@ -52,14 +52,14 @@ object L2UpTXDAT {
     val tail = RegInit(0.U(n.W))
     val booked = RegInit(VecInit(Seq.fill(3)(0.U(n.W))))
     val reserved = booked.reduce(_ | _)
-    val direct = VecInit(tshrs.map(_.io.txdatDirect.get)).asUInt
+    val direct = VecInit(tshrs.map(_.io.UpTXDAT_direct.get)).asUInt
     val pairs = VecInit(tshrs.map(_.io.UpTXDAT_pair.get)).asUInt
     val first = out.fire && !tail.orR
     val ordinaryTaken = link.bookOrdinary || (first && !booked(2).orR)
     // Select ordinary lines while the final half is being scheduled. The
     // winner becomes visible in exactly the same cycle as its first beat.
     val prepare = VecInit(tshrs.map(_.io.UpTXDAT_prepare.get)).asUInt
-    val launch = VecInit(tshrs.map(_.io.txdatLaunch.get)).asUInt
+    val launch = VecInit(tshrs.map(_.io.UpTXDAT_launch.get)).asUInt
     val normalOH = RegInit(0.U(n.W))
     val queuedOH = RegInit(0.U(n.W))
     val nextNormal = choose(prepare & ~reserved, !normalOH.orR && (prepare & ~reserved).orR)
@@ -104,7 +104,7 @@ object L2UpTXDAT {
     val lowerSel = booked(2) | Mux(upperValid || dueValid, 0.U, normalOH)
     when (out.valid) { assert(PopCount(Cat(upperSel,lowerSel)) === 1.U) }
 
-    out.bits.Data := Mux1H(lowerSel, tshrs.map(_.io.txdatLower.get)) | Mux1H(upperSel, tshrs.map(_.io.txdatUpper.get))
+    out.bits.Data := Mux1H(lowerSel, tshrs.map(_.io.UpTXDAT_lower.get)) | Mux1H(upperSel, tshrs.map(_.io.UpTXDAT_upper.get))
 
     lanes.zipWithIndex.foreach { case (lane, i) => lane.ready := owner(i) && out.ready }
     when (out.fire) { tail := Mux(tail.orR, 0.U, owner) }

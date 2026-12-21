@@ -74,12 +74,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpTXDAT = Decoupled(new FlitDnDAT)            // DAT to L1
     // The paired selector reads both halves. Keep the original beat
     // semantics on the individual TSHR port, including in legacy mode.
-    val txdatLower = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
-    val txdatUpper = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
+    val UpTXDAT_lower   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
+    val UpTXDAT_upper   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
     val UpTXDAT_prepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
-    val txdatLaunch = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
-    val UpTXDAT_pair = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
-    val txdatDirect = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_launch  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_pair    = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_direct  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))    // RSP from HN
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))    // DAT from HN
@@ -715,12 +715,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   io.UpTXRSP <> UpTXRSP_arb.io.out
 
   io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
-  io.txdatLaunch.foreach(_ := false.B)
+  io.UpTXDAT_launch.foreach(_ := false.B)
   io.UpTXDAT_pair.foreach(_ := vPipeREQ.io.UpTXDAT_pair)
-  io.txdatDirect.foreach(_ := false.B)
+  io.UpTXDAT_direct.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
-  io.txdatLower.foreach(_ := tshr_buffer_0)
-  io.txdatUpper.foreach(_ := tshr_buffer_2)
+  io.UpTXDAT_lower.foreach(_ := tshr_buffer_0)
+  io.UpTXDAT_upper.foreach(_ := tshr_buffer_2)
   io.UpTXDAT.bits.Data := Mux(io.UpTXDAT.bits.DataID === 0.U, tshr_buffer_0, tshr_buffer_2)
 
   fastArb(Seq(vPipeSNP.io.DnTXRSP, vPipeREQ.io.DnTXRSP), io.DnTXRSP, Some("DnTXRSP"))
@@ -964,8 +964,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val txdat_ready = if (paramL2.hitFastPathDsRespFlow && paramL2.hitFastPathDsRespIssue) {
       txdat_granted && txdat_confirmed
     } else vPipeREQ.io.UpTXDAT_pair
-    io.txdatDirect.get := txdat_direct && txdat_ready
-    io.txdatLaunch.get := RegNext(txdat_grant, false.B)
+    io.UpTXDAT_direct.get := txdat_direct && txdat_ready
+    io.UpTXDAT_launch.get := RegNext(txdat_grant, false.B)
     when (txdat_direct) {
       assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
       assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
