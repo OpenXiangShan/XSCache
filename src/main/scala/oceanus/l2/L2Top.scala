@@ -1,4 +1,18 @@
+// Intent (audit-fix-1): reject disabled training before each lossy arbitration;
+// generate CDP observation/storage only when training observation is enabled.
 package oceanus.l2
+
+// Intent (3a): replace the optional VBOP stub with a reference-derived VBOP;
+// copy global event pulses into its four-entry drop-new queue. Retain the
+// legacy vbopStubEnable name as the generation switch for compatibility.
+
+// Intent (phase2): optional deterministic VBOP/CDP producers exercise VA/TLB,
+// source queues and recursive Meta depth. With neither generated, retain the
+// existing routing/timing. In stub mode isolate receiver fallback traffic so
+// receiver priority is independent of the provenance encoded in its TxnID.
+
+// Intent (1c-2): RR one CDP half-line globally into an observable empty sink;
+// expose parallel event vectors and integration counters without an algorithm.
 
 import chisel3._
 import chisel3.util._
@@ -15,6 +29,7 @@ import freechips.rocketchip.util.SeqToAugmentedSeq
 import oceanus.compactchi.CCHIOpcode._
 import oceanus.chi.intf.CHIRNFInterface
 import oceanus.chi.intf.CHIRNFRawInterface
+import xscache.coupledL2.{PrefetchCtrlFromCore, PrefetchRecv, L2TlbReq, L2TlbResp, PMPRespBundle}
 
 
 sealed trait L2UpstreamPortType
@@ -55,16 +70,90 @@ object L2UpstreamTable {
   ))
 }
 
+// Sibling of each Type-1 UpREQ, with the same valid/ready/fire. TL user.vaddr
+// is a block VA (VA[49:6]); user.reqSource is the 5-bit MemReqSource enum;
+// user.PrefetchKey is trainEnable (coupledL2 SinkA.scala:76-86). These fields
+// describe demand training, not the 4-bit directory prefetch-source encoding.
+class L2PrefetchTrainSideband extends Bundle {
+  val vaddrBlock = UInt(44.W)
+  val reqSource = UInt(5.W)
+  val trainEnable = Bool()
+}
+
+// The fork derives TLB widths from a negotiated TileLink edge. Oceanus has
+// CCHI instead: reuse the fork field definitions, overriding only their width
+// accessors (full VA50 and configured physical address width), without a TL node.
+class L2PrefetchTlbIO(implicit val p: Parameters) extends Bundle {
+  val req = Decoupled(new L2TlbReq {
+    override def fullVAddrBits: Int = 50
+  })
+  val req_kill = Output(Bool())
+  val resp = Flipped(Decoupled(new L2TlbResp {
+    override def fullAddressBits: Int = p(L2ParamsKey).physicalAddrWidth
+  }))
+  val pmp_resp = Flipped(new PMPRespBundle)
+}
+
+// Optional fork-compatible TLB/PMP and per-Type-1 training ports. Phase 1c-1
+// reserves tracked translation clients for the later VBOP/CDP integration.
 class L2Configuration(
   val nodeId: Int,
   val eSAM: Boolean,
   val slices: Seq[Int],
-  val upstream: L2UpstreamTable = L2UpstreamTable.defaults
+  val upstream: L2UpstreamTable = L2UpstreamTable.defaults,
+  // Static BOP generation switch. Other producers retain their own switches.
+  val bopEnable: Boolean = false,
+  // Issue switch, independent of bopEnable. Off keeps training and the queues
+  // but forces every queue output invalid, so nothing reaches a slice.
+  val prefetchIssueEnable: Boolean = true,
+  // SrcID stamped on an injected prefetch. It must sit in the upstream CCHI
+  // namespace and outside the upstream NID set: the test config uses nodeId=0,
+  // which collides with upstream NID 0, so the downstream CHI nodeId cannot be
+  // reused. 1 is the smallest value the 4-bit SrcID can hold that the default
+  // upstream table (0/4/5) leaves free.
+  val pfSrcID: Int = 1,
+  // Width of the upstream SrcID pfSrcID is stamped into. Passed explicitly
+  // because L2Configuration is not a Module and cannot see paramCCHI; the
+  // default matches CCHIParameters.UpstreamNodeID_Width.
+  srcIdWidth: Int = 4,
+  // Defaults are the production OceanusBOPParameters; tests opt in and may
+  // lower roundMax or delayQueueLatency without changing production geometry.
+  val bopParams: OceanusBOPParameters = OceanusBOPParameters(),
+  // Optional L1-to-L2 receiver and control ports. Keeping both absent by
+  // default preserves the existing BOP-only top-level interface.
+  val pfRecvEnable: Boolean = false,
+  val pfCtrlEnable: Boolean = false,
+  // CoupledL2 defaults: PBOP/BOP output buffering is 16 entries while L1
+  // receiver sources use 32.  These are source queues, so the values remain
+  // explicit configuration knobs for later VBOP/CDP integration.
+  val pfBopQueueEntries: Int = 16,
+  val pfRecvQueueEntries: Int = 32,
+  val pfTlbEnable: Boolean = false,
+  val pfTrainEnable: Boolean = false,
+  val vbopStubEnable: Boolean = false,
+  val cdpStubEnable: Boolean = false,
+  val vbopParams: OceanusVBOPParameters = OceanusVBOPParameters(),
+  val cdpParams: OceanusCDPParameters = OceanusCDPParameters()
 ) {
   def sliceNum = slices.size
+  // Training enables cache event observation even without an algorithm sink.
+  val cdpObserveEnable = pfTrainEnable || cdpStubEnable
+  val stubMode = vbopStubEnable || cdpStubEnable
+  require(!stubMode || (pfTlbEnable && pfTrainEnable), "VA stubs require TLB and training sideband")
+
+  require(pfSrcID >= 0 && pfSrcID < (1 << srcIdWidth),
+    s"pfSrcID=$pfSrcID is outside the $srcIdWidth-bit upstream SrcID range")
+  require(!upstream.entries.map(_.nid).contains(pfSrcID),
+    s"pfSrcID=$pfSrcID collides with an upstream NID: ${upstream.entries.map(_.nid).mkString(",")}")
+  require(pfBopQueueEntries > 1 && (pfBopQueueEntries & (pfBopQueueEntries - 1)) == 0)
+  require(pfRecvQueueEntries > 1 && (pfRecvQueueEntries & (pfRecvQueueEntries - 1)) == 0)
 }
 
 class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Module with HasL2Params {
+
+  // Intent (phase2): a test subclass may pause issue while real producers fill
+  // their queues; production uses only the existing static issue parameter.
+  def prefetchIssueAllowed: Bool = config.prefetchIssueEnable.B
 
   val t1NIDs = config.upstream.type1.map(_.nid)
   val t4NIDs = config.upstream.type4.map(_.nid)
@@ -72,6 +161,12 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   val io = IO(new Bundle {
     val t1p = Vec(t1NIDs.size, new CCHIInterfaceType1)
     val t4p = Vec(t4NIDs.size, new CCHIInterfaceType4)
+
+    val pfRecv = if (config.pfRecvEnable) Some(Input(new PrefetchRecv)) else None
+    val pfCtrl = if (config.pfCtrlEnable) Some(Input(new PrefetchCtrlFromCore)) else None
+
+    val pfTlb = if (config.pfTlbEnable) Some(new L2PrefetchTlbIO) else None
+    val pfTrain = if (config.pfTrainEnable) Some(Input(Vec(t1NIDs.size, new L2PrefetchTrainSideband))) else None
 
     val chi = new CHIRNFInterface
     val resetDft = if (paramL2.hasMbist) Some(Input(new DFTResetSignals)) else None
@@ -88,6 +183,17 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }
   }
 
+  // VBOP and CDP override the idle defaults for their respective TLB clients.
+  val pfTlbAdapter = if (config.pfTlbEnable) Some(Module(new L2PrefetchTlbAdapter)) else None
+  val pfTlbClients = pfTlbAdapter.map(_.io.clients)
+  pfTlbAdapter.foreach { adapter =>
+    io.pfTlb.get <> adapter.io.tlb
+    adapter.io.clients.foreach { client =>
+      client.req.valid := false.B
+      client.req.bits := 0.U
+      client.resp.ready := true.B
+    }
+  }
   // ----------------------------------------------------------------
 
   //
@@ -141,8 +247,391 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   //
   val slices = Seq.tabulate(config.sliceNum) { i =>
     withReset(managedReset) {
-      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId))
+      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId, config.pfTrainEnable)(
+        p.alterPartial { case L2CDPObserveEnableKey => config.cdpObserveEnable }))
     }
+  }
+
+  // Source controls gate issue. delay_latency drives both BOP delay queues;
+  // zero selects each algorithm's configured default (reference DelayQueue).
+  val pfMasterEnable = if (config.pfCtrlEnable) io.pfCtrl.get.l2_pf_master_en else true.B
+  val recvControlEnable = if (config.pfCtrlEnable) {
+    pfMasterEnable && io.pfCtrl.get.l2_pf_recv_en
+  } else true.B
+  val bopControlEnable = if (config.pfCtrlEnable) {
+    pfMasterEnable && io.pfCtrl.get.l2_pbop_en
+  } else true.B
+  // Intent (1c-1): expose master-qualified controls for future VBOP/CDP modules.
+  val vbopControlEnable = WireDefault(if (config.pfCtrlEnable) {
+    pfMasterEnable && io.pfCtrl.get.l2_vbop_en
+  } else true.B)
+  val cdpControlEnable = WireDefault(if (config.pfCtrlEnable) {
+    pfMasterEnable && io.pfCtrl.get.l2_cdp_en
+  } else true.B)
+  dontTouch(vbopControlEnable)
+  dontTouch(cdpControlEnable)
+
+  val cdpData = WireDefault(0.U.asTypeOf(Valid(new L2CDPHalf)))
+  val cdpDataSlice = WireDefault(0.U(log2Ceil(config.sliceNum).max(1).W))
+  if (config.cdpObserveEnable) {
+    val cdpDataArb = Module(new RRArbiter(new L2CDPHalf, config.sliceNum))
+    cdpDataArb.suggestName("cdpDataArb")
+    cdpDataArb.io.in.zip(slices).foreach { case (in, slice) => in <> slice.io.cdpData }
+    cdpData.valid := cdpDataArb.io.out.valid
+    cdpData.bits := cdpDataArb.io.out.bits
+    cdpDataArb.io.out.ready := true.B
+    cdpDataSlice := cdpDataArb.io.chosen
+  } else slices.foreach(_.io.cdpData.ready := true.B)
+  val cdpTrain = VecInit(slices.map(_.io.cdpTrain))
+  val cdpEvict = VecInit(slices.map(_.io.cdpEvict))
+  val vbopStub = if (config.vbopStubEnable) Some(Module(new OceanusVBOP(config.vbopParams))) else None
+  // C5: keep the public generation knob compatible, but construct the actual
+  // C1-C4 algorithm. Capture queues/RR remain at the 1c-2 boundary; no second
+  // half queue is inserted. All new event logic disappears when the knob is off.
+  val cdp = if (config.cdpStubEnable) Some(Module(new OceanusCDP(
+    config.cdpParams, config.sliceNum, withSend = true, capturedHalves = true))) else None
+  val cdpEvents = if (config.cdpStubEnable) Some(Module(new L2CDPCacheEvents(config.sliceNum * nMSHR))) else None
+  vbopStub.foreach { stub =>
+    stub.io.enable := vbopControlEnable
+    stub.io.tlb <> pfTlbClients.get(0)
+    stub.io.req.ready := true.B // downstream overwrite queues always accept
+  }
+  cdp.foreach { algorithm =>
+    val events = cdpEvents.get
+    events.io.enable := cdpControlEnable
+    events.io.train := VecInit(slices.flatMap(_.io.cdpTrain.toSeq))
+    events.io.evict := VecInit(slices.flatMap(_.io.cdpEvict.toSeq))
+    algorithm.io.enable := cdpControlEnable
+    algorithm.io.vpnTrain := events.io.vpn
+    algorithm.io.filterTrain := events.io.filter
+    algorithm.io.l2DetectTriggers := 0.U.asTypeOf(algorithm.io.l2DetectTriggers)
+    algorithm.io.capturedHalf.get.valid := cdpData.valid
+    algorithm.io.capturedHalf.get.bits.data := cdpData.bits.data
+    algorithm.io.capturedHalf.get.bits.pfDepth := cdpData.bits.pfDepth
+    algorithm.io.capturedHalf.get.bits.pfSource := cdpData.bits.pfSource
+    algorithm.io.capturedHalf.get.bits.isHit := cdpData.bits.isHit
+    algorithm.io.capturedHalf.get.bits.slice := cdpDataSlice
+    // Static degree3 does not consume dynamic sent/hit counters (C6 deferred).
+    algorithm.io.pfStat := 0.U.asTypeOf(algorithm.io.pfStat)
+    val client = pfTlbClients.get(1)
+    client.req.valid := algorithm.io.tlb.req.valid && cdpControlEnable
+    client.req.bits := algorithm.io.tlb.req.bits
+    algorithm.io.tlb.req.ready := client.req.ready && cdpControlEnable
+    algorithm.io.tlb.resp <> client.resp
+    algorithm.io.req.ready := cdpControlEnable
+  }
+  // Normalize once at the algorithm/source-queue boundary. The overwrite
+  // queues accept every enabled producer fire; per-slice routing is unchanged.
+  val cdpReq = cdp.map { algorithm =>
+    val r = Wire(Decoupled(new L2PrefetchAlgorithmRequest))
+    r.valid := algorithm.io.req.valid && cdpControlEnable
+    r.bits.paddr := algorithm.io.req.bits.paddr
+    r.bits.depth := algorithm.io.req.bits.pfDepth
+    r.ready := true.B
+    r
+  }
+  val cdpHalfDrops = VecInit(slices.map(_.io.cdpHalfDrops))
+  val cdpCollisionDrops = VecInit(slices.map(_.io.cdpCollisionDrops))
+  val trainEnableZeroCount = WireDefault(slices.map(_.io.trainDisabled).reduce(_ + _))
+  Seq(cdpData, cdpDataSlice, cdpTrain, cdpEvict, cdpHalfDrops,
+    cdpCollisionDrops, trainEnableZeroCount).foreach(x => if (config.cdpObserveEnable) dontTouch(x))
+  // dontTouch requires a signal even when the optional control port is absent.
+  val delayLatency = WireDefault(if (config.pfCtrlEnable) io.pfCtrl.get.l2_pf_delay_latency else 0.U(10.W))
+  dontTouch(delayLatency)
+  vbopStub.foreach(_.io.delayLatency := delayLatency)
+
+  val pfTxnWidth = (new FlitREQ).TxnID.getWidth
+  val pfSeqWidth = L2PrefetchTxnID.sequenceWidth(pfTxnWidth)
+  val pfSequence = RegInit(0.U((pfSeqWidth max 1).W))
+
+  // Recv is a one-cycle, fire-and-forget request. The request is offered to the
+  // slice directly first; only a request that the slice arbiter does not fire
+  // may enter its source queue, so one Recv flit cannot be injected twice.
+  val pfRecvReqs: Seq[DecoupledIO[FlitREQ]] = if (config.pfRecvEnable) {
+    val recvAddr = io.pfRecv.get.addr(47, 0)
+    val recvTarget = config.sliceNum match {
+      case 1 => map1(recvAddr)
+      case 2 => map2(recvAddr)
+      case 3 => map3(recvAddr)
+      case _ => map4(recvAddr)
+    }
+    val recvSource = L2PfSource.fromMemReqSource(io.pfRecv.get.pf_source)
+    val recvReq = WireInit(0.U.asTypeOf(new FlitREQ))
+    recvReq.Opcode := CCHIOpcode.StashShared.U
+    recvReq.Addr := recvAddr
+    recvReq.TgtID := recvTarget
+    recvReq.SrcID := config.pfSrcID.U
+    recvReq.TxnID := L2PrefetchTxnID.encode(recvSource, pfSequence, pfTxnWidth)
+    recvReq.ExpCompData := false.B
+    recvReq.Size := CCHISize.B64.U
+    recvReq.TagAlias := 0.U
+    val recvValid = io.pfRecv.get.addr_valid && io.pfRecv.get.pf_en && recvControlEnable
+    Seq.tabulate(config.sliceNum) { i =>
+      val req = Wire(Decoupled(new FlitREQ))
+      req.bits := recvReq
+      req.valid := recvValid && recvTarget === config.slices(i).U
+      req
+    }
+  } else Nil
+  val recvReqFire = pfRecvReqs.map(_.fire).reduceOption(_ || _).getOrElse(false.B)
+  // Producer-to-slice boundary, alongside the existing downstream-read counts.
+  // This corresponds to coupledL2 TopDownMonitor's l2prefetchSent boundary (slice admission).
+  for ((name, source) <- Seq("vbop" -> L2PfSource.BOP, "pbop" -> L2PfSource.PBOP,
+    "sms" -> L2PfSource.SMS, "stream" -> L2PfSource.Stream, "stride" -> L2PfSource.Stride,
+    "berti" -> L2PfSource.Berti, "cdp" -> L2PfSource.CDP, "tp" -> L2PfSource.TP, "nl" -> L2PfSource.NL)) {
+    val sent = slices.map { s =>
+      val req = s.io.UpRXREQ
+      req.fire && req.bits.SrcID === config.pfSrcID.U && L2PrefetchTxnID.decode(req.bits.TxnID) === source.U
+    }
+    XSPerfAccumulate(s"pfB_${name}_sent_to_slice", PopCount(sent))
+  }
+
+
+  val bop = Option.when(config.bopEnable)(Module(new OceanusBOP(config.bopParams)))
+  bop.foreach { learner =>
+    learner.io.delayLatency := delayLatency
+    learner.io.enable := bopControlEnable
+  }
+  val bopReqValid = bop.map(_.io.req.valid).getOrElse(false.B)
+  val bopReqBits = bop.map(_.io.req.bits).getOrElse(0.U(paramL2.physicalAddrWidth.W))
+  val bopTrainArb = Module(new L2PrefetchTrainArb(config.sliceNum, config.pfTrainEnable, buffered = true))
+  bopTrainArb.io.in.zip(slices).foreach { case (sink, source) =>
+    sink.valid := source.io.bopTrain.valid
+    sink.bits := source.io.bopTrain.bits
+  }
+  // Reference Prefetcher: train.ready is always true; each BOP owns an
+  // independent four-entry drop-new input FIFO. Cache events never replay.
+  val pbopTrainInput = bop.map { learner =>
+    val input = Module(new Queue(chiselTypeOf(bopTrainArb.io.out.bits), 4))
+    input.io.enq.valid := bopTrainArb.io.out.fire
+    input.io.enq.bits := bopTrainArb.io.out.bits
+    learner.io.train.valid := input.io.deq.valid
+    learner.io.train.bits := input.io.deq.bits.paddr
+    input.io.deq.ready := learner.io.train.ready
+    XSPerfAccumulate("pbop_train_raw", input.io.enq.valid)
+    XSPerfAccumulate("pbop_train_accept", input.io.enq.fire)
+    XSPerfAccumulate("pbop_train_drop", input.io.enq.valid && !input.io.enq.ready)
+    XSPerfReference("pbop_train_pending", input.io.count)
+    input
+  }
+  bopTrainArb.io.out.ready := true.B
+  vbopStub.foreach { stub =>
+    stub.io.train.valid := bopTrainArb.io.out.fire
+    stub.io.train.bits := bopTrainArb.io.out.bits
+  }
+
+  // R10 observation: the origin is the physical upstream SrcID, not reqSource
+  // or the provenance source of an old prefetched line. Evictions have their
+  // own bucket because their origin request no longer belongs to this event.
+  val trainAccounting = if (config.pfTrainEnable) Some(Module(new L2PrefetchTrainCounters(
+    config.upstream.entries.size + 1, 2 * config.sliceNum * nMSHR, delayedRows = Set(0, 1)))) else None
+  trainAccounting.foreach { counts =>
+    val origins = VecInit(slices.flatMap(_.io.trainSourceNID.get.toSeq))
+    val bopRaw = slices.flatMap(_.io.bopTrainRaw.get.toSeq)
+    val cdpRaw = slices.flatMap(_.io.cdpTrain.toSeq)
+    val evictRaw = slices.flatMap(_.io.cdpEvict.toSeq)
+    counts.io.total := 0.U.asTypeOf(counts.io.total)
+    counts.io.accepted := 0.U.asTypeOf(counts.io.accepted)
+    val selectedOrigin = bopTrainArb.io.out.bits.sourceId.get >> p(xscache.oceanus.compactchi.CCHIParametersKey).TxnID_Width
+    config.upstream.entries.zipWithIndex.foreach { case (entry,source) =>
+      val rawBop = PopCount(bopRaw.zipWithIndex.map { case (v,i) => v && origins(i) === entry.nid.U })
+      val rawCDP = PopCount(cdpRaw.zipWithIndex.map { case (t,i) => t.valid && origins(i) === entry.nid.U })
+      counts.io.total(0)(source) := rawBop
+      counts.io.total(1)(source) := rawBop
+      counts.io.total(2)(source) := rawCDP
+      counts.io.total(3)(source) := rawCDP
+      counts.io.accepted(0)(source) := pbopTrainInput.map(_.io.enq.fire).getOrElse(false.B) && selectedOrigin === entry.nid.U
+      vbopStub.foreach { learner =>
+        counts.io.accepted(1)(source) := learner.io.trainAccepted && selectedOrigin === entry.nid.U
+      }
+      // Snapshot original R10 registers; per-cycle deltas respect perf.clean.
+      for ((name, row) <- Seq("pbop" -> 0, "vbop" -> 1, "cdp_vpn" -> 2, "cdp_filter" -> 3)) {
+        val raw = counts.io.total(row)(source)
+        val accepted = counts.io.accepted(row)(source).asUInt
+        XSPerfAccumulate(s"r10_${name}_src${entry.nid}_raw", raw)
+        XSPerfAccumulate(s"r10_${name}_src${entry.nid}_accepted", accepted)
+        XSPerfAccumulate(s"r10_${name}_src${entry.nid}_gap", (raw.zext - accepted.zext).pad(64).asUInt)
+        XSPerfReference(s"r10_${name}_src${entry.nid}_raw_lifetime", counts.io.totals(row)(source))
+        XSPerfReference(s"r10_${name}_src${entry.nid}_accepted_lifetime", counts.io.accepts(row)(source))
+        XSPerfReference(s"r10_${name}_src${entry.nid}_dropped_lifetime", counts.io.drops(row)(source))
+      }
+      val localSelected = PopCount(slices.map(s => s.io.bopTrain.valid &&
+        (s.io.bopTrain.bits.sourceId.get >> p(xscache.oceanus.compactchi.CCHIParametersKey).TxnID_Width) === entry.nid.U))
+      val sliceAdmissions = PopCount(bopTrainArb.io.admitted.map(q => q.valid &&
+        (q.bits.sourceId.get >> p(xscache.oceanus.compactchi.CCHIParametersKey).TxnID_Width) === entry.nid.U))
+      val pending = PopCount(bopTrainArb.io.pending.map(q => q.valid &&
+        (q.bits.sourceId.get >> p(xscache.oceanus.compactchi.CCHIParametersKey).TxnID_Width) === entry.nid.U))
+      val broadcast = bopTrainArb.io.out.fire && selectedOrigin === entry.nid.U
+      XSPerfAccumulate(s"r10_bop_src${entry.nid}_disabled_or_local_drop", rawBop - localSelected)
+      XSPerfAccumulate(s"r10_bop_src${entry.nid}_slice_queue_drop", localSelected - sliceAdmissions)
+      XSPerfReference(s"r10_bop_src${entry.nid}_slice_pending", pending)
+      XSPerfReference(s"r10_bop_src${entry.nid}_slice_pending_after_cycle", (pending +& sliceAdmissions) - broadcast.asUInt)
+      for ((name, row) <- Seq("pbop" -> 0, "vbop" -> 1)) {
+        val inputDrop = broadcast && !counts.io.accepted(row)(source)
+        XSPerfAccumulate(s"r10_${name}_src${entry.nid}_input_drop", inputDrop)
+        XSPerfAccumulate(s"r10_${name}_src${entry.nid}_physical_drop",
+          rawBop - sliceAdmissions + inputDrop.asUInt)
+      }
+      cdp.foreach { learner =>
+        val events = cdpEvents.get
+        counts.io.accepted(2)(source) := learner.io.vpnTrainAccepted && origins(events.io.vpnChoice) === entry.nid.U
+        counts.io.accepted(3)(source) := learner.io.filterTrainAccepted &&
+          events.io.filterChoice < cdpRaw.size.U && origins(events.io.filterChoice) === entry.nid.U
+      }
+    }
+    val victimBucket = config.upstream.entries.size
+    counts.io.total(3)(victimBucket) := PopCount(evictRaw.map(_.valid))
+    XSPerfAccumulate("r10_cdp_filter_victim_raw", counts.io.total(3)(victimBucket))
+    XSPerfAccumulate("r10_cdp_filter_victim_accepted", counts.io.accepted(3)(victimBucket))
+    XSPerfAccumulate("r10_cdp_filter_victim_dropped", counts.io.total(3)(victimBucket) - counts.io.accepted(3)(victimBucket).asUInt)
+    XSPerfReference("r10_cdp_filter_victim_dropped_lifetime", counts.io.drops(3)(victimBucket))
+    cdp.foreach { learner =>
+      counts.io.accepted(3)(victimBucket) := learner.io.filterTrainAccepted &&
+        cdpEvents.get.io.filterChoice >= cdpRaw.size.U
+    }
+  }
+
+  // Internal Stash has no upstream completion; downstream IDs remain TSHR/slice IDs.
+  // Source order is the policy boundary: receiver encodings precede PBOP/BOP,
+  // and remaining slots leave room for VBOP/CDP. A later aging policy can
+  // replace this order without changing queue or slice wiring.
+  val pfSourceSlots = Seq(L2PfSource.SMS, L2PfSource.BOP, L2PfSource.PBOP,
+    L2PfSource.Stream, L2PfSource.Stride, L2PfSource.TP, L2PfSource.Berti,
+    L2PfSource.NL, L2PfSource.CDP)
+  val pfSourcePriority = Seq(L2PfSource.SMS, L2PfSource.Stream, L2PfSource.Stride,
+    L2PfSource.Berti, L2PfSource.BOP, L2PfSource.PBOP, L2PfSource.TP,
+    L2PfSource.NL, L2PfSource.CDP)
+  // Internal observation hook: one overwrite pulse per slice/source. It is
+  // intentionally not part of the CCHI-facing IO bundle.
+  val pfQueueOverwriteBySource = Wire(Vec(config.sliceNum, Vec(pfSourceSlots.size, Bool())))
+  pfQueueOverwriteBySource.foreach(_.foreach(_ := false.B))
+  def pfTarget(addr: UInt): UInt = config.sliceNum match {
+    case 1 => map1(addr)
+    case 2 => map2(addr)
+    case 3 => map3(addr)
+    case _ => map4(addr)
+  }
+  val pfQueues: Seq[DecoupledIO[FlitREQ]] = if (!config.bopEnable && !config.pfRecvEnable && !config.stubMode) {
+    bop.foreach(_.io.req.ready := true.B)
+    Nil
+  } else {
+    val prefetchTarget = config.sliceNum match {
+      case 1 => map1(bopReqBits)
+      case 2 => map2(bopReqBits)
+      case 3 => map3(bopReqBits)
+      case _ => map4(bopReqBits)
+    }
+    val queues = Seq.tabulate(config.sliceNum) { i =>
+      val sourceQueues = pfSourceSlots.zipWithIndex.map { case (source, sourceIdx) =>
+        val entries = if (source == L2PfSource.BOP || source == L2PfSource.PBOP)
+          config.pfBopQueueEntries else config.pfRecvQueueEntries
+        val queue = Module(new OverwriteQueue(new FlitREQ, entries = entries))
+        queue.suggestName(s"pfQueue_${i}_src${source}")
+        pfQueueOverwriteBySource(i)(sourceIdx) := queue.io.overwrite
+        val fromBop = (source == L2PfSource.PBOP).B && bopReqValid && prefetchTarget === config.slices(i).U &&
+          config.bopEnable.B && (if (config.stubMode) bopControlEnable else true.B)
+        val fromRecv = if (config.pfRecvEnable && !config.stubMode) {
+          // pfRecvReqs.ready is driven by the slice REQ arbiter below. A direct
+          // fire owns the flit; queue admission is the fallback route only.
+          pfRecvReqs(i).valid && !pfRecvReqs(i).ready &&
+            L2PfSource.fromMemReqSource(io.pfRecv.get.pf_source) === source.U
+        } else false.B
+        val stub = if (source == L2PfSource.BOP) vbopStub.map(_.io.req)
+          else if (source == L2PfSource.CDP) cdpReq else None
+        val fromStub = stub.map(r => r.valid && pfTarget(r.bits.paddr) === config.slices(i).U).getOrElse(false.B)
+        queue.io.enq.valid := fromBop || fromRecv || fromStub
+        val bopBits = WireInit(0.U.asTypeOf(new FlitREQ))
+        bopBits.Opcode := CCHIOpcode.StashShared.U
+        bopBits.Addr := bopReqBits
+        bopBits.TgtID := config.slices(i).U
+        bopBits.SrcID := config.pfSrcID.U
+        bopBits.TxnID := L2PrefetchTxnID.encode(
+          L2PfSource.PBOP.U(L2PfSource.Width.W), pfSequence, pfTxnWidth)
+        bopBits.ExpCompData := false.B
+        bopBits.Size := CCHISize.B64.U
+        bopBits.TagAlias := 0.U
+        val recvBits = if (config.pfRecvEnable) pfRecvReqs(i).bits else 0.U.asTypeOf(new FlitREQ)
+        val stubBits = WireInit(bopBits)
+        stub.foreach { r =>
+          stubBits.Addr := r.bits.paddr
+          stubBits.TxnID := L2PrefetchTxnID.encode(source.U(L2PfSource.Width.W), r.bits.depth, pfSequence, pfTxnWidth)
+        }
+        queue.io.enq.bits := Mux(fromStub, stubBits, Mux(fromBop, bopBits, recvBits))
+        (source, queue)
+      }
+      // Boundary history compares only lastIssuedAddr, not an outstanding CAM.
+      // Duplicates missed here are serialized by the slice's paddr hit check
+      // (L2TSHRAlloc.scala:207-212) and counted as redundant at REQ execution.
+      // This limited history costs efficiency, not correctness.
+      val lastIssuedValid = RegInit(false.B)
+      val lastIssuedAddr = Reg(UInt(paramL2.physicalAddrWidth.W))
+      def sourceEnabled(source: Int): Bool = if (!config.stubMode) true.B else source match {
+        case L2PfSource.BOP => vbopControlEnable
+        case L2PfSource.PBOP => bopControlEnable
+        case L2PfSource.CDP => cdpControlEnable
+        case _ => recvControlEnable
+      }
+      val candidates = pfSourcePriority.map { source =>
+        val q = sourceQueues.find(_._1 == source).get._2
+        q.io.deq.valid && sourceEnabled(source) && !(lastIssuedValid && q.io.deq.bits.Addr === lastIssuedAddr)
+      }
+      val chosen = PriorityEncoderOH(VecInit(candidates).asUInt)
+      val issued = Wire(Decoupled(new FlitREQ))
+      issued.valid := candidates.reduce(_ || _) && prefetchIssueAllowed &&
+        (if (config.stubMode) true.B else if (config.bopEnable) bopControlEnable else recvControlEnable)
+      issued.bits := Mux1H(pfSourcePriority.zip(chosen.asBools).map { case (source, hit) =>
+        hit -> sourceQueues.find(_._1 == source).get._2.io.deq.bits
+      })
+      val chosenFire = issued.valid && issued.ready
+      sourceQueues.foreach { case (source, queue) =>
+        val idx = pfSourcePriority.indexOf(source)
+        val isChosen = if (idx >= 0) chosen.asBools(idx) else false.B
+        val stale = queue.io.deq.valid && lastIssuedValid && queue.io.deq.bits.Addr === lastIssuedAddr
+        val sameAsChosen = queue.io.deq.valid && chosenFire && issued.bits.Addr === queue.io.deq.bits.Addr && !isChosen
+        // A static issue-off configuration drains for backward-compatible
+        // training-only runs; a runtime control gate holds entries so queue
+        // overflow remains observable per source.
+        queue.io.deq.ready := !config.prefetchIssueEnable.B || stale ||
+          (isChosen && chosenFire) || sameAsChosen
+      }
+      when (chosenFire) {
+        lastIssuedValid := true.B
+        lastIssuedAddr := issued.bits.Addr
+      }
+      issued
+    }
+    when(bopReqValid) {
+      assert(PopCount(VecInit(config.slices.map(nid => prefetchTarget === nid.U))) === 1.U,
+        "BOP request must demux to exactly one prefetch queue")
+    }
+    // Ready is the selected source queue's enqueue ready, not dequeue ready:
+    // dequeue backpressure must not reject training. OverwriteQueue itself is
+    // always ready, so this remains a source-local admission boundary.
+    bop.foreach(_.io.req.ready := true.B)
+    queues
+  }
+
+  // Receiver fallback remains a separate producer in stub mode: its pfSource
+  // describes origin, and must not lower its arbitration priority to CDP's.
+  val recvFallback = if (config.stubMode && config.pfRecvEnable) {
+    Seq.tabulate(config.sliceNum) { i =>
+      val q = Module(new OverwriteQueue(new FlitREQ, config.pfRecvQueueEntries))
+      q.suggestName(s"recvFallback_$i")
+      q.io.enq.valid := pfRecvReqs(i).valid && !pfRecvReqs(i).ready
+      q.io.enq.bits := pfRecvReqs(i).bits
+      q
+    }
+  } else Nil
+
+  when (bop.map(_.io.req.fire).getOrElse(false.B) || recvReqFire || vbopStub.map(_.io.req.fire).getOrElse(false.B) ||
+    cdp.map(_.io.req.fire).getOrElse(false.B)) {
+    pfSequence := pfSequence + 1.U
+  }
+
+  bop.foreach { learner =>
+    XSPerfAccumulate("oceanus_bop_cross_page_drop", learner.io.crossPageDrop)
+    XSPerfAccumulate("oceanus_bop_disabled_drop", learner.io.disabledDrop)
+    XSPerfAccumulate("oceanus_bop_delay_queue_full_drop", learner.io.delayQueueFullDrop)
   }
 
   slices.zipWithIndex.foreach { case (slice, i) =>
@@ -152,6 +641,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     // Snoops target the first listed Type-1 port: multiple Type-1 ports are
     // sources of the same single coherent client (see L2UpstreamTable).
     slice.io.consts.clientNID := t1NIDs.head.U
+    slice.io.consts.pfSrcID := config.pfSrcID.U
   }
 
   // - Upstream RXEVT routing
@@ -170,7 +660,8 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     fastArb(preArb_UpEVTs(i), slice.io.UpRXEVT, Some(s"UpRXEVT_$i"))
   }}
 
-  // - Upstream RXREQ routing (Including local loop-back)
+  // - Upstream RXREQ routing. Local loop-back goes through the EVB channel,
+  // not this arbiter. External demand wins; among prefetch sources Recv wins BOP.
   val postSAM_UpREQs = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
   val preArb_UpREQs = Wire(Vec(config.sliceNum, Vec(postSAM_UpREQs.size, Decoupled(new FlitREQ))))
 
@@ -185,7 +676,33 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }}
     val slice_io_UpRXREQ_remote = Wire(Decoupled(new FlitREQ))
     fastArb(preArb_UpREQs(i), slice_io_UpRXREQ_remote, Some(s"UpRXREQ_remote_$i"))
-    arb(Seq(slice_io_UpRXREQ_remote), slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    // Recv is input 1 and therefore wins over queued sources when the slice
+    // accepts it. Its ready signal also selects the mutually exclusive queue
+    // fallback in the source-queue logic above.
+    val fallback = recvFallback.lift(i).map { q =>
+      val out = Wire(Decoupled(new FlitREQ))
+      out.bits := q.io.deq.bits
+      out.valid := q.io.deq.valid && recvControlEnable && prefetchIssueAllowed
+      q.io.deq.ready := out.ready && recvControlEnable && prefetchIssueAllowed
+      out
+    }.toSeq
+    val reqInputs = slice_io_UpRXREQ_remote +: (pfRecvReqs.lift(i).toSeq ++ fallback ++ pfQueues.lift(i).toSeq)
+    arb(reqInputs, slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    slice.io.UpRXREQTrain.foreach { context =>
+      // fire includes both routing arbiters and the allocator acceptance.
+      // Internal Recv/BOP and Type-4 inputs have no training VA/context.
+      val candidates = io.pfTrain.get.zipWithIndex.map { case (train, j) =>
+        val compact = Wire(new L2PrefetchTrainContext)
+        compact.vpn := train.vaddrBlock(43, 6)
+        compact.reqSource := train.reqSource
+        compact.trainEnable := train.trainEnable
+        preArb_UpREQs(i)(j).fire -> compact
+      }
+      // A one-input Mux1H may collapse to its payload; explicitly zero the
+      // entire context when no Type-1 request fires (including internal hints).
+      context := Mux(candidates.map(_._1).reduce(_ || _), Mux1H(candidates),
+        0.U.asTypeOf(context))
+    }
   }}
 
   // - Upstream RXRSP routing
@@ -259,6 +776,10 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     postSAM_DnSNPs.zipWithIndex.foreach { case (postSAM_DnSNP, j) => {
       preArb_DnSNPs(i)(j).bits := postSAM_DnSNP.bits
       preArb_DnSNPs(i)(j).valid := postSAM_DnSNP.valid && postSAM_DnSNP.bits.TgtID === port._2.U
+      when(postSAM_DnSNP.valid) {
+        assert(postSAM_DnSNP.bits.TgtID =/= config.pfSrcID.U,
+          "slice snoop TgtID must not be the prefetch SrcID")
+      }
     }}
     fastArb(preArb_DnSNPs(i), port._1, Some(s"DnSNP_$i"))
   }}
@@ -277,6 +798,10 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     postSAM_DnRSPs.zipWithIndex.foreach { case (postSAM_DnRSP, j) => {
       preArb_DnRSPs(i)(j).bits := postSAM_DnRSP.bits
       preArb_DnRSPs(i)(j).valid := postSAM_DnRSP.valid && postSAM_DnRSP.bits.TgtID === port._2.U
+      when(postSAM_DnRSP.valid) {
+        assert(postSAM_DnRSP.bits.TgtID =/= config.pfSrcID.U,
+          "slice response TgtID must not be the prefetch SrcID")
+      }
     }}
     fastArb(preArb_DnRSPs(i), port._1, Some(s"DnRSP_$i"))
   }}
@@ -305,6 +830,10 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     postSAM_DnDATs.zipWithIndex.foreach { case (postSAM_DnDAT, j) => {
       preArb_DnDATs(i)(j).bits := postSAM_DnDAT.bits
       preArb_DnDATs(i)(j).valid := postSAM_DnDAT.valid && postSAM_DnDAT.bits.TgtID === port._2.U
+      when(postSAM_DnDAT.valid) {
+        assert(postSAM_DnDAT.bits.TgtID =/= config.pfSrcID.U,
+          "slice data TgtID must not be the prefetch SrcID")
+      }
     }}
     fastArb(preArb_DnDATs(i), port._1, Some(s"DnDAT_$i"))
   }}
