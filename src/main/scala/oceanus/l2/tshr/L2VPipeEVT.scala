@@ -234,6 +234,7 @@ class L2VPipeEVT(
   metaMask.state := false.B
   metaMask.dirty := false.B
   metaMask.alias := false.B
+  metaMask.pfSource := false.B
   metaMask.clients.foreach(_ := false.B)
   metaMask.prefetch := evtRelease
   newMeta.prefetch := false.B
