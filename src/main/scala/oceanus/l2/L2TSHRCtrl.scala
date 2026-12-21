@@ -332,7 +332,20 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
   withReset(resetBranch("up_txdat_reset")) {
     if (paramL2.enablePairedUpTXDAT) {
-      L2UpTXDAT.local(tshrs, io.UpTXDAT, io.UpTXDAT_schedule.get)
+      val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
+      upTXDATLocal.io.tshr.zip(tshrs).foreach { case (lane, tshr) =>
+        lane.valid   := tshr.io.UpTXDAT.valid
+        lane.header  := tshr.io.UpTXDAT.bits
+        lane.lower   := tshr.io.UpTXDAT_lower.get
+        lane.upper   := tshr.io.UpTXDAT_upper.get
+        lane.prepare := tshr.io.UpTXDAT_prepare.get
+        lane.pair    := tshr.io.UpTXDAT_pair.get
+        lane.launch  := tshr.io.UpTXDAT_launch.get
+        lane.direct  := tshr.io.UpTXDAT_direct.get
+        tshr.io.UpTXDAT.ready := lane.ready
+      }
+      io.UpTXDAT <> upTXDATLocal.io.UpTXDAT
+      io.UpTXDAT_schedule.get <> upTXDATLocal.io.schedule
     } else {
       fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
     }

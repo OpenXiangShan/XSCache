@@ -298,7 +298,17 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   if (paramL2.enablePairedUpTXDAT) {
     withReset(managedReset) {
-      L2UpTXDAT.global(slices, port_DnDATs, io.l1Hint.toSeq, paramL2.enableL1Hint)
+      // Type-1 destinations lead the port table and are the only hint sinks.
+      val upTXDATGlobal = Module(new L2UpTXDATGlobal(
+        slices.size, port_DnDATs.map(_._2), t1NIDs.size, paramL2.enableL1Hint))
+      slices.zipWithIndex.foreach { case (slice, i) =>
+        upTXDATGlobal.io.slice(i) <> slice.io.UpTXDAT
+        upTXDATGlobal.io.schedule(i) <> slice.io.UpTXDAT_schedule.get
+      }
+      port_DnDATs.zipWithIndex.foreach { case ((port, _), i) =>
+        port <> upTXDATGlobal.io.port(i)
+      }
+      io.l1Hint := upTXDATGlobal.io.l1Hint
     }
   } else {
     io.l1Hint := 0.U.asTypeOf(io.l1Hint)
