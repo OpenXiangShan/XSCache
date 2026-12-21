@@ -119,7 +119,7 @@ object L2UpTXDAT {
   def global(slices: Seq[L2TSHRCtrl], ports: Seq[(DecoupledIO[FlitDnDAT], Int)],
              hints: Seq[ValidIO[L2L1Hint]], precise: Boolean): Unit = {
     val n = slices.size
-    val links = slices.map(_.io.txdatSchedule.get)
+    val links = slices.map(_.io.UpTXDAT_schedule.get)
     val inputs = slices.map(_.io.UpTXDAT)
     val booking = Wire(Vec(ports.size, UInt(n.W)))
     val sending = Wire(Vec(ports.size, UInt(n.W)))
