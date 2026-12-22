@@ -52,7 +52,9 @@ case class OpenLLCParam
   sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
 
   // Prefer clean victims in the self directory.
-  cleanFirst: Boolean = false
+  cleanFirst: Boolean = false,
+  enableCapacity: Boolean = false,
+  enableBandwidth: Boolean = false
 ) {
   require(!cleanFirst || replacement == "plru", "Clean-first replacement requires PLRU")
 
