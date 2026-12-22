@@ -20,6 +20,10 @@ package xscache.common
 import chisel3._
 import freechips.rocketchip.util.{BundleField, ControlKey}
 
+case object SsqosidKey extends ControlKey[UInt]("ssqosid")
+
+case class SsqosidField() extends BundleField[UInt](SsqosidKey, Output(UInt(10.W)), _ := 0.U)
+
 case object PrefetchKey extends ControlKey[Bool](name = "needHint")
 
 case class PrefetchField() extends BundleField[Bool](PrefetchKey, Output(Bool()), _ := false.B)
