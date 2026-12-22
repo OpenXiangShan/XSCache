@@ -22,8 +22,9 @@ import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.CHIDAT
 
-class TXDAT (implicit p: Parameters) extends LLCModule {
+class TXDAT(downstream: Boolean = false)(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
+    val origin = Option.when(downstream && cacheParams.enableBandwidth)(Output(new BandwidthOrigin))
     val dat = DecoupledIO(new CHIDAT())
     val task = Flipped(DecoupledIO(new TaskWithData()))
 
@@ -31,6 +32,10 @@ class TXDAT (implicit p: Parameters) extends LLCModule {
 
   val beatValids = RegInit(VecInit(Seq.fill(beatSize)(false.B)))
   val buffer = RegEnable(io.task.bits, 0.U.asTypeOf(new TaskWithData()), io.task.fire)
+  io.origin.foreach { origin =>
+    origin.txnID := buffer.task.reqID
+    origin.ssqosid := buffer.task.ssqosid
+  }
   val bufferValid = Cat(beatValids).orR
   val beat_id = PriorityEncoder(beatValids)
   val last_beat = if(beatSize == 1) beatValids.toSeq.last else

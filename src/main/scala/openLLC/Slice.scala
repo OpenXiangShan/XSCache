@@ -52,7 +52,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
 
   /* DownStream CHI-related modules */
   val txreqDown = Module(new TXREQ())
-  val txdatDown = Module(new TXDAT())
+  val txdatDown = Module(new TXDAT(downstream = true))
 
   val rxrspDown = Module(new RXRSP())
   val rxdatDown = Module(new RXDAT())
