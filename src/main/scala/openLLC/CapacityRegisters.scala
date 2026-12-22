@@ -72,8 +72,59 @@ object CapacityRegisters {
         .otherwise { blockMask := masks(rcid) }
     }
 
+    val monitor = Wire(Valid(UInt(32.W)))
+    val monOp = monitor.bits(4, 0)
+    val mcid = monitor.bits(13, 8)
+    val event = monitor.bits(27, 20)
+    val occupancy = 1.U
+    val access = 128.U
+    val miss = 129.U
+    val eviction = 130.U
+    val supported = Seq(0.U, occupancy, access, miss, eviction).map(_ === event).reduce(_ || _)
+    val monStatus = MuxCase(1.U, Seq(
+      (monOp =/= 1.U && monOp =/= 2.U && monOp =/= 24.U) -> 2.U,
+      monitor.bits(19, 14).orR -> 3.U,
+      (monOp === 1.U && !supported) -> 4.U
+    ))
+    val execute = monitor.valid && monStatus === 1.U
+    val events = RegInit(VecInit(Seq.fill(64)(0.U(8.W))))
+    val counters = RegInit(VecInit(Seq.fill(64)(0.U(63.W))))
+    val snapshot = RegInit(0.U(64.W))
+    when(execute && monOp === 2.U) { snapshot := counters(mcid) }
+    when(execute && monOp === 24.U) { snapshot := resident(mcid) }
+
+    for (id <- 0 until 64) {
+      val added = PopCount(installs.map(port => port.valid && port.bits === id.U))
+      val removed = removals.map { case (port, _) => port.valid && port.bits === id.U }
+      val lost = PopCount(removed)
+      val evicted = removals.zip(removed).map { case ((_, eviction), active) => active && eviction }
+      val hits = accesses.map { case (valid, mcid, _) => valid && mcid === id.U }
+      val misses = accesses.zip(hits).map { case ((_, _, miss), active) => active && miss }
+      val count = counters(id)
+      val selected = events(id)
+      val increment = Mux1H(Seq(
+        (selected === access) -> PopCount(hits),
+        (selected === miss) -> PopCount(misses),
+        (selected === eviction) -> PopCount(evicted)
+      ))
+      when(execute && monOp === 1.U && mcid === id.U) {
+        events(id) := event
+        when(event.orR) { count := 0.U }
+      }.elsewhen(selected === occupancy) {
+        when(added > lost) { count := count + (added - lost) }
+        when(lost > added) {
+          val delta = lost - added
+          count := Mux(count >= delta, count - delta, 0.U)
+        }
+      }.elsewhen(increment.orR) {
+        count := count + increment
+      }
+    }
+
     node.regmap(
       0x00 -> Seq(RegField.r(64, ((nWays << 8) | 0x10).U(64.W))),
+      0x08 -> control(monitor, monStatus, 0x0fffff1f),
+      0x10 -> Seq(RegField.r(64, snapshot)),
       0x18 -> control(alloc, allocStatus, 0x000fff1f),
       0x20 -> Seq(writable(blockMask, maskWrite), RegField.r(32, 0.U(32.W))),
       0x28 -> Seq(RegField.r(64, 0.U(64.W))),
