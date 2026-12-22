@@ -36,6 +36,8 @@ trait HasClientInfo { this: HasOpenLLCParameters =>
 }
 
 class SelfMetaEntry(implicit p: Parameters) extends Bundle {
+  val owner = Option.when(p(OpenLLCParamKey).enableCapacity || p(OpenLLCParamKey).enableBandwidth)(UInt(6.W))
+  val ownerRcid = Option.when(p(OpenLLCParamKey).enableBandwidth)(UInt(4.W))
   val valid = Bool()
   val dirty = Bool()
   val stash = Bool()
@@ -48,6 +50,8 @@ object SelfMetaEntry {
   }
   def apply(valid: Bool, dirty: Bool, stash: Bool = false.B)(implicit p: Parameters) = {
     val entry = Wire(new SelfMetaEntry)
+    entry.owner.foreach(_ := 0.U)
+    entry.ownerRcid.foreach(_ := 0.U)
     entry.valid := valid
     entry.dirty := dirty
     entry.stash := stash
@@ -56,6 +60,7 @@ object SelfMetaEntry {
 }
 
 class ClientMetaEntry(implicit p: Parameters) extends Bundle {
+  val ssqosid = Option.when(p(OpenLLCParamKey).enableCapacity || p(OpenLLCParamKey).enableBandwidth)(UInt(10.W))
   val valid = Bool()
 }
 
@@ -66,6 +71,7 @@ object ClientMetaEntry {
   }
   def apply(valid: Bool)(implicit p: Parameters) = {
     val entry = Wire(new ClientMetaEntry)
+    entry.ssqosid.foreach(_ := 0.U)
     entry.valid := valid
     entry
   }

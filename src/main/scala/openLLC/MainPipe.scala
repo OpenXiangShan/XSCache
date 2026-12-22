@@ -166,6 +166,10 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   // Final meta to be written
   val new_self_meta_s3 = WireInit(self_meta_s3)
   when(refill_task_s3) {
+    when(!self_hit_s3) {
+      new_self_meta_s3.owner.foreach(_ := req_s3.mcid)
+      new_self_meta_s3.ownerRcid.foreach(_ := req_s3.rcid)
+    }
     new_self_meta_s3.valid := true.B
     new_self_meta_s3.dirty := passDirty_s3 || self_hit_s3 && selfDirty_s3
     new_self_meta_s3.stash := opcode_s3 === StashOnceShared
@@ -185,6 +189,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   new_clients_meta_s3.zipWithIndex.foreach { case (meta, i) =>
     when(srcID_s3 === i.U) {
       meta.valid := !(releaseReq_s3 || invalidReq_s3)
+      when(!originalRN_hit_s3) {
+        meta.ssqosid.foreach(_ := req_s3.ssqosid)
+      }
     }.otherwise {
       when(exclusiveReq_s3 || invalidReq_s3) {
         meta.valid := false.B
