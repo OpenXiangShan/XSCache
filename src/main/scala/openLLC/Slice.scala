@@ -28,6 +28,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val wayMasks = Input(Vec(16, UInt(cacheParams.ways.W)))
     val events = Output(new ResidencyEvents)
+    val schedule = Option.when(cacheParams.enableBandwidth)(new MemorySchedule)
     val in = Flipped(new DecoupledPortIO)
     val out = new DecoupledNoSnpPortIO
     val snpMask = Output(Vec(numRNs, Bool()))
@@ -86,6 +87,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   txrspUp.io.task <> responseUnit.io.txrsp
   txdatUp.io.task <> responseUnit.io.txdat
   txreqDown.io.task <> memUnit.io.txreq
+  io.schedule.foreach(_ <> memUnit.io.schedule.get)
   txdatDown.io.task <> memUnit.io.txdat
 
   reqBuf.io.in <> rxreqUp.io.task

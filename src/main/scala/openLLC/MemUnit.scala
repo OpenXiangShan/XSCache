@@ -78,6 +78,8 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
     /* generate requests sent to the Slave Node. */
     val txreq = DecoupledIO(new Task())
+    val schedule = Option.when(cacheParams.enableBandwidth)(new MemorySchedule)
+    val urgentIssue = Output(Bool())
     val txdat = DecoupledIO(new TaskWithData())
 
     /* bypass rdata when RAW conflict occurs */
@@ -102,7 +104,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Data Structure */
   val buffer   = RegInit(VecInit(Seq.fill(mshrs.memory)(0.U.asTypeOf(new MemEntry()))))
-  val txreqArb = Module(new FastArbiter(new Task(), mshrs.memory))
+  val heldUrgent = WireDefault(false.B)
   val txdatArb = Module(new FastArbiter(new TaskWithData(), mshrs.memory))
 
   /* Bypass Read */
@@ -118,7 +120,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val conflictMask_s4 = entries.map(e => e.valid && alloc_s4.valid && conflict(alloc_s4.bits.task, e.task))
   val conflictIdx_ur = PriorityEncoder(conflictMask_ur)
   val conflictIdx_s4 = PriorityEncoder(conflictMask_s4)
-  val bypass_ur = urgentRead.valid && Cat(conflictMask_ur).orR
+  val bypass_ur = urgentRead.valid && !heldUrgent && Cat(conflictMask_ur).orR
   val bypass_s4 = alloc_s4.valid && Cat(conflictMask_s4).orR
   val fakeRsp = RegInit(VecInit(Seq.fill(beatSize)(0.U.asTypeOf(new RespWithData()))))
 
@@ -138,7 +140,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     bypassData(i).bits := fakeRsp(i)
   }
 
-  urgentRead.ready := txreq.ready && !bypass_ur || bypass_ur && !bypass_s4
+  urgentRead.ready := io.urgentIssue && txreq.ready || bypass_ur && !bypass_s4
 
   /* Alloc */
   val freeVec_s6   = VecInit(buffer.map(!_.valid))
@@ -178,24 +180,81 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   assert(!(full_s6 && alloc_s6.valid || full_s4 && alloc_s4.valid && !bypass_s4) , "MemBuf overflow")
 
   /* Issue */
-  txreqArb.io.in.zip(buffer).foreach { case (in, e) =>
-    in.valid := e.valid && e.state.w_datRsp && !e.state.s_issueReq
-    in.bits := e.task
-  }
-  txreqArb.io.out.ready := true.B
+  val selected = Wire(UInt(log2Ceil(mshrs.memory).max(1).W))
+  val pending = buffer.map(entry => entry.valid && entry.state.w_datRsp && !entry.state.s_issueReq)
+  def waitingForRead(task: Task): Bool = io.respInfo.map { response =>
+    val info = response.bits
+    response.valid && !info.w_compdata && info.w_snpRsp &&
+      (info.opcode === ReadUnique || info.opcode === ReadNotSharedDirty) && info.reqID === task.reqID
+  }.reduce(_ || _)
 
-  // This blocking mechanism might be triggered when a request needs to read memory and snoop other cache blocks
-  // due to an SF capacity conflict. In this case, when the snooped block is refilled, it may result a writeback
-  // if a dirty block is evicted. This can result in two memory access requests with the same TxnID. Therefore, 
-  // it is necessary to control the issuance of write request, ensuring that the write request is sent only after
-  // the read request has received a response.
-  val blockByResp = Cat(
-    io.respInfo.map(e => e.valid && !e.bits.w_compdata && e.bits.w_snpRsp &&
-    (e.bits.opcode === ReadUnique || e.bits.opcode === ReadNotSharedDirty) &&
-    e.bits.reqID === txreqArb.io.out.bits.reqID && txreqArb.io.out.bits.chiOpcode === WriteNoSnpFull)
-  ).orR
-  txreq.valid := txreqArb.io.out.valid && !blockByResp || urgentRead.valid && !bypass_ur
-  txreq.bits := Mux(urgentRead.valid && !bypass_ur, urgentRead.bits, txreqArb.io.out.bits)
+  if (cacheParams.enableBandwidth) {
+    val port = io.schedule.get
+    val grant = port.grant.bits
+    val stalled = RegNext(txreq.valid && !txreq.ready, false.B)
+    val slots = buffer.indices
+    val older = RegInit(VecInit(Seq.fill(mshrs.memory)(0.U(mshrs.memory.W))))
+    val insertWrite = Mux(canAlloc_s6, VecInit(idOH_s6).asUInt, 0.U)
+    val insertEarly = Mux(canAlloc_s4, idOH_s4, 0.U)
+    val occupied = VecInit(buffer.map(_.valid)).asUInt
+    slots.foreach { index =>
+      when(insertWrite(index)) {
+        older(index) := occupied
+      }.elsewhen(insertEarly(index)) {
+        older(index) := occupied | insertWrite
+      }.otherwise {
+        older(index) := older(index) & occupied
+      }
+    }
+    def oldest(mask: UInt): UInt = VecInit(slots.map(index =>
+      mask(index) && !(older(index) & mask).orR)).asUInt
+
+    val reads = VecInit(slots.map { index =>
+      pending(index) && buffer(index).task.chiOpcode === ReadNoSnp &&
+        !(txreq.fire && grant.ordinary && selected === index.U)
+    }).asUInt
+    val nominations = RegInit(VecInit(Seq.fill(16)(0.U(mshrs.memory.W))))
+    nominations.indices.foreach { rcid =>
+      val matching = VecInit(buffer.map(_.task.rcid === rcid.U)).asUInt
+      nominations(rcid) := oldest(reads & matching)
+    }
+    port.reads := VecInit(nominations.map(_.orR)).asUInt
+    val writes = VecInit(slots.map { index =>
+      val task = buffer(index).task
+      pending(index) && task.chiOpcode === WriteNoSnpFull && !waitingForRead(task)
+    }).asUInt
+    port.write := writes.orR
+    port.urgent := urgentRead.valid && !bypass_ur
+    val picked = OHToUInt(Mux(grant.ordinary, nominations(grant.rcid), oldest(writes)))
+    val task = Mux(grant.urgent, urgentRead.bits, buffer(picked).task)
+    selected := Mux(stalled, RegEnable(picked, !stalled), picked)
+    txreq.valid := port.grant.valid
+    txreq.bits := Mux(stalled, RegEnable(task, !stalled), task)
+    io.urgentIssue := txreq.valid && grant.urgent
+    heldUrgent := stalled && RegNext(io.urgentIssue, false.B)
+    when(txreq.valid && !grant.urgent) {
+      assert(VecInit(pending)(selected))
+      assert(txreq.bits.asUInt === buffer(selected).task.asUInt)
+      assert(Mux(grant.ordinary, txreq.bits.chiOpcode === ReadNoSnp && txreq.bits.rcid === grant.rcid,
+        writes(selected)))
+    }
+    when(io.urgentIssue) {
+      assert(port.urgent && urgentRead.bits.reqID === txreq.bits.reqID)
+    }
+  } else {
+    val arb = Module(new FastArbiter(new Task(), mshrs.memory))
+    arb.io.in.zipWithIndex.foreach { case (in, index) =>
+      in.valid := pending(index)
+      in.bits := buffer(index).task
+    }
+    arb.io.out.ready := true.B
+    val blocked = arb.io.out.bits.chiOpcode === WriteNoSnpFull && waitingForRead(arb.io.out.bits)
+    io.urgentIssue := urgentRead.valid && !bypass_ur
+    urgentRead.ready := txreq.ready && !bypass_ur || bypass_ur && !bypass_s4
+    txreq.valid := arb.io.out.valid && !blocked || io.urgentIssue
+    txreq.bits := Mux(io.urgentIssue, urgentRead.bits, arb.io.out.bits)
+    selected := arb.io.chosen
+  }
 
   txdatArb.io.in.zip(buffer).foreach { case (in, e) =>
     in.valid := e.valid && e.state.w_datRsp && e.task.chiOpcode === WriteNoSnpFull &&
@@ -209,8 +268,8 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   txdat.bits.task.chiOpcode := NonCopyBackWrData
 
   /* Update state */
-  when(txreq.fire && (!urgentRead.valid || bypass_ur)) {
-    val entry = buffer(txreqArb.io.chosen)
+  when(txreq.fire && !io.urgentIssue) {
+    val entry = buffer(selected)
     when(entry.task.chiOpcode === WriteNoSnpFull) {
       entry.state.s_issueReq := true.B
     }.otherwise {
