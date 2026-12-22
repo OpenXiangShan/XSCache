@@ -59,6 +59,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   with HasTLChannelBits
   with HasCHIMsgParameters
   with HasCHIChannelBits {
+  val ssqosid = UInt(10.W)
   val set = UInt(setBits.W)
   val tag = UInt(tagBits.W)
   val off = UInt(offsetBits.W)
