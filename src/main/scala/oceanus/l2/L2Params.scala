@@ -106,8 +106,9 @@ case class L2Params(
     enableEarlyDSRead: Boolean = true,
     // Hold a whole CompData line across both arbitration levels.
     enablePairedUpTXDAT: Boolean = true,
-    // Opt in only for integrations whose upstream data sinks always accept.
-    enableL1Hint: Boolean = false,
+    // Precise hints require paired UpTXDAT and continuously ready return ports.
+    // Disable hints if any upstream data sink can apply backpressure.
+    enableL1Hint: Boolean = true,
 ) {
     require(!enableL1Hint || enablePairedUpTXDAT, "Precise hints require paired UpTXDAT")
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
