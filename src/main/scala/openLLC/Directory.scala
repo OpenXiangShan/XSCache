@@ -187,7 +187,7 @@ class SubDirectory[T <: Data](
     io.tagWReq.valid,
     io.tagWReq.bits.wtag,
     io.tagWReq.bits.set,
-    UIntToOH(io.tagWReq.bits.way)
+    UIntToOH(io.tagWReq.bits.way, ways)
   )
 
   /* Meta Read/Write */

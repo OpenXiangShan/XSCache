@@ -239,7 +239,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   )
   selfMetaW_s3.bits.apply(
     lineAddr = reqLineAddr_s3,
-    wayOH = UIntToOH(selfDirResp_s3.way),
+    wayOH = UIntToOH(selfDirResp_s3.way, cacheParams.ways),
     data = new_self_meta_s3
   )
 
