@@ -54,6 +54,7 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     val task = Wire(new Task)
     val (tag, set, bank, off) = parseAddress(r.addr)
     task := 0.U.asTypeOf(new Task)
+    task.ssqosid := r.mpam.map(group => Cat(group.perfMonGroup, group.partID)).getOrElse(0.U(10.W))
     task.tag := tag
     task.set := set
     task.bank := bank

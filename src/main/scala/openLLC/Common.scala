@@ -40,6 +40,7 @@ class Task(implicit p: Parameters) extends LLCBundle {
   val tag = UInt(tagBits.W)
   val off = UInt(offsetBits.W)
   val size = UInt(SIZE_WIDTH.W)
+  val ssqosid = UInt(10.W)
 
   // Refill task
   val refillTask = Bool() // is task from RefillUnit
@@ -71,6 +72,9 @@ class Task(implicit p: Parameters) extends LLCBundle {
   val order = UInt(ORDER_WIDTH.W)
   val memAttr = new MemAttr
   val snpAttr = Bool()
+
+  def rcid = ssqosid(3, 0)
+  def mcid = ssqosid(9, 4)
 
   def toCHIREQBundle(): CHIREQ = {
     val req = WireInit(0.U.asTypeOf(new CHIREQ()))
