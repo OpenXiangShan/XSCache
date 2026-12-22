@@ -20,6 +20,7 @@ class OpenLLCBandwidthController(address: AddressSet)(implicit p: Parameters) ex
 
   class ControllerImp extends LazyModuleImp(this) {
     val events = IO(Input(Vec(p(OpenLLCParamKey).banks, new BandwidthEvents)))
+    val control = IO(Flipped(new ReadLimitIO))
 
     def readOnly(value: UInt): Seq[RegField] = Seq(RegField.r(64, value.pad(64)))
     def command(value: UInt, result: UInt, write: ValidIO[UInt]): Seq[RegField] = Seq(
@@ -90,12 +91,58 @@ class OpenLLCBandwidthController(address: AddressSet)(implicit p: Parameters) ex
     val capture = execute && op === 2.U
     def snapshot(values: Vec[UInt]): Seq[RegField] = readOnly(RegEnable(values(mcid), 0.U(64.W), capture))
 
+    val rcid = RegInit(0.U(32.W))
+    val index = rcid(3, 0)
+    val shadow = RegInit(0.U.asTypeOf(new ReadLimit))
+    val commit = Wire(Valid(UInt(32.W)))
+    val busy = RegInit(false.B)
+    val pending = Reg(new ReadLimitCommand)
+    val lastOp = RegInit(0.U(32.W))
+    val result = RegInit(0.U(7.W))
+    control.commit.valid := busy
+    control.commit.bits := pending
+    when(commit.valid && !busy) {
+      lastOp := commit.bits
+      when(commit.bits =/= 1.U) {
+        result := 2.U
+      }.elsewhen(rcid >= 16.U) {
+        result := 3.U
+      }.otherwise {
+        pending.rcid := index
+        pending.limit := shadow
+        busy := true.B
+        result := 0.U
+      }
+    }
+    when(control.commit.fire) {
+      busy := false.B
+      result := Mux(control.rejected, 4.U, 1.U)
+    }
+    val active = Mux(rcid < 16.U, control.active(index), 0.U.asTypeOf(new ReadLimit))
+    val waits = VecInit(control.waiting.asBools.map(bit => accumulate(bit.asUInt)))
+    val issued = VecInit((0 until 16).map(id =>
+      accumulate((control.issued.valid && control.issued.bits === id.U).asUInt)))
+
     node.regmap(
       0x00 -> readOnly(0x10.U),
       0x08 -> command(monCommand, monStatus, monitor),
       0x10 -> snapshot(counters),
       0x18 -> readOnly(0.U),
       0x20 -> readOnly(0.U),
+      0x1000 -> readOnly(0x0f01.U),
+      0x1008 -> Seq(RegField(32, rcid)),
+      0x1010 -> Seq(RegField(1, shadow.enable)),
+      0x1018 -> Seq(RegField(32, shadow.burst)),
+      0x1020 -> Seq(RegField(32, shadow.refill)),
+      0x1028 -> Seq(RegField(32, shadow.period)),
+      0x1030 -> command(lastOp, Cat(busy, result), commit),
+      0x1038 -> readOnly(Cat(0.U(63.W), active.enable)),
+      0x1040 -> readOnly(active.burst),
+      0x1048 -> readOnly(active.refill),
+      0x1050 -> readOnly(active.period),
+      0x1058 -> readOnly(Mux(rcid < 16.U, control.balance(index), 0.U)),
+      0x1060 -> readOnly(Mux(rcid < 16.U, waits(index), 0.U)),
+      0x1068 -> readOnly(Mux(rcid < 16.U, issued(index), 0.U)),
       0x1070 -> readOnly(errorCount),
       0x1080 -> snapshot(requests),
       0x1088 -> snapshot(reads),
