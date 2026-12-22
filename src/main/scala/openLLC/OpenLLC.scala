@@ -23,6 +23,12 @@ import freechips.rocketchip.diplomacy._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi._
 
+class OpenLLCCapacityIO(implicit p: Parameters) extends LLCBundle {
+  val wayMasks = Input(Vec(16, UInt(cacheParams.ways.W)))
+  val events = Output(Vec(banks, new ResidencyEvents))
+  val occupancy = Output(Vec(64, UInt(log2Ceil(blocks * banks + 1).W)))
+}
+
 class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   private val sizeBytes = cacheParams.toCacheParams.capacity.toDouble 
   private val sizeStr = sizeBytesToStr(sizeBytes)
@@ -35,6 +41,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   println(s"[snoop filter] sets:${clientSets} ways:${clientWays}")
 
   val io = IO(new Bundle {
+    val capacity = Option.when(cacheParams.enableCapacity)(new OpenLLCCapacityIO)
     val rn = Vec(numRNs, Flipped(new PortIO))
     val sn = new NoSnpPortIO
     val nodeID = Input(UInt())
@@ -64,6 +71,19 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     rnXbar.io.snpMasks(i) := slice.io.snpMask 
     snXbar.io.in(i) <> slice.io.out
     slice
+  }
+
+  io.capacity.foreach { capacity =>
+    capacity.events := VecInit(slices.map(_.io.events))
+    val occupancy = RegInit(0.U.asTypeOf(capacity.occupancy))
+    occupancy.zipWithIndex.foreach { case (count, mcid) =>
+      val inserts = PopCount(capacity.events.map(event => event.insert.valid && event.insert.bits === mcid.U))
+      val removes = PopCount(capacity.events.map(event => event.remove.valid && event.remove.bits === mcid.U))
+      val next = (count +& inserts) - removes
+      assert(count >= removes && next <= (blocks * banks).U, "LLC occupancy out of range")
+      count := next
+    }
+    capacity.occupancy := occupancy
   }
 
   for (i <- 0 until numRNs) {
