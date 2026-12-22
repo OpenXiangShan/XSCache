@@ -13,6 +13,7 @@ import scala.collection.mutable
 
 /** Directed production-path checks. No forced metadata or synthetic prefetch bit. */
 object TestTop_L2Prefetched extends App with ChiselSim {
+  Constantin.init(false) // Standalone simulation uses the declared RTL defaults.
   val selectedName = args.collectFirst { case s if s.startsWith("--case=") => s.stripPrefix("--case=") }.get
   require(args.sliding(2).exists(a => a.sameElements(Array("--slices", "1"))), "2c directed cases use one slice")
   val caseNames = if (selectedName == "bop-2c-all") {

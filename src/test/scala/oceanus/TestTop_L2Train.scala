@@ -18,6 +18,7 @@ import scala.collection.mutable
 // after real internal prefetch admission but before its response must queue
 // in the same REQ RBE and train later with its own (different) VPN.
 object TestTop_L2Train extends App with ChiselSim {
+  Constantin.init(false) // Standalone simulation uses the declared RTL defaults.
   require(L2TopPhase1aPorts.enabled && L2TopTrainStimulus.driven)
   val mixedEnable = args.contains("--mixed-enable")
   val count = args.collectFirst { case a if a.startsWith("--slices=") => a.drop(9).toInt }.getOrElse(2)

@@ -16,6 +16,7 @@ import xscache.oceanus.compactchi.{CCHIParameters, CCHIParametersKey}
 import scala.collection.mutable
 
 object TestTop_L2CDPDepth extends App with ChiselSim {
+  Constantin.init(false) // Standalone simulation uses the declared RTL defaults.
   require(L2TopPhase1aPorts.enabled && sys.props.get("oceanus.phase1c2.depth").contains("true"))
   val cfg = new L2Configuration(8, true, 0 until 1, bopEnable = true,
     pfRecvEnable = true, pfCtrlEnable = true, pfTrainEnable = true, pfTlbEnable = true)

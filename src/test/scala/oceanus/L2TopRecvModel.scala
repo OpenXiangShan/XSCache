@@ -17,6 +17,7 @@ import xscache.oceanus.compactchi.{CCHIParameters, CCHIParametersKey}
 import scala.collection.mutable
 
 object TestTop_L2Recv extends App with ChiselSim {
+  Constantin.init(false) // Standalone simulation uses the declared RTL defaults.
   val slices = args.collectFirst { case a if a.startsWith("--slices=") => a.drop(9).toInt }.getOrElse(1)
   require(Set(1, 2, 4)(slices))
   val selectedCase = args.collectFirst { case a if a.startsWith("--case=") => a.drop(7) }
