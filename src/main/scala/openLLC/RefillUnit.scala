@@ -106,9 +106,11 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val cancel = isWrite && inv_CBWrData
     val clients_hit = entry.dirResult.clients.hit
     val clients_meta = entry.dirResult.clients.meta
+    val src_idOH = VecInit((0 until numRNs).map(index => responseData.srcID === index.U)).asUInt
+    val sourceMeta = Mux1H(src_idOH, clients_meta)
 
     assert(
-      !isWrite || inv_CBWrData || clients_hit && clients_meta(responseData.srcID).valid,
+      !isWrite || inv_CBWrData || clients_hit && sourceMeta.valid,
       "Non-exist block release?(addr: 0x%x)",
       Cat(entry.task.tag, entry.task.set, entry.task.bank, entry.task.off)
     )
@@ -121,7 +123,9 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.data.data(beatId) := responseData.data
     entry.task.resp := responseData.resp
     when(responseData.opcode === SnpRespData) {
-      val src_idOH  = UIntToOH(responseData.srcID)(numRNs - 1, 0)
+      when(entry.task.replSnp) {
+        sourceMeta.ssqosid.foreach(owner => entry.task.ssqosid := owner)
+      }
       val newSnpVec = VecInit((entry.task.snpVec.asUInt & ~src_idOH).asBools)
       entry.task.snpVec := newSnpVec
       entry.state.w_snpRsp := !Cat(newSnpVec).orR
