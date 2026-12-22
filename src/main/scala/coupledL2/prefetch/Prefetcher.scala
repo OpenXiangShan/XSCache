@@ -210,10 +210,7 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val stash_txreq = DecoupledIO(new CHIREQ)
   val stash_rxrsp = Flipped(DecoupledIO(new CHIRSP))
   val resp = Vec(banks, Flipped(DecoupledIO(new PrefetchResp)))
-  val recv_addr = Flipped(ValidIO(new Bundle() {
-    val addr = UInt(64.W)
-    val pfSource = UInt(MemReqSource.reqSourceBits.W)
-  }))
+  val recv_addr = Flipped(ValidIO(new PrefetchReceiverReq))
   val l3_recv = Input(new PrefetchRecv)
 }
 
@@ -402,6 +399,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     pfRcv.get.io.enable := pfRcv_en
     pfRcv.get.io.recv_addr := ValidIODelay(io.recv_addr, 2)
     assert(!pfRcv.get.io.req.valid ||
+      pfRcv.get.io.recv_addr.bits.isSbuffer ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stream.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stride.id.U ||

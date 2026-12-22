@@ -336,16 +336,16 @@ abstract class CoupledL2Module(implicit val p: Parameters) extends Module
   with HasCoupledL2Parameters
   with HasCHIMsgParameters
 
-class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Parameters {
+class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extends LazyModule with HasCoupledL2Parameters {
 
   val xfer = TransferSizes(blockBytes, blockBytes)
   val atom = TransferSizes(1, cacheParams.channelBytes.d.get)
   val access = TransferSizes(1, blockBytes)
 
-  val pf_recv_node: Option[BundleBridgeSink[PrefetchRecv]] =
-    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
+  val pf_recv_node: Option[BundleBridgeSink[L2PrefetchRecv]] =
+    if(hasReceiver) Some(BundleBridgeSink(Some(() => new L2PrefetchRecv))) else None
   val l3_pf_recv_node: Option[BundleBridgeSink[PrefetchRecv]] =
-    if(hasReceiver) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
+    if(hasReceiver && enableL3Prefetch) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
 
   val addressRange = Seq(AddressSet(0x00000000L, 0xffffffffffffL)) // TODO: parameterize this
   val managerParameters = TLSlavePortParameters.v1(
@@ -557,9 +557,11 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     }
     pf_recv_node match {
       case Some(x) =>
-        prefetcher.get.io.recv_addr.valid := x.in.head._1.addr_valid
-        prefetcher.get.io.recv_addr.bits.addr := x.in.head._1.addr
-        prefetcher.get.io.recv_addr.bits.pfSource := x.in.head._1.pf_source
+        val request = x.in.head._1
+        prefetcher.get.io.recv_addr.valid := request.addr_valid
+        prefetcher.get.io.recv_addr.bits.addr := request.addr
+        prefetcher.get.io.recv_addr.bits.pfSource := request.pf_source
+        prefetcher.get.io.recv_addr.bits.needT := request.needT
       case None =>
         prefetcher.foreach{
           p =>
