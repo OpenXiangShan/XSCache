@@ -413,6 +413,8 @@ class MPAM extends Bundle {
 }
 
 object MPAM {
+  def fromSsqosid(tag: UInt, ns: Bool): MPAM = apply(tag(9), tag(8, 0), ns)
+
   def apply(perfMonGroup: UInt, partID: UInt, mpamNS: Bool): MPAM = {
     val mpam = Wire(new MPAM)
     mpam.perfMonGroup := perfMonGroup
