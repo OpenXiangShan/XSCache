@@ -424,7 +424,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     oa.excl := false.B
     oa.snoopMe := false.B
     oa.traceTag := false.B
-    oa.mpam.foreach(_ := MPAM(oa.ns))
+    oa.mpam.foreach(_ := MPAM.fromSsqosid(Mux(release_valid2, meta.ownerSsqosid, req.ssqosid), oa.ns))
     oa
   }
 
@@ -455,6 +455,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val mp_release, mp_probeack, mp_grant, mp_cbwrdata, mp_dct, mp_cmometaw = WireInit(0.U.asTypeOf(new TaskBundle))
   val mp_release_task = {
     mp_release.channel := req.channel
+    mp_release.ssqosid := meta.ownerSsqosid
     mp_release.txChannel := CHIChannel.TXREQ
     mp_release.tag := dirResult.tag
     mp_release.set := req.set

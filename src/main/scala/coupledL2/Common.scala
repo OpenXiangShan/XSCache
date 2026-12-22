@@ -164,7 +164,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
     req.memAttr := memAttr.getOrElse(MemAttr())
     req.snpAttr := true.B
     req.order := OrderEncodings.None
-    req.mpam.foreach(_ := MPAM(req.ns))
+    req.mpam.foreach(_ := MPAM.fromSsqosid(ssqosid, req.ns))
     req
   }
 }
