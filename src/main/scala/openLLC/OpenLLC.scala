@@ -67,6 +67,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   val topDown = topDownOpt.map(_ => Module(new TopDownMonitor()))
   val slices = (0 until banks).map { i =>
     val slice = Module(new Slice())
+    slice.io.wayMasks := io.capacity.map(_.wayMasks).getOrElse(VecInit(Seq.fill(16)(Fill(cacheParams.ways, true.B))))
     slice.io.in <> rnXbar.io.out(i)
     rnXbar.io.snpMasks(i) := slice.io.snpMask 
     snXbar.io.in(i) <> slice.io.out

@@ -21,7 +21,6 @@ import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2.utils.{PseudoLRU, ReplacementPolicy, SRAMTemplate}
-import utility.{ParallelPriorityMux}
 import xscache.chi.HasCHIOpcodes
 
 trait HasClientInfo { this: HasOpenLLCParameters =>
@@ -78,6 +77,7 @@ object ClientMetaEntry {
 }
 
 class SubDirRead(tagBits: Int, setBits: Int, ways: Int)(implicit p: Parameters) extends LLCBundle {
+  val wayMask = UInt(ways.W)
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val replacerInfo = new ReplacerInfo()
@@ -140,7 +140,7 @@ class SubDirectory[T <: Data](
   tagBits:      Int,
   meta_init_fn: () => T,
   meta_valid_fn: T => Bool,
-  invalid_way_sel: (Seq[T], UInt) => (Bool, UInt), // try to find a invalid way
+  masked: Boolean,
   replacement: String,
   prefer_way: Option[T => Bool] = None)(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
@@ -215,8 +215,9 @@ class SubDirectory[T <: Data](
 
   val hitWay = OHToUInt(hitVec)
   val replaceWay = Wire(UInt(wayBits.W))
-  val (inv, invalidWay) = invalid_way_sel(metaAll_s3, replaceWay)
-  val chosenWay = Mux(inv, invalidWay, replaceWay)
+  val eligible = if (masked) req_s3.wayMask else Fill(ways, true.B)
+  val invalid = ~VecInit(metaValidVec).asUInt & eligible
+  val chosenWay = Mux(invalid.orR, PriorityEncoder(invalid), replaceWay)
 
   val hit_s3 = Cat(hitVec).orR
   val way_s3 = Mux(hit_s3, hitWay, chosenWay)
@@ -240,10 +241,20 @@ class SubDirectory[T <: Data](
 
   replaceWay := ((repl, prefer_way) match {
     case (plru: PseudoLRU, Some(prefer)) =>
-      val preferred = VecInit(metaAll_s3.map(prefer)).asUInt
-      plru.get_replace_way(repl_state_s3, preferred)
+      val preferred = VecInit(metaAll_s3.map(prefer)).asUInt & eligible
+      val candidates = if (masked) Mux(preferred.orR, preferred, eligible) else preferred
+      plru.get_replace_way(repl_state_s3, candidates)
+    case (plru: PseudoLRU, None) if masked => plru.get_replace_way(repl_state_s3, eligible)
+    case _ if masked && random_repl =>
+      val candidate = repl.get_replace_way(repl_state_s3)
+      val following = eligible & (~0.U(ways.W) << candidate)(ways - 1, 0)
+      PriorityEncoder(Mux(following.orR, following, eligible))
     case _ => repl.get_replace_way(repl_state_s3)
   })
+
+  when(io.tagWReq.valid) {
+    assert(eligible(io.tagWReq.bits.way), "Allocation outside eligible ways")
+  }
 
   /** Update replacer meta **/
   // PLRU: update replacer only when Snoopable-Read hit or refill, at stage 3
@@ -307,20 +318,12 @@ class DirWriteIO(implicit p: Parameters) extends LLCBundle with HasClientInfo {
 class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
   private val selfSets = cacheParams.sets
   private val selfWays = cacheParams.ways
-  private val selfWayBits = wayBits
 
   val io = IO(new Bundle() {
     val read = Flipped(DecoupledIO(new DirRead()))
     val resp = ValidIO(new DirResult())
     val write = Flipped(new DirWriteIO())
   })
-
-  def client_invalid_way_sel(metaVec: Seq[Vec[ClientMetaEntry]], repl: UInt): (Bool, UInt) = {
-    val invalid_vec = metaVec.map(metas => Cat(metas.map(!_.valid)).andR)
-    val has_invalid_way = Cat(invalid_vec).orR
-    val way = ParallelPriorityMux(invalid_vec.zipWithIndex.map(x => x._1 -> x._2.U(clientWayBits.W)))
-    (has_invalid_way, way)
-  }
 
   // Snoop filter
   val clientDir = Module(
@@ -330,17 +333,10 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
       tagBits = clientTagBits,
       meta_init_fn = () => VecInit(Seq.fill(numRNs)(ClientMetaEntry())),
       meta_valid_fn = metas => Cat(metas.map(_.valid)).orR,
-      invalid_way_sel = client_invalid_way_sel,
+      masked = false,
       replacement = "random"
     )
   )
-
-  def self_invalid_way_sel(metaVec: Seq[SelfMetaEntry], repl: UInt): (Bool, UInt) = {
-    val invalid_vec = metaVec.map(!_.valid)
-    val has_invalid_way = Cat(invalid_vec).orR
-    val way = ParallelPriorityMux(invalid_vec.zipWithIndex.map(x => x._1 -> x._2.U(selfWayBits.W)))
-    (has_invalid_way, way)
-  }
 
   val selfDir = Module(
     new SubDirectory[SelfMetaEntry](
@@ -349,7 +345,7 @@ class Directory(implicit p: Parameters) extends LLCModule with HasClientInfo {
       tagBits = tagBits,
       meta_init_fn = () => SelfMetaEntry(),
       meta_valid_fn = meta => meta.valid,
-      invalid_way_sel = self_invalid_way_sel,
+      masked = cacheParams.enableCapacity,
       replacement = cacheParams.replacement,
       prefer_way = Option.when(cacheParams.cleanFirst)(meta => meta.valid && !meta.dirty)
     )

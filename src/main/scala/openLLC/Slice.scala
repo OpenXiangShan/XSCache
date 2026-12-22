@@ -26,6 +26,7 @@ import xscache.chi._
 
 class Slice()(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
+    val wayMasks = Input(Vec(16, UInt(cacheParams.ways.W)))
     val events = Output(new ResidencyEvents)
     val in = Flipped(new DecoupledPortIO)
     val out = new DecoupledNoSnpPortIO
@@ -91,6 +92,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   reqBuf.io.in <> rxreqUp.io.task
 
   reqArb.io.busTask_s1 <> reqBuf.io.out
+  reqArb.io.wayMasks := io.wayMasks
   io.events := mainPipe.io.events
   reqArb.io.refillTask_s1 <> refillUnit.io.task
   reqArb.io.pipeInfo <> mainPipe.io.pipeInfo

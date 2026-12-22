@@ -32,6 +32,7 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
 
     /* read local/client directory */
     val dirRead_s1 = DecoupledIO(new DirRead())
+    val wayMasks = Input(Vec(16, UInt(cacheParams.ways.W)))
 
     /* send task to mainPipe */
     val taskToPipe_s2 = ValidIO(new Task())
@@ -145,6 +146,9 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
 
   // Meta read request
   io.dirRead_s1.valid := task_s1.valid
+  val mask = io.wayMasks(task_s1.bits.rcid)
+  io.dirRead_s1.bits.self.wayMask := Mux(mask.orR, mask, Fill(cacheParams.ways, true.B))
+  io.dirRead_s1.bits.clients.wayMask := Fill(clientWays, true.B)
   val rports = Seq(io.dirRead_s1.bits.self, io.dirRead_s1.bits.clients)
   rports.foreach { p =>
     addrConnect(p.set, p.tag, set_s1, tag_s1)
