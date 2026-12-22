@@ -28,6 +28,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val wayMasks = Input(Vec(16, UInt(cacheParams.ways.W)))
     val events = Output(new ResidencyEvents)
+    val bandwidth = Option.when(cacheParams.enableBandwidth)(Output(new BandwidthEvents))
     val schedule = Option.when(cacheParams.enableBandwidth)(new MemorySchedule)
     val in = Flipped(new DecoupledPortIO)
     val out = new DecoupledNoSnpPortIO
@@ -89,6 +90,23 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   txreqDown.io.task <> memUnit.io.txreq
   io.schedule.foreach(_ <> memUnit.io.schedule.get)
   txdatDown.io.task <> memUnit.io.txdat
+  io.bandwidth.foreach { events =>
+    val monitor = Module(new BandwidthMonitor)
+    monitor.io.req.valid := txDown.req.fire
+    monitor.io.urgent := memUnit.io.urgentIssue
+    monitor.io.req.bits := txDown.req.bits
+    monitor.io.ssqosid := txreqDown.io.task.bits.ssqosid
+    monitor.io.rxdat.valid := rxDown.dat.fire
+    monitor.io.rxdat.bits := rxDown.dat.bits
+    monitor.io.rxrsp.valid := rxDown.rsp.fire
+    monitor.io.rxrsp.bits := rxDown.rsp.bits
+    monitor.io.txdat.valid := txDown.dat.fire
+    monitor.io.txdat.bits := txDown.dat.bits
+    monitor.io.transfer.valid := txdatDown.io.task.fire
+    monitor.io.transfer.bits := txdatDown.io.task.bits.task.reqID
+    monitor.io.origin := txdatDown.io.origin.get
+    events := monitor.io.events
+  }
 
   reqBuf.io.in <> rxreqUp.io.task
 

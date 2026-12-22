@@ -42,6 +42,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
 
   val io = IO(new Bundle {
     val capacity = Option.when(cacheParams.enableCapacity)(new OpenLLCCapacityIO)
+    val bandwidth = Option.when(cacheParams.enableBandwidth)(Output(Vec(banks, new BandwidthEvents)))
     val readLimit = Option.when(cacheParams.enableBandwidth)(new ReadLimitIO)
     val rn = Vec(numRNs, Flipped(new PortIO))
     val sn = new NoSnpPortIO
@@ -75,6 +76,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     slice
   }
 
+  io.bandwidth.foreach(_ := VecInit(slices.map(_.io.bandwidth.get)))
   io.readLimit.foreach { control =>
     val scheduler = Module(new BandwidthScheduler)
     scheduler.io.control <> control
