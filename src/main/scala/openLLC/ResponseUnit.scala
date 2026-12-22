@@ -307,7 +307,15 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   // if none of the snoops return the required data,
   // then a ReadNoSnp needs to be sent to memory
   val urgent_vec = buffer.map(e => e.valid && !e.state.s_urgentRead)
-  val urgentIdx = PriorityEncoder(urgent_vec)
+  val urgentIdx = if (cacheParams.enableBandwidth) {
+    val start = RegInit(0.U(log2Ceil(mshrs.response).max(1).W))
+    val chosen = OHToUInt(BandwidthRoundRobin.pick(VecInit(urgent_vec).asUInt, start))
+    val stalled = RegNext(urgentRead.valid && !urgentRead.ready, false.B)
+    val saved = RegEnable(chosen, !stalled)
+    val index = Mux(stalled, saved, chosen)
+    when(urgentRead.fire) { start := BandwidthRoundRobin.next(index, mshrs.response) }
+    index
+  } else PriorityEncoder(urgent_vec)
   val readUrgently = Cat(urgent_vec).orR
   val urgentTask = Wire(new Task())
   when(urgentRead.fire) {
