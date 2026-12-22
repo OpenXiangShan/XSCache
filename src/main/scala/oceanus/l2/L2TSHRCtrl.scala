@@ -54,6 +54,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))
     val UpTXRSP = Decoupled(new FlitDnRSP)
     val UpTXDAT = Decoupled(new FlitDnDAT)
+    val UpTXDAT_schedule = Option.when(paramL2.enablePairedUpTXDAT)(new L2DataSchedule)
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
@@ -330,7 +331,24 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
   }
   withReset(resetBranch("up_txdat_reset")) {
-    fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
+    if (paramL2.enablePairedUpTXDAT) {
+      val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
+      upTXDATLocal.io.tshr.zip(tshrs).foreach { case (lane, tshr) =>
+        lane.valid   := tshr.io.UpTXDAT.valid
+        lane.header  := tshr.io.UpTXDAT.bits
+        lane.lower   := tshr.io.UpTXDAT_lower.get
+        lane.upper   := tshr.io.UpTXDAT_upper.get
+        lane.prepare := tshr.io.UpTXDAT_prepare.get
+        lane.pair    := tshr.io.UpTXDAT_pair.get
+        lane.launch  := tshr.io.UpTXDAT_launch.get
+        lane.direct  := tshr.io.UpTXDAT_direct.get
+        tshr.io.UpTXDAT.ready := lane.ready
+      }
+      io.UpTXDAT <> upTXDATLocal.io.UpTXDAT
+      io.UpTXDAT_schedule.get <> upTXDATLocal.io.schedule
+    } else {
+      fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
+    }
   }
   withReset(resetBranch("dn_txreq_reset")) {
     val arbOutput = Wire(Decoupled(new CHIBundleREQ))
@@ -425,9 +443,13 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   dataStorage.io.earlyRead.foreach { early =>
     val hit = directory.io.earlyDSRead.get
     val eligible = VecInit(tshrs.map(_.io.earlyDSReadEligible.get)).asUInt
+    // Only the S4 owner reports its permission requirement. An S hit
+    // cannot start a ReadUnique while the downstream upgrade is pending.
+    val needsUnique = tshrs.map(_.io.earlyDSReadNeedsUnique.get).reduce(_ || _)
+    val permitted = hit.valid && (!needsUnique || directory.io.earlyDSReadUnique.get)
     early.bits := hit.bits
-    early.valid := hit.valid && eligible.orR
-    tshrs.foreach(_.io.earlyDSReadReady.get := hit.valid && early.ready)
+    early.valid := permitted && eligible.orR
+    tshrs.foreach(_.io.earlyDSReadReady.get := permitted && early.ready)
     when (early.fire) {
       assert(eligible === UIntToOH(hit.bits.owner, paramL2.mshrSize))
       assert((directory.io.toDir(hit.bits.owner).PADDR >> offsetBits)(setBits - 1, 0) === hit.bits.set)

@@ -51,6 +51,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val toDS = Output(new L2DataStorage.PathTSHRToDataStorage)
     val fromDS = Input(new L2DataStorage.PathDataStorageToTSHR)
     val earlyDSReadEligible = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+    val earlyDSReadNeedsUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
     val earlyDSReadReady = Option.when(paramL2.enableEarlyDSRead)(Input(Bool()))
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
@@ -72,6 +73,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))       // DAT from L1
     val UpTXRSP = Decoupled(new FlitDnRSP)            // RSP to L1
     val UpTXDAT = Decoupled(new FlitDnDAT)            // DAT to L1
+    // The paired selector reads both halves. Keep the original beat
+    // semantics on the individual TSHR port, including in legacy mode.
+    val UpTXDAT_lower   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
+    val UpTXDAT_upper   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
+    val UpTXDAT_prepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_launch  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_pair    = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_direct  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))    // RSP from HN
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))    // DAT from HN
@@ -600,8 +609,11 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   vPipeSNP.io.DnRXSNP := rbeSNP.io.out
 
   // connections between RBEs / RX and REQ vPipe
-  rbeEVT.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVT
-  rbeSNP.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.SNP
+  // Preserve the direct DS response until both beats leave. New peers can
+  // queue, but cannot start a conflicting operation on the shared buffer.
+  val txdat_protect = WireDefault(false.B)
+  rbeEVT.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVT || txdat_protect
+  rbeSNP.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.SNP || txdat_protect
   rbeEVB.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVB
   rbeREQ.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.REQ
 
@@ -703,7 +715,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
   io.UpTXRSP <> UpTXRSP_arb.io.out
 
+  io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
+  io.UpTXDAT_launch.foreach(_ := false.B)
+  io.UpTXDAT_pair.foreach(_ := vPipeREQ.io.UpTXDAT_pair)
+  io.UpTXDAT_direct.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
+  io.UpTXDAT_lower.foreach(_ := tshr_buffer_0)
+  io.UpTXDAT_upper.foreach(_ := tshr_buffer_2)
   io.UpTXDAT.bits.Data := Mux(io.UpTXDAT.bits.DataID === 0.U, tshr_buffer_0, tshr_buffer_2)
 
   fastArb(Seq(vPipeSNP.io.DnTXRSP, vPipeREQ.io.DnTXRSP), io.DnTXRSP, Some("DnTXRSP"))
@@ -886,29 +904,74 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDS.io.tshr_inactivate := tshr_inactivate
   proxyDS.io.tshr_dealloc := tshr_dealloc
 
-  // A ReadShared submits its own SnpToShared intent even on a no-client
-  // hit. Exclude prior activity and a simultaneous external snoop, while
-  // leaving the REQ's own snoop decision and response waits intact.
+  // REQ submits its own snoop intent even on a no-client hit. Exclude
+  // prior activity and simultaneous external snoops, but still wait for SnpNone.
   val snoop_active_ds_q = RegNext(snoopAgent.io.snoop_active, false.B)
 
-  // Track an unshared request until its own Directory response. A merge
-  // or reuse before S4 disqualifies this lifetime. Keep the tag match out
-  // of the per-TSHR reduction; the Directory supplies it once per slice.
+  // Classify once at allocation for both early DS admission and hinting.
+  // Any merge or reuse before the REQ issues disqualifies this lifetime.
+  val fresh_read_shared = RegInit(false.B)
+  val fresh_read_unique = RegInit(false.B)
+  when (tshr_enter) {
+    val fresh_req = io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
+    fresh_read_shared := fresh_req && io.UpRXREQ.Opcode === ReadShared.U
+    fresh_read_unique := fresh_req && io.UpRXREQ.Opcode === ReadUnique.U && io.UpRXREQ.ExpCompData
+  }
+  val local_read = rbeREQ.io.out.fire && !tshr_enter && proxyDS.io.rd_idle &&
+    !tshr_buffer_modified && !proxyDS.io.RXDAT_fire && !snoop_active_ds_q &&
+    !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+
   io.earlyDSReadEligible.foreach { eligible =>
-    val early_read_shared = RegInit(false.B)
-    when (tshr_enter) {
-      early_read_shared := io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP &&
-        !tshr_enter_EVB && io.UpRXREQ.Opcode === ReadShared.U
-    }
-    eligible := early_read_shared && io.fromDir.DirRdResp && rbeREQ.io.out.fire &&
-      proxyDS.io.rd_idle && !tshr_buffer_modified && !proxyDS.io.RXDAT_fire &&
-      !tshr_enter && !snoop_active_ds_q && !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
+    eligible := (fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
+    io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
     early_ds_read_accepted := eligible && io.earlyDSReadReady.get
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
     when (early_ds_read_accepted) {
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
-      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U && !tshr_dealloc)
+      assert(!tshr_dealloc)
+      assert(rbeREQ.io.out.bits.Opcode === ReadShared.U ||
+        (rbeREQ.io.out.bits.Opcode === ReadUnique.U && rbeREQ.io.out.bits.ExpCompData &&
+         MetaState.atLeastU(io.fromDir.META.state)))
+    }
+  }
+
+  if (paramL2.enableL1Hint) {
+    // A client-free hit must already have the required permission. A busy
+    // DS may defer the grant, but the line still qualifies for a precise hint.
+    val txdat_satisfied = (fresh_read_shared && MetaState.atLeastS(dirResult_flowable.state)) ||
+                          (fresh_read_unique && MetaState.atLeastU(dirResult_flowable.state))
+    val txdat_start = local_read && txdat_satisfied && dirResult_flowable.hit &&
+      !dirResult_flowable.clients.asUInt.orR && vPipeREQ.io.ds_rd_en
+    val txdat_direct = RegInit(false.B)
+    val txdat_granted = RegInit(false.B)
+    val txdat_no_snoop = RegInit(false.B)
+    val txdat_grant = io.fromDS.DSBufRdArbComp || early_ds_read_accepted
+    val txdat_done = io.UpTXDAT.fire && io.UpTXDAT.bits.DataID === 1.U
+    when (txdat_start) {
+      txdat_direct := true.B
+      txdat_granted := txdat_grant
+      txdat_no_snoop := false.B
+    }.elsewhen (txdat_done) {
+      txdat_direct := false.B
+      txdat_granted := false.B
+      txdat_no_snoop := false.B
+    }.elsewhen (txdat_direct) {
+      when (txdat_grant) { txdat_granted := true.B }
+      when (snoopAgent.io.fromSAForREQ.SnpNone) { txdat_no_snoop := true.B }
+    }
+    txdat_protect := txdat_direct
+    val txdat_confirmed = txdat_no_snoop || snoopAgent.io.fromSAForREQ.SnpNone
+    val txdat_ready = if (paramL2.hitFastPathDsRespFlow && paramL2.hitFastPathDsRespIssue) {
+      txdat_granted && txdat_confirmed
+    } else vPipeREQ.io.UpTXDAT_pair
+    io.UpTXDAT_direct.get := txdat_direct && txdat_ready
+    io.UpTXDAT_launch.get := RegNext(txdat_grant, false.B)
+    when (txdat_direct) {
+      assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
+      assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
+      when (io.fromDS.DSBufRdResp) { assert(tshr_buffer_wen_DS) }
+      when (vPipeREQ.io.UpTXDAT_pair) { assert(txdat_confirmed && txdat_granted) }
     }
   }
 

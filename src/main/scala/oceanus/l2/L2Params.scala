@@ -102,9 +102,15 @@ case class L2Params(
     enableReplUpdateDirectFire: Boolean = false,
     // Admit a fresh, unmerged REQ at allocation when the Directory slot is idle. Enabled by default.
     enableEarlyDirRead: Boolean = true,
-    // On a confirmed local ReadShared hit, use a free DS slot in Directory S4. Enabled by default.
+    // Use an idle DS slot in S4 for local ReadShared or data-returning ReadUnique hits.
     enableEarlyDSRead: Boolean = true,
+    // Hold a whole CompData line across both arbitration levels.
+    enablePairedUpTXDAT: Boolean = true,
+    // Precise hints require paired UpTXDAT and continuously ready return ports.
+    // Disable hints if any upstream data sink can apply backpressure.
+    enableL1Hint: Boolean = true,
 ) {
+    require(!enableL1Hint || enablePairedUpTXDAT, "Precise hints require paired UpTXDAT")
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
     require(resetTreeTrunkCount >= 0, "Reset-tree trunk count must be non-negative")

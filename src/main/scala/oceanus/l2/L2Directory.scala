@@ -301,6 +301,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val tshrIdle = Input(Vec(nMSHR, Bool()))
     val initialized = Output(Bool())
     val earlyDSRead = Option.when(paramL2.enableEarlyDSRead)(Valid(new L2DataStorage.EarlyRead))
+    val earlyDSReadUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
     val earlyDirRead = Option.when(paramL2.enableEarlyDirRead)(Flipped(Decoupled(new Bundle {
       val paddr = UInt(paramL2.physicalAddrWidth.W)
       val ownerOH = UInt(nMSHR.W)
@@ -630,6 +631,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   io.earlyDSRead.foreach { early =>
     val localHit = hitVec.zip(dirData_s4).map { case (hit, entry) =>
       hit && !entry.meta.clients.asUInt.orR
+    }.reduce(_ || _)
+    // Check unique permission in parallel with the local hit, before
+    // dispatching the selected metadata to the individual TSHRs.
+    io.earlyDSReadUnique.get := hitVec.zip(dirData_s4).map { case (hit, entry) =>
+      hit && L2Directory.MetaState.atLeastU(entry.meta.state)
     }.reduce(_ || _)
     early.valid := s4_isDirRd && localHit
     early.bits.owner := s4_tshr
