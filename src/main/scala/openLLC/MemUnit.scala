@@ -230,6 +230,12 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
         entry.valid := false.B
       }.otherwise {
         val beatId = coreData.bits.dataID >> log2Ceil(beatBytes / 16)
+        if (cacheParams.enableBandwidth) {
+          when(entry.task.snpVec.asUInt.orR) {
+            val actual = VecInit((0 until numRNs).map(index => coreData.bits.srcID === index.U)).asUInt
+            assert(actual === entry.task.snpVec.asUInt, "Unexpected peer clean data source")
+          }
+        }
         val newBeatValids = entry.beatValids.asUInt | UIntToOH(beatId)
         entry.beatValids := VecInit(newBeatValids.asBools)
         entry.state.w_datRsp := newBeatValids.andR

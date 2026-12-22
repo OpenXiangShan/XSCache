@@ -444,6 +444,14 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /**  Read/Write request to MemUnit **/
   val mem_task_s4 = WireInit(req_s4)
+  if (cacheParams.enableBandwidth) {
+    when(refill_task_s4 || cleanReq_s4 && self_hit_s4) {
+      mem_task_s4.ssqosid := Cat(self_meta_s4.owner.get, self_meta_s4.ownerRcid.get)
+    }.elsewhen(cleanReq_s4 && unique_peerRN_s4) {
+      mem_task_s4.snpVec := peerRNs_valids_vec_s4
+      mem_task_s4.ssqosid := Mux1H(peerRNs_valids_vec_s4, clients_meta_s4.map(_.ssqosid.get))
+    }
+  }
   mem_task_s4.tag := Mux(refill_task_s4, selfDirResp_s4.tag, req_s4.tag)
   mem_task_s4.set := Mux(refill_task_s4, selfDirResp_s4.set, req_s4.set)
   mem_task_s4.txnID := req_s4.reqID
