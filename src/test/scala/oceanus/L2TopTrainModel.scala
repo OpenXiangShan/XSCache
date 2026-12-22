@@ -71,7 +71,7 @@ object L2TopTrainObservation {
           probe.context := read(v.io.UpRXREQTrain.get)
           probe.activePrefetch := read(v.active) && read(v.p_rxreq.SrcID) === top.config.pfSrcID.U
           probe.hit := read(v.io.tshr_dirResult.hit)
-          probe.prefetched := read(v.io.tshr_dirResult.pfSource) =/= 0.U
+          probe.prefetched := read(v.io.tshr_dirResult.prefetch)
           probe.train := read(v.io.bopTrain.valid)
           probe.event := read(v.io.bopTrain.bits)
         }
@@ -112,9 +112,20 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
   private def context(c: L2PrefetchTrainContext): (BigInt, BigInt, Boolean) = (value(c.vpn), value(c.reqSource), flag(c.trainEnable))
   private def event(e: L2PrefetchTrain): (BigInt, BigInt, BigInt, Boolean) =
     (value(e.paddr), value(e.vaddr.get), value(e.reqSource.get), flag(e.trainEnable.get))
-  def pending: Int = waiting.size
+  // The baseline has a non-flow, pipe-enabled entry per slice and a
+  // separate four-entry non-pipe PBOP input FIFO. Model both before the edge.
+  private type Event = (BigInt, BigInt, BigInt, Boolean)
+  private val buffered = mutable.Map.empty[Int, Event]
+  private val pbop = mutable.Queue.empty[BigInt]
+  private var unserved = Seq.empty[Int]
+  def pending: Int = waiting.size + buffered.size + pbop.size
   def sample(cycle: Int): Unit = dut.trainObservation.foreach { obs =>
-    if (dut.reset.peek().litValue != 0) waiting.clear()
+    if (dut.reset.peek().litValue != 0) {
+      waiting.clear()
+      buffered.clear()
+      pbop.clear()
+      unserved = Seq.empty
+    }
     else {
       val accepted = dut.io.t1p.zipWithIndex.flatMap { case (port, index) =>
         if (flag(port.UpREQ.valid) && flag(port.UpREQ.ready)) {
@@ -129,7 +140,7 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
         else None
       }.toMap
       if (accepted.size > 1) simultaneousAccepts += 1
-      val local = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt, Boolean)]
+      val local = mutable.Map.empty[Int, Event]
       obs.req.zipWithIndex.foreach { case (row, s) =>
         val trained = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt, Boolean)]
         row.zipWithIndex.foreach { case (r, t) =>
@@ -171,20 +182,31 @@ class L2TopTrainChecker(dut: TestTop_L2Top) extends ChiselSim {
         disabledBeforeArb += trained.count(e => !e._4)
         if (enabled.nonEmpty && enabled.size != trained.size) mixedLocal += 1
         assert(flag(obs.sliceValid(s)) == enabled.nonEmpty)
-        if (enabled.nonEmpty) { assert(event(obs.sliceEvent(s)) == enabled.head); local += enabled.head }
+        if (enabled.nonEmpty) { assert(event(obs.sliceEvent(s)) == enabled.head); local(s) = enabled.head }
       }
       if (local.size > 1) simultaneousTrains += 1
       val raw = obs.req.flatten.filter(r => flag(r.train))
       if (raw.exists(r => !flag(r.event.trainEnable.get)) && local.nonEmpty) mixedGlobal += 1
-      assert(flag(obs.globalValid) == local.nonEmpty)
-      if (local.nonEmpty) assert(local.contains(event(obs.globalEvent)), s"global arbiter mixed payload ${event(obs.globalEvent)} from $local")
-      // Intent (1c-1): check the actual BOP boundary against the independently
-      // checked global event; disabled events never reach scoring/delay/RR.
-      val expectedBopValid = flag(obs.globalValid) && flag(obs.globalEvent.trainEnable.get)
-      assert(flag(dut.observation.bopTrainValid) == expectedBopValid, s"trainEnable gate mismatch cycle=$cycle")
-      if (!expectedBopValid) assert(!flag(dut.observation.bopTrainFire))
-      if (flag(obs.globalValid)) assert(flag(obs.globalEvent.trainEnable.get), "disabled global training")
-      if (flag(dut.observation.bopTrainFire)) acceptedByBop += 1
+      // FastArbiter gives priority to unserved higher indices from the
+      // previous grant, then the first occupied slice. Global ready is high.
+      val live = buffered.keys.toSeq.sorted
+      val winner = unserved.headOption.orElse(live.headOption)
+      assert(flag(obs.globalValid) == winner.nonEmpty, s"global valid mismatch cycle=$cycle live=$live")
+      val admitPBOP = dut.l2cfg.bopEnable && pbop.size < 4
+      assert(flag(dut.observation.bopTrainValid) == pbop.nonEmpty, s"PBOP occupancy mismatch cycle=$cycle")
+      pbop.headOption.foreach(pa => assert(value(dut.observation.bopTrainAddr) == pa))
+      assert(flag(dut.observation.bopTrainFire) == (pbop.nonEmpty && flag(dut.observation.bopTrainReady)))
+      if (flag(dut.observation.bopTrainFire)) {
+        pbop.dequeue()
+        acceptedByBop += 1
+      }
+      winner.foreach { i =>
+        val selected = buffered.remove(i).get
+        assert(selected._4 && event(obs.globalEvent) == selected, s"global payload mismatch cycle=$cycle slice=$i")
+        if (admitPBOP) pbop.enqueue(selected._1)
+        unserved = live.filter(_ > i)
+      }
+      local.foreach { case (i, e) => if (!buffered.contains(i)) buffered(i) = e }
     }
   }
   def report(): Unit = println(s"VA_CHECK_RESULT pass=true accepts=$accepts executions=$executions miss=$misses prefetchedHit=$hits disabled=$disabled internal=$internal lateHit=$lateHits simultaneousAccept=$simultaneousAccepts simultaneousTrain=$simultaneousTrains pending=$pending")

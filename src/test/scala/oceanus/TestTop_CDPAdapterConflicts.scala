@@ -52,6 +52,14 @@ class CDPAdapterConflictHarness(implicit p:Parameters) extends Module {
   val filter=IO(Output(Valid(new OceanusCDPTrain)));filter:=events.io.filter
   val half=IO(Output(Valid(new L2CDPHalf)));half.valid:=arb.io.out.valid;half.bits:=arb.io.out.bits
   val halfBank=IO(Output(UInt(1.W)));halfBank:=arb.io.chosen
+  // Observe the real counter after the VPN update, including repeated
+  // hits whose prefetch mark is already clear.
+  val update = read(algorithm.vpnTable.io.trainReq)
+  val counts = read(algorithm.vpnTable.metaArray)
+  val refCount = IO(Output(Valid(UInt(10.W))))
+  refCount.valid := RegNext(update.valid && !read(algorithm.vpnTable.isRefresh), false.B)
+  val prior = RegNext(update.bits)
+  refCount.bits := counts(prior.mainIdx)(prior.targetWay)(prior.subIdx).refCnt
   val ft=algorithm.filterTraining.get;val vq=algorithm.vpnTrainReqBuf
   add("enable",io.enable);add("vpnCollisions",events.vpnCollisions);add("filterCollisions",events.filterCollisions)
   add("filterQueueCount",ft.queue.io.count);add("vpnQueueCount",vq.io.count)
@@ -69,6 +77,7 @@ object TestTop_CDPAdapterConflicts extends App with ChiselSim {
     val model=new CDPRawEventReference(2,(_,_)=>BigInt(0))
     import model._
     var cycle=0
+    val counts = mutable.ArrayBuffer.empty[BigInt]
     def tick(ts:Seq[(Int,Train)]=Seq.empty,es:Seq[(Int,Meta,BigInt)]=Seq.empty,
         ls:Seq[(Int,Int,Line)]=Seq.empty,enabled:Boolean=true):Unit={
       dut.io.enable.poke(enabled)
@@ -77,12 +86,15 @@ object TestTop_CDPAdapterConflicts extends App with ChiselSim {
       dut.io.line.foreach(_.foreach(_.poke(0.U.asTypeOf(dut.io.line.head.head))))
       for((i,t)<-ts){val x=dut.io.train(i);x.valid.poke(true);x.bits.paddr.poke(t.pa);x.bits.vaddr.poke(t.va)
         x.bits.pfSource.poke(t.source);x.bits.pfDepth.poke(t.depth);x.bits.hit.poke(t.hit)
+        x.bits.prefetched.poke(t.marked);x.bits.accessed.poke(t.accessed)
         x.bits.reqSource.poke(t.req);x.bits.trainEnable.poke(t.en)}
       for((i,m,pa)<-es){val x=dut.io.evict(i);x.valid.poke(true);x.bits.paddr.poke(pa)
+        x.bits.prefetched.poke(m.marked);x.bits.accessed.poke(m.accessed)
         x.bits.pfSource.poke(m.source);x.bits.pfDepth.poke(m.depth)}
       for((b,i,l)<-ls){val x=dut.io.line(b)(i);x.valid.poke(true);x.bits.paddr.poke(l.pa)
         x.bits.pfSource.poke(l.source);x.bits.pfDepth.poke(l.depth);x.bits.isHit.poke(l.hit)
         x.bits.eventType.poke(if(l.hit)1 else 0);x.bits.data.poke(0)}
+      if(dut.refCount.valid.peek().litToBoolean) counts += dut.refCount.bits.peek().litValue
       var bits=dut.boundary.peek().litValue
       val row=dut.widths.map{case(n,w)=>val v=bits&((BigInt(1)<<w)-1);bits>>=w;n->v}.toMap
       val lines=(0 until 2).map(b=>ls.filter(_._1==b).map{case(_,i,l)=>i->l})
@@ -95,18 +107,28 @@ object TestTop_CDPAdapterConflicts extends App with ChiselSim {
     dut.reset.poke(true);dut.clock.step(8);dut.reset.poke(false)
     // Chisel RRArbiter has no reset for lastGrant. A singleton transfer
     // establishes its known history before testing simultaneous choices.
-    tick(Seq(0->Train(0x60000,0x8000,9,1,true,0,true)),
+    tick(Seq(0->Train(0x60000,0x8000,9,1,true,0,true,true,false)),
       ls=Seq((0,0,Line(0xa0000,0,0,false))))
     for(_<-0 until 30)tick()
+    for(_ <- 0 until 3) {
+      tick(Seq(0 -> Train(0x60000,0x8000,9,0,true,0,true,false,true)))
+      for(_ <- 0 until 12) tick()
+    }
+    assert(counts.toSeq == Seq(4,8,12,16), s"historical CDP VPN counts: $counts")
+    // Both states retain CDP as the source. Neither can train an eviction.
+    tick(es=Seq(2 -> Meta(true,1,9,0,false,true), 3 -> Meta(true,1,9,1,false,false),
+      4 -> Meta(true,1,9,0,true,true)).map { case (i,m) => (i,m,BigInt(0xa0000+i*64)) })
+    assert(!dut.filter.valid.peek().litToBoolean)
+    println("CDP_HISTORY_RESULT counts=4,8,12,16 excludedVictims=3")
     for(c<-0 until 80){
-      val trains=Seq(0,1,8,9).map(i=>i->Train(BigInt(0x60000+i*64),BigInt(0x8000+i),if(i==0)0 else 9,1,i!=0,0,true))
-      val evicts=Seq(2,3,10).map(i=>(i,Meta(true,1,9,1),BigInt(0x90000+i*64)))
+      val trains=Seq(0,1,8,9).map(i=>i->Train(BigInt(0x60000+i*64),BigInt(0x8000+i),if(i==0)0 else 9,1,i!=0,0,true,i!=0,false))
+      val evicts=Seq(2,3,10).map(i=>(i,Meta(true,1,9,1,true,false),BigInt(0x90000+i*64)))
       val lines=(0 until 2).flatMap(b=>Seq((b,0,Line(BigInt(0xa0000+b*64),0,0,false)),(b,1,Line(BigInt(0xb0000+b*64),0,0,false))))
       tick(trains,evicts,lines)
     }
-    tick(Seq(0->Train(0x60000,0x8000,9,1,true,MemReqSource.L1DataPrefetch.id,true)))
-    tick(Seq(1->Train(0x60040,0x8001,9,1,true,0,false)))
-    tick(Seq(0->Train(0x60000,0x8000,9,1,true,0,true)),enabled=false)
+    tick(Seq(0->Train(0x60000,0x8000,9,1,true,MemReqSource.L1DataPrefetch.id,true,true,false)))
+    tick(Seq(1->Train(0x60040,0x8001,9,1,true,0,false,true,false)))
+    tick(Seq(0->Train(0x60000,0x8000,9,1,true,0,true,true,false)),enabled=false)
     for(_<-0 until 200)tick()
     model.requireCoverage(Seq("crossTSHRTrain","crossSliceTrain","crossTSHREvict","crossSliceEvict",
       "vpnFilterDifferent","trainEvictSameCycle","usedEvictConflict","captureOneSlot","captureFull","captureSimultaneous","captureCollision"))

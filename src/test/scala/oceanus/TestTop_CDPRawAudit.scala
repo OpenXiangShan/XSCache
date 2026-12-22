@@ -203,6 +203,7 @@ class TestTopCDPRawAudit(cfg: L2Configuration)(implicit p: Parameters) extends T
     o.last:=read(CDPAuditReflect.field[Bool](t,"tshr_buffer_wen_last"))
     o.ds:=read(CDPAuditReflect.field[Bool](t,"tshr_buffer_wen_DS"))
     o.prefetchActive:=read(v.io.bopPerf.activePrefetch)
+    o.returning:=read(v.w_rd_dn_data0) || read(v.w_rd_dn_data2) || read(v.w_rd_dn_comp)
     o.enterREQ:=read(t.tshr_enter_REQ);o.reuseREQ:=read(t.io.fromAlloc.reuse.REQ)
     o.incomingSource:=read(t.io.UpRXREQ.SrcID);o.prefetchSourceID:=read(t.io.consts.pfSrcID)
     o.incomingOpcode:=read(t.io.UpRXREQ.Opcode);o.incomingData:=read(t.io.UpRXREQ.ExpCompData)
@@ -242,7 +243,7 @@ class CDPRawLifecycle(implicit val p: Parameters) extends Bundle {
   val metaMask=new L2Directory.MetaWriteMask;val metaValue=new L2Directory.Meta
   val evictState=Bool();val dealloc=Bool();val last=Bool();val ds=Bool();val rx=Bool()
   // Raw allocator/protocol observations; the host derives merged scan state.
-  val prefetchActive=Bool();val enterREQ=Bool();val reuseREQ=Bool()
+  val prefetchActive=Bool();val returning=Bool();val enterREQ=Bool();val reuseREQ=Bool()
   val incomingSource=UInt(16.W);val prefetchSourceID=UInt(16.W)
   val incomingOpcode=UInt(8.W);val incomingData=Bool()
   val train=Valid(new L2CDPTrain);val evict=Valid(new L2CDPEvict);val line=Valid(new L2CDPLine)

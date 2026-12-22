@@ -260,7 +260,7 @@ class TestTopStress(cfg: L2Configuration)(implicit p: Parameters) extends Stress
     val mask=read(t.meta_write_SNP_mask); val meta=read(t.meta_write_SNP_meta)
     val old=read(t.vPipeSNP.io.tshr_dirResult)
     snpInvalid(b)(i).valid := mask.state && meta.state===L2Directory.MetaState.I &&
-      old.hit && old.state=/=L2Directory.MetaState.I && old.pfSource=/=0.U
+      old.hit && old.state=/=L2Directory.MetaState.I && old.prefetch && !old.accessed && old.pfSource=/=0.U
     snpInvalid(b)(i).bits := old.pfSource
 
   }}

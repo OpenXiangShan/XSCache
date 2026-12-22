@@ -198,6 +198,17 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val rxsnp_meta_write_en = WireDefault(0.U.asTypeOf(new L2Directory.MetaWriteMask))
   val rxsnp_meta_write_meta = WireDefault(0.U.asTypeOf(new L2Directory.Meta))
 
+  // MainPipe.metaW_s3_b clears the mark on a direct TIP downgrade.
+  // ProbeAck/DCT uses MSHR.mp_probeack (retain mark/access, default source
+  // and depth). Capture the decision before the client can respond.
+  val probeAckMeta = RegEnable(rxsnp_fwd ||
+    (io.tshr_dirResult.state === L2Directory.MetaState.UU && io.tshr_dirResult.clients.asUInt.orR),
+    false.B, io.DnRXSNP.fire)
+  val directDowngrade = !probeAckMeta && (meta_write_shared || rxsnp_snpCleanShared) &&
+    L2Directory.MetaState.atLeastU(io.tshr_dirResult.state)
+  rxsnp_meta_write_en.prefetch := meta_write_invalid || directDowngrade
+  rxsnp_meta_write_en.accessed := meta_write_invalid
+  rxsnp_meta_write_en.pfSource := meta_write_invalid || probeAckMeta
   rxsnp_meta_write_en.state := meta_write_invalid || meta_write_shared
   rxsnp_meta_write_en.dirty := meta_write_invalid || meta_write_shared || rxsnp_snpCleanShared
   rxsnp_meta_write_en.clients.foreach(_ := meta_write_invalid)
@@ -282,6 +293,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   io.bopUselessSnoop := do_meta_write && rxsnp_meta_write_en.state &&
     rxsnp_meta_write_meta.state === L2Directory.MetaState.I && io.tshr_dirResult.hit &&
     io.tshr_dirResult.state =/= L2Directory.MetaState.I &&
+    io.tshr_dirResult.prefetch && !io.tshr_dirResult.accessed &&
     io.tshr_dirResult.pfSource =/= L2PfSource.NoWhere.U
   io.bopUselessSnoopSource := Mux(io.bopUselessSnoop, io.tshr_dirResult.pfSource, L2PfSource.NoWhere.U)
   val do_sa_snpcompack = s_snpcompack && !(w_snpresp0 || w_snpresp2 || w_ds_read || s_home_resp0 || s_home_resp2 ||

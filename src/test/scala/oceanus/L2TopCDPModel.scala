@@ -21,6 +21,7 @@ class L2CDPProbe(implicit p: Parameters) extends Bundle {
   val dataStart = Bool()
   val deallocate = Bool()
   val prefetchActive = Bool()
+  val returning = Bool()
   val prefetchSource = UInt(4.W)
   val enterREQ = Bool()
   val reuseREQ = Bool()
@@ -31,7 +32,17 @@ class L2CDPProbe(implicit p: Parameters) extends Bundle {
   val ds = Bool()
   val execute = Bool()
   val addr = UInt(48.W)
+  val oldMarked = Bool()
+  val oldAccessed = Bool()
   val oldSource = UInt(4.W)
+  val grant = Bool()
+  val merged = Bool()
+  val newMarked = Bool()
+  val newAccessed = Bool()
+  val writeMark = Bool()
+  val writeAccess = Bool()
+  val dirMarked = Bool()
+  val dirAccessed = Bool()
   val oldDepth = UInt(2.W)
   val hit = Bool()
   val consume = Bool()
@@ -72,6 +83,7 @@ object L2TopCDPObservation {
         probe.complete := read(tshr.tshr_buffer_wen_last)
         probe.dataStart := read(tshr.tshr_buffer_wen_RXDAT_0) || read(tshr.tshr_buffer_wen_RXDAT_2)
         probe.deallocate := read(tshr.tshr_dealloc)
+        probe.returning := read(req.w_rd_dn_data0) || read(req.w_rd_dn_data2) || read(req.w_rd_dn_comp)
         probe.prefetchActive := read(req.io.bopPerf.activePrefetch)
         probe.prefetchSource := read(req.io.bopPerf.activePrefetchSource)
         probe.enterREQ := read(tshr.tshr_enter_REQ)
@@ -83,6 +95,16 @@ object L2TopCDPObservation {
         probe.ds := read(tshr.tshr_buffer_wen_DS)
         probe.execute := read(req.io.UpRXREQ.valid)
         probe.addr := read(req.io.tshr_paddr)
+        probe.oldMarked := read(req.io.tshr_dirResult.prefetch)
+        probe.oldAccessed := read(req.io.tshr_dirResult.accessed)
+        probe.grant := read(req.grantHit)
+        probe.merged := read(req.mergeA)
+        probe.writeMark := read(req.io.tshr_meta_write_en.prefetch)
+        probe.writeAccess := read(req.io.tshr_meta_write_en.accessed)
+        probe.newMarked := read(req.io.tshr_meta_write_meta.prefetch)
+        probe.newAccessed := read(req.io.tshr_meta_write_meta.accessed)
+        probe.dirMarked := read(tshr.io.fromDir.META.prefetch)
+        probe.dirAccessed := read(tshr.io.fromDir.META.accessed)
         probe.oldSource := read(req.io.tshr_dirResult.pfSource)
         probe.oldDepth := read(req.io.tshr_dirResult.cdpPfDepth)
         probe.hit := read(req.io.tshr_dirResult.hit)
@@ -116,6 +138,7 @@ class L2TopCDPChecker(dut: TestTop_L2Top) extends ChiselSim {
   var deferredRefills = 0
   var consumes = 0
   val writes = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt)]
+  val readFlags = mutable.ArrayBuffer.empty[(Boolean, Boolean)]
   val reads = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt)]
   val evictions = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt)]
   val trains = mutable.ArrayBuffer.empty[(BigInt, BigInt, BigInt, Boolean)]
@@ -150,20 +173,24 @@ class L2TopCDPChecker(dut: TestTop_L2Top) extends ChiselSim {
         val key = (bank, entry)
         // Derive the merge from raw allocator acceptance and the active
         // prefetch identity, never from the RTL's merged flag/output metadata.
-        val incomingRead = Set(oceanus.compactchi.CCHIOpcode.ReadShared.opcode,
-          oceanus.compactchi.CCHIOpcode.ReadUnique.opcode).contains(value(probe.incomingOpcode).toInt)
+        val incomingRead = value(probe.incomingOpcode) == oceanus.compactchi.CCHIOpcode.ReadShared.opcode
         if(flag(probe.enterREQ) && flag(probe.reuseREQ) && flag(probe.prefetchActive) &&
-          value(probe.prefetchSource) == 9 && value(probe.incomingSource) != value(probe.prefetchSourceID) &&
+          flag(probe.returning) && value(probe.incomingSource) != value(probe.prefetchSourceID) &&
           incomingRead && flag(probe.incomingData)) {
-          assert(pending.get(key).exists(c => c._2 == 9 && !c._4), "late demand has no pending CDP refill")
+          assert(pending.get(key).exists(c => c._2 == value(probe.prefetchSource) && !c._4),
+            "late demand has no matching pending prefetch refill")
           waitingMerge += key
         }
-        if (flag(probe.execute)) pending.remove(key)
+        if (flag(probe.execute)) {
+          assert(flag(probe.merged) == (waitingMerge(key) && flag(probe.hit)), "merge qualification mismatch")
+          pending.remove(key)
+        }
         if (flag(probe.start.valid)) {
           val start = probe.start.bits
+          if (flag(start.isHit)) assert(!flag(probe.oldAccessed) && value(start.pfSource) == value(probe.oldSource))
           val old = (value(start.paddr), value(start.pfSource), value(start.pfDepth), flag(start.isHit))
           if(waitingMerge(key) && old._4) {
-            assert(old._2 == 9)
+            assert(old._2 == value(probe.oldSource) && old._3 == value(probe.oldDepth))
             pending(key) = (old._1, BigInt(0), BigInt(0), false)
             mergedPending += key
             waitingMerge -= key
@@ -215,14 +242,25 @@ class L2TopCDPChecker(dut: TestTop_L2Top) extends ChiselSim {
           if (!flag(train.trainEnable)) disabled += 1
         }
         if (flag(probe.consume)) {
-          assert(flag(probe.writeSource) && value(probe.newDepth) == 0 && value(probe.newSource) == 0)
+          assert(flag(probe.oldMarked) && !flag(probe.oldAccessed))
+          assert(flag(probe.writeSource) && flag(probe.writeMark) && flag(probe.writeAccess))
+          assert(value(probe.newDepth) == 0 && flag(probe.newAccessed))
+          assert(flag(probe.newMarked) == flag(probe.grant))
+          if (flag(probe.merged)) assert(value(probe.newSource) == 0)
+          else if (flag(probe.grant)) {
+            val src = value(probe.train.bits.reqSource).toInt
+            val mapped = Map(8 -> 2, 9 -> 3, 10 -> 1, 11 -> 4, 12 -> 5, 13 -> 6, 14 -> 7, 15 -> 8, 16 -> 9)
+            assert(value(probe.newSource) == mapped.getOrElse(src, 0))
+          } else assert(value(probe.newSource) == value(probe.oldSource))
           consumes += 1
         }
         if (flag(probe.writeSource)) writes += ((value(probe.addr), value(probe.newSource), value(probe.newDepth)))
+        if (flag(probe.dirRead)) readFlags += ((flag(probe.dirMarked), flag(probe.dirAccessed)))
         if (flag(probe.dirRead)) reads += ((value(probe.addr), value(probe.dirSource), value(probe.dirDepth)))
         if (flag(probe.evict.valid)) {
           val event = probe.evict.bits
           assert(flag(probe.hit))
+          assert(flag(event.prefetched) == flag(probe.oldMarked) && flag(event.accessed) == flag(probe.oldAccessed))
           assert(value(event.paddr) == value(probe.addr) && value(event.pfSource) == value(probe.oldSource) &&
             value(event.pfDepth) == value(probe.oldDepth))
           evictions += ((value(event.paddr), value(event.pfSource), value(event.pfDepth)))

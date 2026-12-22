@@ -96,18 +96,16 @@ object L2Directory {
     }
   }
 
-  // Preserve the old prefetched lifecycle using a fixed four-bit source:
-  // 0 means no unconsumed prefetch, 3 means the existing physical BOP.
-  // Write enables stay Boolean; SRAM bit masks must cover all four bits.
-  // Source IDs follow coupledL2/prefetch/PrefetchParameters.scala (NoWhere=0, PBOP=3).
-  // Meta: coherence state (NO tag — tag is internal to Directory)
-  // Depth shares the provenance mask: both are installed on refill, consumed
-  // together by the first demand, and retained by unrelated coherence writes.
+  // CoupledL2 MetaEntry: mark, origin of the fill and access history are
+  // independent. Source and depth share a mask (direct hits rewrite the old
+  // source with zero depth). Release may clear just the mark.
   class Meta(implicit val p: Parameters) extends Bundle with HasL2Params with HasCCHIParameters {
     val state = MetaState()
     val dirty = Bool()
     val clients = Vec(1, Bool()) // TODO: parameterize with coherent l2 client count
     val alias = UInt(paramCCHI.TagAlias_Width.W)
+    val prefetch = Bool()
+    val accessed = Bool()
     val pfSource = UInt(L2PfSource.Width.W)
     val cdpPfDepth = UInt((if (p(L2CDPObserveEnableKey)) 2 else 0).W)
   }
@@ -122,6 +120,8 @@ object L2Directory {
     val dirty = Bool()
     val clients = Vec(1, Bool()) // TODO: parameterize with coherent l2 client count
     val alias = Bool()
+    val prefetch = Bool()
+    val accessed = Bool()
     val pfSource = Bool()
 
     def any = this.asUInt.orR
@@ -130,6 +130,8 @@ object L2Directory {
       when (state) { dst.state := src.state }
       when (dirty) { dst.dirty := src.dirty }
       when (alias) { dst.alias := src.alias }
+      when (prefetch) { dst.prefetch := src.prefetch }
+      when (accessed) { dst.accessed := src.accessed }
       when (pfSource) { dst.pfSource := src.pfSource; dst.cdpPfDepth := src.cdpPfDepth }
       clients.zip(dst.clients.zip(src.clients)).foreach { case (mask, (dst, src)) => when (mask) { dst := src } }
     }
@@ -139,6 +141,8 @@ object L2Directory {
       when (state) { dstFlag.state := true.B }
       when (dirty) { dstFlag.dirty := true.B }
       when (alias) { dstFlag.alias := true.B }
+      when (prefetch) { dstFlag.prefetch := true.B }
+      when (accessed) { dstFlag.accessed := true.B }
       when (pfSource) { dstFlag.pfSource := true.B }
       clients.zip(dstFlag.clients).foreach { case (mask, dst) => when (mask) { dst := true.B } }
     }
@@ -147,6 +151,8 @@ object L2Directory {
       when (!state) { dst.state := src.state }
       when (!dirty) { dst.dirty := src.dirty }
       when (!alias) { dst.alias := src.alias }
+      when (!prefetch) { dst.prefetch := src.prefetch }
+      when (!accessed) { dst.accessed := src.accessed }
       when (!pfSource) { dst.pfSource := src.pfSource; dst.cdpPfDepth := src.cdpPfDepth }
       clients.zip(dst.clients.zip(src.clients)).foreach { case (mask, (dst, src)) => when (!mask) { dst := src } }
     }
@@ -413,6 +419,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   initMeta.state := L2Directory.MetaState.I
   initMeta.dirty := false.B
   initMeta.alias := 0.U
+  initMeta.prefetch := false.B
+  initMeta.accessed := false.B
   initMeta.pfSource := L2PfSource.NoWhere.U
   initMeta.cdpPfDepth := 0.U
   initMeta.clients.foreach(_ := false.B)
@@ -424,8 +432,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   initMask.meta.state := Fill(2, true.B)
   initMask.meta.dirty := true.B
   initMask.meta.alias := Fill(2, true.B)
+  initMask.meta.prefetch := true.B
+  initMask.meta.accessed := true.B
   initMask.meta.pfSource := Fill(L2PfSource.Width, true.B)
-  initMask.meta.cdpPfDepth := Fill(2, true.B)
+  val depthWidth = initMeta.cdpPfDepth.getWidth
+  initMask.meta.cdpPfDepth := (if (depthWidth == 0) 0.U else Fill(depthWidth, true.B))
   initMask.meta.clients.foreach(_ := true.B)
   val initWayMask = Fill(ways, true.B)
   when(initActive) {
@@ -566,8 +577,10 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
   wbMask.meta.state := Fill(2, winReq.META_WEN.state)
   wbMask.meta.dirty := winReq.META_WEN.dirty
   wbMask.meta.alias := Fill(2, winReq.META_WEN.alias)
+  wbMask.meta.prefetch := winReq.META_WEN.prefetch
+  wbMask.meta.accessed := winReq.META_WEN.accessed
   wbMask.meta.pfSource := Fill(L2PfSource.Width, winReq.META_WEN.pfSource)
-  wbMask.meta.cdpPfDepth := Fill(2, winReq.META_WEN.pfSource)
+  wbMask.meta.cdpPfDepth := (if (depthWidth == 0) 0.U else Fill(depthWidth, winReq.META_WEN.pfSource))
   wbMask.meta.clients.zip(winReq.META_WEN.clients).foreach { case (m, w) => m := w }
 
   val dirWriteValid = initActive || isDirWb
@@ -839,6 +852,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params {
       o.META.dirty   := entry_s3.meta.dirty
       o.META.clients := entry_s3.meta.clients
       o.META.alias   := entry_s3.meta.alias
+      o.META.prefetch := entry_s3.meta.prefetch
+      o.META.accessed := entry_s3.meta.accessed
       o.META.pfSource := entry_s3.meta.pfSource
       o.META.cdpPfDepth := entry_s3.meta.cdpPfDepth
       o.META.way     := way_s3

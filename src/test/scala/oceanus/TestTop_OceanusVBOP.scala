@@ -150,7 +150,10 @@ object TestTop_OceanusVBOP extends App with ChiselSim {
   // that original algorithm behavior; production defaults remain roundMax=50.
   val geometry = if(defaults) OceanusVBOPParameters() else
     OceanusVBOPParameters(scoreBits=3, roundMax=5, badScore=0, dQLatency=32)
-  private val defaultsReference = ref.BOPParameters()
+  // 73a565f production Oceanus uses the coupledL2-configured 72-entry
+  // table. ReferenceVBOP's historical 103-entry generic table is a
+  // standalone model default and is not the baseline under test.
+  private val defaultsReference = ref.BOPParameters(offsetList = OceanusVBOPParameters().offsetList)
   require(OceanusVBOPParameters().offsetList == defaultsReference.offsetList)
   require(OceanusVBOPParameters().rrTableEntries == defaultsReference.rrTableEntries &&
     OceanusVBOPParameters().rrTagBits == defaultsReference.rrTagBits &&

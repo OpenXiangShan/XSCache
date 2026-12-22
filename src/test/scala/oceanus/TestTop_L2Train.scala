@@ -155,13 +155,11 @@ object TestTop_L2Train extends App with ChiselSim {
     cold.grouped(2).zipWithIndex.foreach { case (pair, group) =>
       pair.zipWithIndex.foreach { case (a, port) => add(port, a, group * 4) }
       drain()
-      // First hit has a fresh VPN/reqSource; odd txn makes trainEnable=false
-      // for these page-aligned-offset addresses. The existing lossy global
-      // arbiter accepts one of the simultaneous cold trains: exactly one
-      // target was prefetched, while the other target is a new demand miss.
+      // Both enabled cold events survive simultaneous arrival in their
+      // respective slice buffers. Both targets must subsequently hit.
       val before = dn.trainChecker.hits
       pair.zipWithIndex.foreach { case (a, port) => add(port, a + 0x80, group * 4 + 1) }
-      drain(); assert(dn.trainChecker.hits - before == 1, s"one BOP target per simultaneous pair: hits=${dn.trainChecker.hits - before}")
+      drain(); assert(dn.trainChecker.hits - before == pair.size, s"missing BOP target in simultaneous pair: hits=${dn.trainChecker.hits - before}")
     }
     // Intent (audit-fix-1): real requests execute simultaneously on two slices;
     // the lower slice is disabled, and the higher slice must train unchanged.

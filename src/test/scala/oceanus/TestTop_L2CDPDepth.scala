@@ -116,9 +116,10 @@ object TestTop_L2CDPDepth extends App with ChiselSim {
       tick(); up.clearUpReq(); txn += 1
       drain()
     }
-    def readback(addr: BigInt, source: Int, depth: Int): Unit = {
+    def readback(addr: BigInt, source: Int, depth: Int, accessed: Boolean): Unit = {
       val before = cdp.reads.size
       request(addr, stash = true)
+      assert(cdp.readFlags.drop(before).toSeq == Seq((!accessed, accessed)))
       assert(cdp.reads.drop(before).toSeq == Seq((addr, BigInt(source), BigInt(depth))),
         s"depth SRAM readback addr=$addr got=${cdp.reads.drop(before)} expected=$source/$depth")
     }
@@ -141,22 +142,30 @@ object TestTop_L2CDPDepth extends App with ChiselSim {
       val addr = BigInt(0x20040 + depth * 0x100)
       prefetch(addr, depth)
       assert(cdp.writes.contains((addr, BigInt(9), BigInt(depth))))
-      readback(addr, 9, depth)
+      readback(addr, 9, depth, accessed = false)
       val before = downstream.size
       request(addr)
       assert(downstream.size == before)
       assert(cdp.trains.contains((addr, BigInt(9), BigInt(depth), true)))
-      readback(addr, 0, 0)
+      readback(addr, 9, 0, accessed = true)
+      val scans = cdp.hits
+      val useful = value(dut.observation.bopPerfCountBySlice(0)(L2BOPPerf.Useful))
+      val trainCount = value(dut.observation.prefetchedHitTrainCount)
+      val beforeTrains = cdp.trains.size
+      for (_ <- 0 until 3) request(addr)
       request(addr, disabled = true)
-      assert(cdp.trains.last == ((addr, BigInt(0), BigInt(0), true)))
-      println(s"CDP_DEPTH_PHASE pass=true depth=$depth SRAM=true oldMeta=true clear=true")
+      assert(cdp.trains.drop(beforeTrains).toSeq == Seq.fill(4)((addr, BigInt(9), BigInt(0), true)))
+      assert(cdp.hits == scans && scans == depth + 1)
+      assert(useful == depth + 1 && value(dut.observation.bopPerfCountBySlice(0)(L2BOPPerf.Useful)) == useful)
+      assert(value(dut.observation.prefetchedHitTrainCount) == trainCount && downstream.size == before)
+      println(s"CDP_DEPTH_PHASE pass=true depth=$depth SRAM=true trainingSource=9 accessed=true repeatedScans=0")
     }
     val lateAddr = BigInt(0x38040)
     prefetch(lateAddr, 3, wait = false)
     while (!downstream.contains(lateAddr)) tick()
     request(lateAddr)
     assert(cdp.trains.contains((lateAddr, BigInt(9), BigInt(3), true)))
-    readback(lateAddr, 0, 0)
+    readback(lateAddr, 0, 0, accessed = true)
     val beforeEvict = cdp.evictions.size
     // Keep the original six real evictions after filling one physical set.
     // The default 4-way/128-set/one-slice addresses remain unchanged.
@@ -184,7 +193,7 @@ object TestTop_L2CDPDepth extends App with ChiselSim {
         s"victim PA/old Meta mismatch: $addr $source $depth")
     }
     cdp.report()
-    assert(cdp.forwarded >= 1 && cdp.hits >= 4 && cdp.mergedScans == 1 && checkedBeats == 20 && cdp.disabled >= 4)
+    assert(cdp.forwarded >= 1 && cdp.hits >= 4 && cdp.mergedScans == 1 && checkedBeats == 44 && cdp.disabled >= 4)
     println(s"CDP_DEPTH_RESULT pass=true depths=0,1,2,3 lateRBE=true ordinaryDisabledHits=4 victims=${victims.size} checkedBeats=$checkedBeats")
   }
 }

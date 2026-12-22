@@ -9,8 +9,8 @@ import utility.MemReqSource
 // train arbiter. Cache observations are Valid pulses, so select eligible VPN
 // and Filter events independently and count every unselected pulse. Neither
 // arbiter can stall the cache. Used and victim PA events are never combined.
-// MainPipe.scala:731 accepts ordinary demand hits; :734-737 accepts only
-// unused CDP victims. Here first demand consumption clears the source mark.
+// MainPipe.scala:735-746 accepts ordinary demand hits for VPN training
+// and only marked, unaccessed CDP victims for Filter eviction training.
 // Victim observations have no refiller reqSource/needHint: use deterministic
 // CDP reqSource and trainEnable=true (registered C5 event-contract deviation).
 class L2CDPCacheEvents(ports: Int)(implicit p: Parameters) extends Module {
@@ -30,7 +30,7 @@ class L2CDPCacheEvents(ports: Int)(implicit p: Parameters) extends Module {
     val eligible = io.enable && t.valid && t.bits.trainEnable &&
       t.bits.reqSource =/= MemReqSource.L1DataPrefetch.id.U
     val mapped = OceanusCDPTrain.fromVpnEvent(t.bits)
-    mapped.prefetched := t.bits.pfSource =/= L2PfSource.NoWhere.U
+    mapped.prefetched := t.bits.prefetched
     mapped.isUsed := t.bits.hit
     vpnArb.io.in(i).valid := eligible
     vpnArb.io.in(i).bits := mapped
@@ -38,7 +38,8 @@ class L2CDPCacheEvents(ports: Int)(implicit p: Parameters) extends Module {
     filterArb.io.in(i).bits := mapped
     val e = io.evict(i)
     val victim = filterArb.io.in(i + ports)
-    victim.valid := io.enable && e.valid && e.bits.pfSource === L2PfSource.CDP.U
+    victim.valid := io.enable && e.valid && e.bits.prefetched && !e.bits.accessed &&
+      e.bits.pfSource === L2PfSource.CDP.U
     victim.bits := 0.U.asTypeOf(victim.bits)
     victim.bits.evictPaddr := e.bits.paddr
     victim.bits.pfSource := e.bits.pfSource

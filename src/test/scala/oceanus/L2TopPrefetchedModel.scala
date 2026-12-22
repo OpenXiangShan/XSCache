@@ -45,6 +45,8 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       val fillUC = name.endsWith("-uc")
       val variant = name.stripPrefix("bop-2c-").stripSuffix(if (fillUC) "-uc" else "-sc")
       require(Set("readshared", "readunique", "makeunique", "makeunique-miss", "external-stash", "replacement", "stashunique-hit", "stashshared-hit", "stashunique-dirty", "useless-evict", "useless-snoop", "redundant-resident").contains(variant))
+      val upgrade = !fillUC && Set("readunique", "makeunique")(variant)
+      val acquireCase = Set("readshared", "readunique", "makeunique")(variant)
       val stashPreserve = variant.startsWith("stash")
       val stashUpgrade = stashPreserve && variant != "stashshared-hit"
       val dirtyUpgrade = variant == "stashunique-dirty"
@@ -94,18 +96,16 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       // Expectations established before simulation:
       // D=0x10000 miss trains once and production BOP(badScore=0, offset=2)
       // fills P=D+2*64=0x10080 with prefetched=1, state SC->S / UC->UU, clean.
-      // RS/RU/MU first P hit reads SRAM bit=1, trains once using OLD meta, clears
-      // bit, and creates one additional prefetch P+0x80 in set 4. Second P hit
-      // reads SRAM bit=0 and never trains. Final external StashShared hit reads
-      // bit=0 and neither trains nor clears/sets. Total training=2 (D + first P),
-      // internal prefetch fills=2; RS/RU return 2 beats per hit, MU one Comp.
+      // Direct hits clear the mark but retain PBOP. An S-to-U grant
+      // inherits the mark with source zero. Its next direct hit trains
+      // once more, without another useful event.
       // AcquirePerm is included in coupledL2 MainPipe:173,759-766 -> MU trains.
       // Use nondefault pfSrcID=3 to verify the entire consts path (smoke uses 1).
       // External StashShared: SrcID=0 != pfSrcID=3; first fills P with bit=0,
       // second SRAM hit reads 0; train=0, internal fills=0, no upstream response.
       // Replacement: P(set 2) is inserted in way 0. External stash 0x12080,
       // 0x14080,0x16080 fill ways 1,2,3 without training or client presence.
-      // PLRU touches 0,1,2,3 leave victim way 0. Demand 0x18080(set 2) must pick
+      // DRRIP inserts all four at RRPV 0, so the first victim is way 0. Demand 0x18080(set 2) must pick
       // P with SRAM victim bit=1 and install a NEW tag with bit=0 AND mask=1.
       // Final external StashShared hit on 0x18080 must read bit=0 from SRAM.
       // Total train=2 (D + replacement miss); two BOP prefetch fills use sets 2,4.
@@ -126,8 +126,8 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       // issued_downstream=0, useful=0. Its silent hit must not re-mark P.
       // Useless eviction: four cold demands D=0x10000/12000/14000/16000
       // produce internal P=D+0x80 in the SAME set 2, prefetched=1, S, no clients.
-      // Four empty ways fill, PLRU order 0,1,2,3 => victim 0. Demand misses
-      // 0x18080 and 0x1a080 then replace prefetched ways 0 and 2 respectively.
+      // After four invalid fills all RRPVs are zero. Way 0 wins the tie.
+      // Its valid replacement ages ways 1..3 to 3, so way 1 wins next.
       // Each replacement counts once at the victim host's actual valid->I
       // REQ meta write: useless_evict=2, not at ReplRd or EVB acceptance.
       // Six trains produce six downstream internal prefetches; none is useful.
@@ -143,6 +143,7 @@ object TestTop_L2Prefetched extends App with ChiselSim {
       val snpQ = mutable.Queue.empty[PendingSnpRsp]
       // Check exact raw source at committed fills, first demand consumption,
       // and external Stash SRAM readbacks, preserving the existing stimulus.
+      val landedAccess = mutable.Map.empty[BigInt, Boolean]
       val landedSource = mutable.Map.empty[BigInt, BigInt]
       val sourceReads = mutable.ArrayBuffer.empty[(Boolean, BigInt)]
       val landed = mutable.Map.empty[BigInt, (BigInt, Boolean)]
@@ -212,7 +213,12 @@ object TestTop_L2Prefetched extends App with ChiselSim {
           trainCount += 1
           println(s"BOP_2C_TRAIN cycle=$cycle addr=0x${value(dut.observation.bopTrainAddr).toString(16)}")
         }
-        usefulCount += value(dut.observation.prefetchedHitTrainCount).toInt
+        dut.observation.dirProbeBySlice(0).foreach { d =>
+          if (flag(d.rxReqFire) && flag(d.dirResultHit) && flag(d.dirResultPrefetched) &&
+              !flag(d.dirResultAccessed) && current >= 0 && value(d.tshrPaddr) == requests(current).addr &&
+              Set(CCHIOpcode.ReadShared.opcode, CCHIOpcode.ReadUnique.opcode, CCHIOpcode.MakeUnique.opcode)
+                .contains(requests(current).opcode.toInt)) usefulCount += 1
+        }
         dut.observation.dirProbeBySlice(0).foreach { d =>
           val addr = value(d.tshrPaddr)
           // Keep the existing lifecycle oracle and independently check the widened encoding.
@@ -229,6 +235,7 @@ object TestTop_L2Prefetched extends App with ChiselSim {
             assert(value(d.pRxReqPfSource) == 3, "BOP request must carry source=3")
             assert(!flag(d.upTxRspFire) && !flag(d.upTxDatFire), "internal Stash must have no upstream return consumer")
           }
+          if (flag(d.dirWbLand)) landedAccess(addr) = flag(d.dirResultAccessed)
           if (flag(d.dirWbLand)) landedSource(addr) = value(d.dirResultPfSource)
           if (flag(d.dirWbLand)) resident(addr) = value(d.dirResultState) != 0 && flag(d.dirResultPrefetched)
           if (flag(d.dirWbLand)) landed(addr) = (value(d.dirResultState), flag(d.dirResultPrefetched))
@@ -325,7 +332,7 @@ object TestTop_L2Prefetched extends App with ChiselSim {
             assert(perf(L2BOPPerf.UselessEvict) == 0)
             assert(resident.count(_._2) == index + 1)
           } else {
-            val expectedVictim = if (index == 4) target else BigInt("14080", 16)
+            val expectedVictim = if (index == 4) target else BigInt("12080", 16)
             assert(victims.toSeq == Seq((expectedVictim, true)), s"prefetched victim=$victims expected=$expectedVictim")
             assert(perf(L2BOPPerf.UselessEvict) == index - 3)
             assert(resident.count(_._2) == 4)
@@ -372,21 +379,27 @@ object TestTop_L2Prefetched extends App with ChiselSim {
             assert(landed(r.addr)._2 == false)
           }
         } else {
-          assert(reads.toSeq == Seq((true, index == 1)), s"first/second hit SRAM reads=$reads")
-          assert(trainCount - beforeTrain == (if (index == 1) 1 else 0))
-          assert(landed(target)._2 == false)
+          assert(reads.toSeq == Seq((true, index == 1 || (upgrade && index == 2))), s"first/second hit SRAM reads=$reads")
+          assert(trainCount - beforeTrain == (if (index == 1 || (upgrade && index == 2)) 1 else 0))
+          assert(landed(target)._2 == (upgrade && index == 1))
+          assert(landedAccess(target) && usefulCount == 1)
         }
-        // Literal source expectations independently strengthen the Boolean lifecycle oracle.
-        assert(sourceReads.toSeq == reads.map { case (hit, prefetched) => (hit, if (prefetched) BigInt(3) else BigInt(0)) }.toSeq)
-        landed.foreach { case (a, (_, prefetched)) =>
-          assert(landedSource(a) == (if (prefetched) 3 else 0), s"committed source mismatch at $a")
+        // Hit readbacks must match the previous commit. These cold misses read zero.
+        assert(sourceReads.size == reads.size)
+        sourceReads.zip(reads).foreach { case ((hit, src), (readHit, _)) =>
+          assert(hit == readHit && src == (if (hit) sourceBefore else BigInt(0)))
+        }
+        landed.foreach { case (a, (state, _)) =>
+          val expected = if (state == 0 || !internalFills(a) || (a == target && upgrade && index >= 1)) 0 else 3
+          assert(landedSource(a) == expected, s"committed source mismatch at $a expected=$expected")
         }
         if (index == 0 && variant != "external-stash" && variant != "redundant-resident")
           assert(landedSource(target) == 3, "BOP refill must commit source=3")
-        if ((Set("readshared", "readunique", "makeunique").contains(variant) && index == 1) ||
+        if ((acquireCase && index == 1) ||
             (stashPreserve && index == 3)) {
           assert(sourceReads.toSeq == Seq((true, BigInt(3))))
-          assert(landedSource(target) == 0, "first demand hit must consume source to zero")
+          assert(landedSource(target) == (if (upgrade) 0 else 3) && landedAccess(target))
+          assert(landed(target)._2 == upgrade)
         }
         if (stash) {
           assert(landedSource.getOrElse(r.addr, BigInt(0)) == sourceBefore,
@@ -407,11 +420,12 @@ object TestTop_L2Prefetched extends App with ChiselSim {
           assert(perf(L2BOPPerf.UselessSnoop) == 1)
           nextSnoopTxn += 1
         }
-        assert(landed(target) == ((BigInt(0), true)), "SNP invalidation preserves stale bit but state=I")
+        assert(landed(target) == ((BigInt(0), false)) && !landedAccess(target) && landedSource(target) == 0,
+          "invalidated line must clear mark, source and access")
       }
-      val expectedTrains = if (variant == "useless-evict") 6 else if (variant == "useless-snoop" || variant == "redundant-resident") 1 else if (variant == "external-stash") 0 else if (variant == "makeunique-miss") 1 else 2
+      val expectedTrains = if (variant == "useless-evict") 6 else if (variant == "useless-snoop" || variant == "redundant-resident") 1 else if (variant == "external-stash") 0 else if (variant == "makeunique-miss") 1 else if (upgrade) 3 else 2
       assert(trainCount == expectedTrains)
-      assert(internalFills.size == (if (variant == "redundant-resident") 0 else expectedTrains))
+      assert(internalFills.size == (if (variant == "redundant-resident") 0 else if (upgrade) 2 else expectedTrains))
       if (!variant.startsWith("useless") && variant != "redundant-resident" && variant != "external-stash" && variant != "makeunique-miss") assert(internalFills.toSet == Set(target,
         (if (variant == "replacement") replacement else target) + 0x80))
       if (variant == "redundant-resident") {
@@ -424,7 +438,7 @@ object TestTop_L2Prefetched extends App with ChiselSim {
         assert(resident.count(_._2) == (if (variant == "useless-evict") 4 else 0))
         if (variant == "useless-evict") {
           assert(resident.collect { case (a, true) => a }.toSet ==
-            Seq("12080", "16080", "18100", "1a100").map(BigInt(_, 16)).toSet)
+            Seq("14080", "16080", "18100", "1a100").map(BigInt(_, 16)).toSet)
         }
         println(s"BOP_USELESS_RESULT pass=true case=$name " + L2BOPPerf.names.zip(perf).map { case (n,v) => s"$n=$v" }.mkString(" ") +
           s" resident=${resident.count(_._2)} snoopResponses=$snoopResponses")

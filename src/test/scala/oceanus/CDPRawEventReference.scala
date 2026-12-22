@@ -11,8 +11,11 @@ import utility.MemReqSource
 // memory establish raw events. No DUT train/evict/capture output feeds prediction.
 // Losing pulses disappear at the two separate RR arbiters, before admission.
 class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int = 8, sets: Int = 128) extends ChiselSim {
-  case class Meta(hit: Boolean=false,state: Int=0,source: Int=0,depth: Int=0)
-  case class Train(pa: BigInt,va: BigInt,source: Int,depth: Int,hit: Boolean,req: Int,en: Boolean)
+  case class Meta(hit: Boolean=false,state: Int=0,source: Int=0,depth: Int=0,
+    marked: Boolean=false,accessed: Boolean=false) {
+    def unusedCdp: Boolean = marked && !accessed && source == 9
+  }
+  case class Train(pa: BigInt,va: BigInt,source: Int,depth: Int,hit: Boolean,req: Int,en: Boolean,marked: Boolean,accessed: Boolean)
   case class Line(pa: BigInt,source: Int,depth: Int,hit: Boolean)
   case class Half(line: Line,high: Boolean)
   case class Selected(pa: BigInt=0,va: BigInt=0,victim: BigInt=0,source: Int=0,hit: Boolean=false,
@@ -65,8 +68,9 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
           assert(pa==addr && (!observePrefetch || ((va>>6)==num(p+".context.vpn")*64+(addr>>6&63) && rs==num(p+".context.reqSource") && en==bit(p+".context.trainEnable"))),s"M2 upstream context cycle=$cycle key=$k")
           if(opcode==CCHIOpcode.ReadOnce.opcode) hit("ReadOnce")
         }
-        if(observePrefetch && demand && read) train+=((bank*tshrs+i,Train(addr,(num(p+".context.vpn")<<6)|(addr>>6&63),if(old.hit) old.source else 0,if(old.hit) old.depth else 0,old.hit,num(p+".context.reqSource").toInt,bit(p+".context.trainEnable"))))
-        val isHit=demand && old.hit && Set(9,L2PfSource.SMS,2,3)(old.source) &&
+        if(observePrefetch && demand && read) train+=((bank*tshrs+i,Train(addr,(num(p+".context.vpn")<<6)|(addr>>6&63),if(old.hit) old.source else 0,if(old.hit) old.depth else 0,old.hit,num(p+".context.reqSource").toInt,bit(p+".context.trainEnable"),old.hit && old.marked,old.hit && old.accessed)))
+        val isHit=demand && old.hit && (mergedWait(bank)(i) ||
+          (!old.accessed && Set(9,L2PfSource.SMS,2,3)(old.source))) &&
           Set(CCHIOpcode.ReadShared.opcode,CCHIOpcode.ReadUnique.opcode)(opcode) && bit(req+".ExpCompData")
         val refill= !old.hit && Set(CCHIOpcode.ReadShared.opcode,CCHIOpcode.ReadUnique.opcode,CCHIOpcode.StashShared.opcode,CCHIOpcode.StashUnique.opcode)(opcode)
         if(observePrefetch && (isHit || refill)) {
@@ -75,14 +79,13 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
             if(isHit) old.depth else if(pf) ((num(req+".TxnID")>>2)&3).toInt else 0,isHit))
         }
       }
-      // M5: a data demand accepted into a live CDP prefetch RBE owns a
+      // M5: a shared demand accepted before a read Hint completes owns a
       // default-meta refill scan when it executes. Training keeps old meta.
       // Derive this from allocator acceptance and the host's pending identity.
       val mergeEnter=bit(p+".enterREQ") && bit(p+".reuseREQ") &&
         num(p+".incomingSource")!=num(p+".prefetchSourceID") &&
-        Set(CCHIOpcode.ReadShared.opcode,CCHIOpcode.ReadUnique.opcode)(num(p+".incomingOpcode").toInt) &&
-        bit(p+".incomingData") && bit(p+".prefetchActive") &&
-        pending(bank)(i).exists(x=>x.source==9 && !x.hit)
+        num(p+".incomingOpcode")==CCHIOpcode.ReadShared.opcode && bit(p+".returning") &&
+        bit(p+".incomingData") && bit(p+".prefetchActive")
       val mergeWaiting=mergedWait(bank)(i) || mergeEnter
       val mergedStart=mergedWait(bank)(i) && start.exists(_.hit)
       if(mergedStart) { start=start.map(x=>x.copy(source=0,depth=0,hit=false));hit("mergedScans") }
@@ -91,6 +94,7 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
       expectedTrain.foreach { t=>
         val b=p+".train.bits"
         assert(num(b+".paddr")==t.pa && num(b+".vaddr")==t.va && num(b+".pfSource")==t.source && num(b+".pfDepth")==t.depth && bit(b+".hit")==t.hit && num(b+".reqSource")==t.req && bit(b+".trainEnable")==t.en,s"M2 raw train fields cycle=$cycle")
+        assert(bit(b+".prefetched")==t.marked && bit(b+".accessed")==t.accessed)
         if(t.req==MemReqSource.L1DataPrefetch.id) hit("L1DataPrefetch")
         if(!t.en) hit("trainEnable0")
       }
@@ -98,8 +102,9 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
       assert(bit(p+".evict.valid")== (observePrefetch && e),s"M2 eviction lifecycle cycle=$cycle bank=$bank tshr=$i old=$old")
       if(e) {
         if (observePrefetch) assert(num(p+".evict.bits.paddr")==addr && num(p+".evict.bits.pfSource")==old.source && num(p+".evict.bits.pfDepth")==old.depth)
+        if (observePrefetch) assert(bit(p+".evict.bits.prefetched")==old.marked && bit(p+".evict.bits.accessed")==old.accessed)
         val resident=residentLines.get(addr)
-        assert(resident.exists(m=>m.state!=0 && m.source==old.source && m.depth==old.depth),
+        assert(resident.exists(m=>m.state!=0 && m.source==old.source && m.depth==old.depth && m.marked==old.marked && m.accessed==old.accessed),
           s"M2 victim lifecycle PA=$addr old=$old resident=$resident history=${residentHistory.mkString(";")}")
         history(s"evict cycle=$cycle bank=$bank tshr=$i addr=$addr old=$old");residentLines.remove(addr)
         evict+=((bank*tshrs+i,old,addr));hit("evictions")
@@ -125,12 +130,17 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
       if(expectedLine.nonEmpty) pending(bank)(i)=None
       if(bit(p+".rx")||bit(p+".dealloc")) full(bank)(i)=false
       if(bit(p+".last")||bit(p+".ds")) full(bank)(i)=true
-      if(bit(p+".dirRead")) { val m=p+".dirMeta";metas(bank)(i)=Meta(bit(m+".hit"),num(m+".state").toInt,num(m+".pfSource").toInt,num(m+".cdpPfDepth").toInt) }
-      if(exec && demand && read && old.hit) residentLines.get(addr).foreach(m=>residentLines(addr)=m.copy(source=0,depth=0))
+      if(bit(p+".dirRead")) { val m=p+".dirMeta";metas(bank)(i)=Meta(bit(m+".hit"),num(m+".state").toInt,num(m+".pfSource").toInt,num(m+".cdpPfDepth").toInt,bit(m+".prefetch"),bit(m+".accessed")) }
       // Local masked writes change the old-meta view before directory commit.
       var m=metas(bank)(i)
       if(bit(p+".metaMask.state")) m=m.copy(state=num(p+".metaValue.state").toInt,hit=num(p+".metaValue.state")!=0)
       if(bit(p+".metaMask.pfSource")) m=m.copy(source=num(p+".metaValue.pfSource").toInt,depth=num(p+".metaValue.cdpPfDepth").toInt)
+      if(bit(p+".metaMask.prefetch")) m=m.copy(marked=bit(p+".metaValue.prefetch"))
+      if(bit(p+".metaMask.accessed")) m=m.copy(accessed=bit(p+".metaValue.accessed"))
+      if(exec && demand && read && old.hit) {
+        assert(m.accessed && m.depth==0)
+        residentLines.get(addr).foreach(r=>residentLines(addr)=r.copy(source=m.source,depth=0,marked=m.marked,accessed=true))
+      }
       metas(bank)(i)=m
       if(bit(p+".dirWrite")) {
         val w=p+".write";val key=(bank,((num(w+".PADDR")>>6)&(sets-1)).toInt,num(w+".WAY").toInt)
@@ -138,6 +148,8 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
         var dm=previous._2
         if(bit(w+".META_WEN.state")) dm=dm.copy(state=num(w+".META.state").toInt,hit=num(w+".META.state")!=0)
         if(bit(w+".META_WEN.pfSource")) dm=dm.copy(source=num(w+".META.pfSource").toInt,depth=num(w+".META.cdpPfDepth").toInt)
+        if(bit(w+".META_WEN.prefetch")) dm=dm.copy(marked=bit(w+".META.prefetch"))
+        if(bit(w+".META_WEN.accessed")) dm=dm.copy(accessed=bit(w+".META.accessed"))
         val line=if(bit(w+".TAG_WEN")) num(w+".PADDR") else previous._1
         directory(key)=(line,dm)
         history(s"write cycle=$cycle bank=$bank tshr=$i addr=$line pa=${num(w+".PADDR")} tag=${bit(w+".TAG_WEN")} way=${num(w+".WAY")} state=$dm")
@@ -159,9 +171,9 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
     if(evict.size>1) {hit("multiEvict");if(evict.map(_._1/tshrs).distinct.size>1) hit("crossSliceEvict");if(evict.groupBy(_._1/tshrs).values.exists(_.size>1)) hit("crossTSHREvict")}
     if(train.nonEmpty && evict.nonEmpty) hit("trainEvictSameCycle")
     val eligible=train.filter(t=>enabled && t._2.en && t._2.req!=MemReqSource.L1DataPrefetch.id)
-    def mapped(t: Train)=Selected(t.pa,t.va,source=t.source,hit=t.hit,prefetched=t.source!=0,req=t.req,en=t.en,vpn=true,used=t.hit)
+    def mapped(t: Train)=Selected(t.pa,t.va,source=t.source,hit=t.hit,prefetched=t.marked,req=t.req,en=t.en,vpn=true,used=t.hit)
     val vs=eligible.map(t=>t._1->mapped(t._2)).toMap
-    val fs=(eligible.filter(_._2.hit).map(t=>t._1->mapped(t._2))++evict.filter(e=>enabled && e._2.source==9).map { e=>
+    val fs=(eligible.filter(_._2.hit).map(t=>t._1->mapped(t._2))++evict.filter(e=>enabled && e._2.unusedCdp).map { e=>
       (e._1+slices*tshrs)->Selected(victim=e._3,source=9,prefetched=true,req=MemReqSource.Prefetch2L2CDP.id,en=true,evict=true)
     }).toMap
     val vi=rr(vs.keys.toSeq.sorted,vpnLast);val fi=rr(fs.keys.toSeq.sorted,filterLast)
@@ -173,7 +185,7 @@ class CDPRawEventReference(slices: Int, memory: (BigInt,Int)=>BigInt, tshrs: Int
     }
     compare(selectedVpn,vi.map(vs));compare(selectedFilter,fi.map(fs))
     if(vi.nonEmpty && fi.nonEmpty && vi!=fi) hit("vpnFilterDifferent")
-    if(eligible.exists(_._2.hit) && evict.exists(_._2.source==9)) hit("usedEvictConflict")
+    if(eligible.exists(_._2.hit) && evict.exists(_._2.unusedCdp)) hit("usedEvictConflict")
     assert(row("vpnCollisions")==vpnCollisions && row("filterCollisions")==filterCollisions)
     vpnCollisions+=vs.size-vi.size;filterCollisions+=fs.size-fi.size
     vi.foreach(vpnLast=_);fi.foreach(filterLast=_)

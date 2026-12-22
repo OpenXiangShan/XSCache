@@ -217,6 +217,8 @@ class L2TopDirTimingProbeEntry extends Bundle {
   val metaWrReqMetaPfSource = UInt(4.W)
   val dirResultPrefetched = Bool()
   val fromDirMetaPrefetched = Bool()
+  val fromDirMetaAccessed = Bool()
+  val dirResultAccessed = Bool()
   val fromDirReplPaddr = UInt(48.W)
   val tagWrite = Bool()
   val metaWrReqPrefetched = Bool()
@@ -775,13 +777,15 @@ object L2TopObservation {
     probe.dirResultHit := boreRead(dirResult.hit)
     probe.dirResultPfSource := boreRead(dirResult.pfSource)
     probe.fromDirMetaPfSource := boreRead(proxyDir.io.fromDir.META.pfSource)
-    probe.dirResultPrefetched := probe.dirResultPfSource =/= 0.U
-    probe.fromDirMetaPrefetched := probe.fromDirMetaPfSource =/= 0.U
+    probe.dirResultPrefetched := boreRead(dirResult.prefetch)
+    probe.dirResultAccessed := boreRead(dirResult.accessed)
+    probe.fromDirMetaAccessed := boreRead(proxyDir.io.fromDir.META.accessed)
+    probe.fromDirMetaPrefetched := boreRead(proxyDir.io.fromDir.META.prefetch)
     probe.fromDirReplPaddr := boreRead(proxyDir.io.fromDir.REPL.paddr)
     probe.tagWrite := boreRead(vPipeREQ.io.tshr_tag_write_en)
-    probe.metaWrReqPrefetched := boreRead(metaWriteREQMask.pfSource)
+    probe.metaWrReqPrefetched := boreRead(metaWriteREQMask.prefetch)
     probe.metaWrReqMetaPfSource := boreRead(metaWriteREQMeta.pfSource)
-    probe.metaWrReqMetaPrefetched := probe.metaWrReqMetaPfSource =/= 0.U
+    probe.metaWrReqMetaPrefetched := boreRead(metaWriteREQMeta.prefetch)
     probe.dirResultWay := boreRead(dirResult.way)
     probe.rdDone := boreRead(proxyDir.io.rd_done)
     probe.replRdResp := boreRead(fromDirReplRdResp)

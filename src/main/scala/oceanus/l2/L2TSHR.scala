@@ -287,6 +287,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   assert(PopCount(Seq(meta_write_SA_mask, meta_write_EVT_mask, meta_write_SNP_mask, meta_write_REQ_mask).map(_.pfSource)) <= 1.U,
     "TSHR @ %m multiple active write on meta.pfSource")
 
+  val metaWriters = Seq(meta_write_SA_mask, meta_write_EVT_mask, meta_write_SNP_mask, meta_write_REQ_mask)
+  assert(PopCount(metaWriters.map(_.prefetch)) <= 1.U, "TSHR @ %m multiple writes on meta.prefetch")
+  assert(PopCount(metaWriters.map(_.accessed)) <= 1.U, "TSHR @ %m multiple writes on meta.accessed")
+
   assert(!(tshr_dealloc && meta_modified.asUInt.orR), "TSHR @ %m deallocated with un-committed modified meta")
 
   assert(!(meta_valid && meta.state =/= L2Directory.MetaState.I && !meta.hit),
@@ -554,26 +558,25 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   io.cdpTrain := vPipeREQ.io.cdpTrain
   io.cdpEvict := vPipeREQ.io.cdpEvict
 
+  // RequestBuffer.mergeAMask: the internal StashShared is a read Hint.
+  // NtoT cannot merge with NtoB. An exclusive request queued behind this
+  // refill therefore takes the normal hit or permission upgrade path.
+  val mergeEnter = tshr_enter_REQ && io.fromAlloc.reuse.REQ &&
+    io.UpRXREQ.SrcID =/= io.consts.pfSrcID && io.UpRXREQ.Opcode === ReadShared.U &&
+    vPipeREQ.io.prefetchInFlight
+  val mergedDemand = RegInit(false.B)
+  when (tshr_dealloc || vPipeREQ.io.UpRXREQ.valid) { mergedDemand := false.B }
+  when (tshr_enter_REQ) { mergedDemand := mergeEnter }
+  vPipeREQ.io.mergedDemand := mergedDemand
+
   val cdpPending = if (p(L2CDPObserveEnableKey)) RegInit(false.B) else false.B
   if (p(L2CDPObserveEnableKey)) {
     val cdpContext = Reg(new L2CDPContext)
     val cdpStart = vPipeREQ.io.cdpStart
-    // A data-bearing demand queued BEFORE the CDP prefetch completes owns
-    // one merged refill (MainPipe:592-595/925-937, MSHR:829-840). Keep old
-    // directory metadata for training, but scan the merged default meta only
-    // when that waiting demand executes. Hold a CDP prefetch scan through
-    // protocol completion as a demand can still enter its RBE after RXDAT.
-    // A demand arriving after completion retains the ordinary hit mapping.
-    val cdpMergedWait = RegInit(false.B)
-    val cdpMergeEnter = tshr_enter_REQ && io.fromAlloc.reuse.REQ &&
-      io.UpRXREQ.SrcID =/= io.consts.pfSrcID && io.UpRXREQ.ExpCompData &&
-      (io.UpRXREQ.Opcode === ReadShared.U || io.UpRXREQ.Opcode === ReadUnique.U) &&
-      vPipeREQ.io.bopPerf.activePrefetch && cdpPending &&
-      !cdpContext.isHit && cdpContext.pfSource === L2PfSource.CDP.U
-    val cdpMergeWaiting = cdpMergedWait || cdpMergeEnter
-    val cdpMergedStart = cdpMergedWait && cdpStart.valid && cdpStart.bits.isHit
-    when(tshr_dealloc || vPipeREQ.io.UpRXREQ.valid) { cdpMergedWait := false.B }
-    when(cdpMergeEnter) { cdpMergedWait := true.B }
+    // One merged refill owns the scan. Preserve the pre-update source for
+    // VPN training, and use the merge task's default source/depth for data.
+    val cdpMergeWaiting = mergedDemand || mergeEnter
+    val cdpMergedStart = mergedDemand && cdpStart.valid && cdpStart.bits.isHit
     val cdpCurrent = Mux(cdpStart.valid, cdpStart.bits, cdpContext)
     val cdpHasContext = cdpStart.valid || (cdpPending && !vPipeREQ.io.UpRXREQ.valid)
     // DS rd_done also asserts when the FIRST RXDAT cancels a pending read: it

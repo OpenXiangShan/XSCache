@@ -52,6 +52,7 @@ object TestTop_L2Recv extends App with ChiselSim {
       val ackQ = mutable.Queue.empty[PendingUpAck]
       val snpQ = mutable.Queue.empty[PendingSnpRsp]
       val landed = mutable.Map.empty[BigInt, BigInt]
+      val flags = mutable.Map.empty[BigInt, (Boolean, Boolean)]
       val reads = mutable.ArrayBuffer.empty[(BigInt, Boolean, BigInt)]
       val downstream = mutable.ArrayBuffer.empty[(BigInt, BigInt)]
       val admissions = mutable.ArrayBuffer.empty[(BigInt, BigInt, Int)]
@@ -110,6 +111,7 @@ object TestTop_L2Recv extends App with ChiselSim {
           dut.observation.dirProbeBySlice(s).foreach { d =>
             val addr = value(d.tshrPaddr)
             if (flag(d.dirWbLand)) landed(addr) = value(d.dirResultPfSource)
+            if (flag(d.dirRdResp)) flags(addr) = (flag(d.fromDirMetaPrefetched), flag(d.fromDirMetaAccessed))
             if (flag(d.dirRdResp)) reads += ((addr, flag(d.fromDirMetaHit), value(d.fromDirMetaPfSource)))
             if (flag(d.reqActive) && flag(d.pRxReqIsPrefetch))
               assert(!flag(d.upTxRspFire) && !flag(d.upTxDatFire), "internal Recv/BOP has no upstream completion")
@@ -159,8 +161,9 @@ object TestTop_L2Recv extends App with ChiselSim {
         tick(); up.clearUpReq(); txn += 1
         if (waitDrain) drain()
       }
-      def readback(addr: BigInt, source: Int): Unit = {
+      def readback(addr: BigInt, source: Int, marked: Boolean = true, accessed: Boolean = false): Unit = {
         reads.clear(); request(addr, stash = true)
+        assert(flags(addr) == ((marked, accessed)), s"SRAM mark/access at $addr: ${flags(addr)}")
         assert(reads.toSeq == Seq((addr, true, BigInt(source))), s"SRAM readback $reads expected=$source")
       }
       up.initInputs(); dn.initInputs()
@@ -194,9 +197,9 @@ object TestTop_L2Recv extends App with ChiselSim {
               assert(downstream.drop(d).toSeq == Seq((addr, BigInt(L2TopDownstreamOpcodes.ReadNotSharedDirty))))
               readback(addr, mapped)
               request(addr)
-              assert(landed(addr) == 0 && trains.size - t == (if (mapped == 0) 0 else 1))
-              readback(addr, 0); request(addr)
-              assert(trains.size - t == (if (mapped == 0) 0 else 1), "only first demand trains")
+              assert(landed(addr) == mapped && trains.size - t == 1)
+              readback(addr, mapped, marked = false, accessed = true); request(addr)
+              assert(trains.size - t == 1, "only first demand trains, including a source-zero Hint")
               val delta = perf.zip(p).map { case (a,b) => a-b }
               assert(delta == Seq(if (mapped != 0) 1 else 0,0,0,0,0,if (mapped != 0) 1 else 0,0,0).map(BigInt(_)))
               val sourceUseful = (0 until slices).flatMap(s =>
@@ -230,16 +233,16 @@ object TestTop_L2Recv extends App with ChiselSim {
           readback(recvAddr, 1); readback(bopAddr, 3)
           request(recvAddr); request(bopAddr)
           assert(trains.toSeq == Seq(demand, recvAddr, bopAddr))
-          readback(recvAddr, 0); readback(bopAddr, 0)
+          readback(recvAddr, 1, false, true); readback(bopAddr, 3, false, true)
           val usefulBySource = (0 to L2PfSource.CDP).map(src =>
             (0 until slices).map(s => value(dut.observation.bopPerfCountBySliceSource(s)(src)(L2BOPPerf.Useful))).sum)
           assert(usefulBySource.sum == perf(L2BOPPerf.Useful), s"useful source ledger=$usefulBySource perf=$perf")
-          assert(landed.values.forall(_ == 0))
+          assert(landed.toMap == Map(demand -> BigInt(0), recvAddr -> BigInt(1), bopAddr -> BigInt(3)))
           println("RECV_ACCOUNTING pass=true recv=1 recvUseful=1 recvResident=0 bopIssued=1 bopUseful=1 bopResident=0 pending=0")
         case "resident" =>
           request(target, stash = true)
           val d = downstream.size
-          recv(target); drain(); readback(target, 0)
+          recv(target); drain(); readback(target, 0, marked = false)
           assert(landed(target) == 0 && downstream.size == d && trains.isEmpty)
           recv(target + 0x100, raw = 11); drain(); readback(target + 0x100, 4)
           recv(target + 0x100, raw = 10); drain(); readback(target + 0x100, 4)

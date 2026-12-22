@@ -36,7 +36,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
     bopParams = OceanusBOPParameters(badScore = 0, roundMax = 100000),
     vbopParams = OceanusVBOPParameters(badScore = 0, roundMax = 100000))
   val params = new Config((_, _, _) => {
-    case L2ParamsKey => L2Params(replacement = "plru", mshrSize = 8, ways = 4, sets = 128)
+    case L2ParamsKey => L2Params(mshrSize = 8, ways = 4, sets = 128)
     case CHIParametersKey => CHIParameters(issue = EnumCHIIssue.E, nodeIdWidth = 11, reqAddrWidth = 48, dataWidth = 256)
     case CCHIParametersKey => CCHIParameters()
     case LogUtilsOptionsKey => LogUtilsOptions(enableDebug = false, enablePerf = true, fpgaPlatform = false)
@@ -67,6 +67,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
       val down = mutable.ArrayBuffer.empty[BigInt]
       val entries = mutable.ArrayBuffer.empty[(BigInt, Int)]
       val reads = mutable.ArrayBuffer.empty[(BigInt, Boolean, BigInt)]
+      val history = mutable.ArrayBuffer.empty[(Boolean,Boolean)]
       val depthReads=mutable.ArrayBuffer.empty[(BigInt,BigInt)]
       val writes = mutable.ArrayBuffer.empty[(BigInt, Int, Int)]
       val translations = mutable.Queue.empty[(BigInt, Int)]
@@ -129,6 +130,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
         dut.observation.dirProbeBySlice.zipWithIndex.foreach { case(bankProbes,bank) => bankProbes.zipWithIndex.foreach { case(p,i) =>
           if (flag(p.dirRdResp)) {
             reads += ((value(p.tshrPaddr), flag(p.fromDirMetaHit), value(p.fromDirMetaPfSource)))
+            history += ((flag(p.fromDirMetaPrefetched),flag(p.fromDirMetaAccessed)))
             depthReads += ((value(p.tshrPaddr),value(dut.freshDepth(bank)(i))))
           }
         }}
@@ -228,11 +230,12 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
         tick(); up.clearUpReq()
         if (wait) drain()
       }
-      def readback(addr: BigInt, expected: Int): Unit = {
+      def readback(addr: BigInt, expected: Int, marked: Boolean = true, accessed: Boolean = false): Unit = {
         val start = reads.size;val depthStart=depthReads.size
         request(addr, CCHIOpcode.StashShared.opcode)
         assert(reads.drop(start).toSeq == Seq((addr, true, BigInt(expected))), s"fresh SRAM $producer/$variant ${reads.drop(start)} expected=$expected")
-        val expectedDepth=if(expected==9 && producer=="cdp") 3 else 0
+        assert(history.drop(start).toSeq == Seq((marked, accessed)), s"mark/access $producer/$variant ${history.drop(start)}")
+        val expectedDepth=if(expected==9 && producer=="cdp" && !accessed) 3 else 0
         assert(depthReads.drop(depthStart).toSeq==Seq((addr,BigInt(expectedDepth))),s"fresh SRAM depth $producer/$variant ${depthReads.drop(depthStart)} expected=$expectedDepth")
       }
       def generate(wait: Boolean = true): Unit = {
@@ -322,11 +325,11 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
         // A clean external Evict is an idempotent client clear even when the
         // prefetch has no tracked L1 client. It performs a real masked Meta
         // write, and must preserve the independent source/depth fields.
-        release(target);readback(target,source)
+        release(target);readback(target,source,marked=false)
         assert(perf(L2BOPPerf.Useful)==0 && perf(L2BOPPerf.UselessSnoop)==0 && perf(L2BOPPerf.UselessEvict)==0)
         val beforeDown=down.size
-        request(target);readback(target,0)
-        assert(down.size==beforeDown && perf(L2BOPPerf.Useful)==1)
+        request(target);readback(target,source,marked=false,accessed=true)
+        assert(down.size==beforeDown && perf(L2BOPPerf.Useful)==0)
         cov.hit(s"F.$producer.snoop_preserve")
         println(s"L1_SNOOP_PRESERVE pass=true producer=$producer source=$source release=true idempotentClientClear=true")
       } else if (variant == "queue") {
@@ -364,20 +367,20 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
       } else if (variant == "resident") {
         request(target, CCHIOpcode.StashShared.opcode)
         val before = down.count(_ == target)
-        generate(); readback(target, 0)
+        generate(); readback(target, 0, marked=false)
         assert(down.count(_ == target) == before && perf(L2BOPPerf.RedundantResident) == 1)
         cov.hit(s"A.$producer.s$slices.redundant_resident")
       } else if (variant == "after-demand") {
         slowTarget = true
         request(target, wait = false)
         while (!down.contains(target)) tick()
-        generate(); readback(target, 0)
+        generate(); readback(target, 0, marked=false,accessed=true)
         assert(perf(L2BOPPerf.RedundantAfterDemand) == 1)
         cov.hit(s"A.$producer.s$slices.redundant_after_demand")
       } else if (variant == "stash-miss") {
-        request(target, CCHIOpcode.StashShared.opcode); readback(target, 0)
+        request(target, CCHIOpcode.StashShared.opcode); readback(target, 0, marked=false)
         assert(perf(L2BOPPerf.Useful) == 0 && perf(L2BOPPerf.IssuedDownstream) == 0)
-        val before=down.size;request(target);readback(target,0)
+        val before=down.size;request(target);readback(target,0,marked=false,accessed=true)
         assert(down.size==before && perf(L2BOPPerf.Useful)==0)
         cov.hit(s"F.$producer.miss")
       } else {
@@ -385,7 +388,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
         generate(wait = variant != "late")
         if (variant == "late") {
           while (!down.contains(target)) tick()
-          request(target); readback(target, 0)
+          request(target); readback(target, 0, marked=false,accessed=true)
           assert(perf(L2BOPPerf.Late) == 1 && perf(L2BOPPerf.Useful) == 1)
           cov.hit(s"A.$producer.s$slices.late")
         } else {
@@ -396,7 +399,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
           Seq("train", "issue", "refill", "meta").foreach(e => cov.hit(s"A.$producer.s$slices.$e"))
           if (variant == "consume") {
             val before = down.size
-            request(target); readback(target, 0); request(target)
+            request(target); readback(target, source, marked=false,accessed=true); request(target)
             assert(perf(L2BOPPerf.Useful) == 1 && down.size == before)
             cov.hit(s"A.$producer.s$slices.useful"); cov.hit(s"A.$producer.s$slices.clear")
           } else if (variant == "snoop") {
@@ -418,7 +421,7 @@ object TestTop_L2PrefetchLife extends App with ChiselSim {
             request(target, opcode); readback(target, source)
             assert(perf(L2BOPPerf.Useful) == before)
             val beforeDown=down.size
-            request(target);readback(target,0)
+            request(target);readback(target,source,marked=false,accessed=true)
             assert(down.size==beforeDown && perf(L2BOPPerf.Useful)==before+1)
             val suffix = Map("shared-hit" -> "shared_hit", "unique-hit" -> "unique_hit", "unique-dirty" -> "unique_dirty")(variant)
             cov.hit(s"F.$producer.$suffix")

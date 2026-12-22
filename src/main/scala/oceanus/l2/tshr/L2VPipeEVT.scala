@@ -220,7 +220,12 @@ class L2VPipeEVT(
   metaMask.state := false.B
   metaMask.dirty := false.B
   metaMask.alias := false.B
+  // MainPipe.metaW_s3_c preserves source, depth and access history, even
+  // when this release commits before the full directory response.
   metaMask.pfSource := false.B
+  metaMask.accessed := false.B
+  metaMask.prefetch := false.B
+  newMeta.prefetch := false.B
   metaMask.clients.foreach(_ := false.B)
   // Commit points: WriteBackFull at the CompDBIDResp handshake (wbCommitNow);
   // clean Evict at sWaitCommit as before. A WriteBackFull directory miss still
@@ -228,6 +233,7 @@ class L2VPipeEVT(
   when ((wbCommitNow || (state === sWaitCommit && !pIsWbFull && !commitStall)) &&
     (pIsWbFull || dirHit)) {
     metaMask.state := true.B
+    metaMask.prefetch := true.B
     metaMask.clients(0) := true.B
     when (pIsWbFull) {
       metaMask.dirty := true.B
