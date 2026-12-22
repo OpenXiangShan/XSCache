@@ -614,6 +614,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     MetaEntry()
   )
 
+  when (resetFinish && !metaW_valid_s3_mshr && !metaW_valid_s3_cmo) {
+    io.metaWReq.bits.wmeta.ownerSsqosid := metaOnHit_s3.ownerSsqosid
+  }
+
   io.tagWReq.valid := task_s3.valid && req_s3.tagWen && mshr_refill_s3 && !retry
   io.tagWReq.bits.set := req_s3.set
   io.tagWReq.bits.wayOH := Mux(mshr_refill_s3 && req_s3.replTask, io.dirReplWayOH_s3, reqWayOH_s3)

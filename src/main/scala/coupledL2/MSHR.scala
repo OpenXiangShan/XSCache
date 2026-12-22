@@ -670,6 +670,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = !snpToN && meta_pft,
       accessed = !snpToN && meta.accessed
     )
+    mp_probeack.meta.ownerSsqosid := meta.ownerSsqosid
     mp_probeack.metaWen := !req.snpHitReleaseToInval
     mp_probeack.tagWen := false.B
     mp_probeack.dsWen := !(snpToN || tagErr) && probeDirty && !releaseDirty
@@ -793,6 +794,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       accessed = req_acquire || req_get,
       cdpPfDepth = req.cdpPfDepth.getOrElse(0.U)
     )
+    mp_grant.meta.ownerSsqosid := Mux(dirResult.hit, meta.ownerSsqosid, req.ssqosid)
     mp_grant.metaWen := !cmo_cbo && !denied
     mp_grant.tagWen := !cmo_cbo && !dirResult.hit && !denied
     mp_grant.dsWen := (gotGrantData || probeDirty && (req_get || req.aliasTask.getOrElse(false.B))) && !denied
@@ -836,6 +838,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = false.B,
       accessed = true.B
     )
+    mp_grant.aMergeTask.meta.ownerSsqosid := mp_grant.meta.ownerSsqosid
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
 
     mp_grant

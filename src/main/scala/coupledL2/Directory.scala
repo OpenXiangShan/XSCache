@@ -29,6 +29,7 @@ import freechips.rocketchip.tilelink.TLMessages._
 import freechips.rocketchip.util.{SeqToAugmentedSeq, UIntIsOneOf}
 
 class MetaEntry(implicit p: Parameters) extends L2Bundle {
+  val ownerSsqosid = UInt(10.W)
   val dirty = Bool()
   val state = UInt(stateBits.W)
   val clients = UInt(clientBits.W)  // valid-bit of clients
@@ -58,6 +59,7 @@ object MetaEntry {
             tagErr: Bool = false.B, dataErr: Bool = false.B, cdpPfDepth: UInt = 0.U
   )(implicit p: Parameters) = {
     val entry = Wire(new MetaEntry)
+    entry.ownerSsqosid := 0.U
     entry.dirty := dirty
     entry.state := state
     entry.clients := clients
