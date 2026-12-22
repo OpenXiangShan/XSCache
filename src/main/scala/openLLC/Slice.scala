@@ -87,7 +87,6 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   txdatUp.io.task <> responseUnit.io.txdat
   txreqDown.io.task <> memUnit.io.txreq
   txdatDown.io.task <> memUnit.io.txdat
-  txreqDown.io.task <> memUnit.io.txreq
 
   reqBuf.io.in <> rxreqUp.io.task
 
