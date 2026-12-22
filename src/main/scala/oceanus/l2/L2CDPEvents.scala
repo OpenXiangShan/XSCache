@@ -29,6 +29,9 @@ class L2CDPHalf(implicit p: Parameters) extends L2CDPContext {
 }
 
 class L2CDPEvict(implicit val p: Parameters) extends Bundle with HasL2Params {
+  // Old line at the raw cache event, before training arbitration.
+  val pfMarked = Bool()
+  val accessed = Bool()
   val paddr = UInt(paramL2.physicalAddrWidth.W)
   val pfSource = UInt(L2PfSource.Width.W)
   val pfDepth = UInt(2.W)

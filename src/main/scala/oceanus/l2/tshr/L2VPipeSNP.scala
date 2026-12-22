@@ -178,6 +178,13 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     nested_evict_to_invalid -> false.B
   ))
 
+  // MainPipe direct writes clear the mark on a unique-to-shared downgrade.
+  // MSHR ProbeAck (forward or upper unique owner) resets source/depth instead.
+  // Capture the owner before the SnoopAgent can change clients.
+  val snpUnique = L2Directory.MetaState.atLeastU(io.tshr_dirResult.state)
+  val snpProbe = L2Directory.MetaState.isClientU(io.tshr_dirResult.state, io.tshr_dirResult.clients(0))
+  val p_probeAck = RegEnable(rxsnp_fwd || snpProbe, false.B, io.DnRXSNP.fire)
+  val p_directUnique = RegEnable(snpUnique, false.B, io.DnRXSNP.fire)
   val p_rxsnp_shared_class = RegEnable(rxsnp_to_shared, false.B, io.DnRXSNP.fire)
   val p_rxsnp_invalid_class = RegEnable(rxsnp_to_invalid, false.B, io.DnRXSNP.fire)
   val p_rxsnp_once_class = RegEnable(rxsnp_snpOnce, false.B, io.DnRXSNP.fire)
@@ -237,6 +244,10 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   rxsnp_meta_write_en.state := commit_meta_write_invalid || commit_meta_write_shared
   rxsnp_meta_write_en.dirty := commit_meta_write_invalid || commit_meta_write_shared || p_rxsnp_clean_shared_class
   rxsnp_meta_write_en.clients.foreach(_ := commit_meta_write_invalid)
+  // The zero-valued fields below are written only on an actual meta commit.
+  rxsnp_meta_write_en.pfMarked := commit_meta_write_invalid || (p_directUnique && !p_probeAck)
+  rxsnp_meta_write_en.accessed := commit_meta_write_invalid
+  rxsnp_meta_write_en.pfSource := commit_meta_write_invalid || p_probeAck
 
   rxsnp_meta_write_meta.state := MuxCase(io.tshr_dirResult.state, Seq(
     commit_meta_write_invalid -> L2Directory.MetaState.I,
@@ -314,6 +325,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   io.bopUselessSnoop := do_meta_write && rxsnp_meta_write_en.state &&
     rxsnp_meta_write_meta.state === L2Directory.MetaState.I && io.tshr_dirResult.hit &&
     io.tshr_dirResult.state =/= L2Directory.MetaState.I &&
+    io.tshr_dirResult.pfMarked && !io.tshr_dirResult.accessed &&
     io.tshr_dirResult.pfSource =/= L2PfSource.NoWhere.U
   io.bopUselessSnoopSource := Mux(io.bopUselessSnoop, io.tshr_dirResult.pfSource, L2PfSource.NoWhere.U)
   val do_sa_snpcompack = s_snpcompack && !(w_snpresp0 || w_snpresp2 || w_ds_read || s_home_resp0 || s_home_resp2 ||

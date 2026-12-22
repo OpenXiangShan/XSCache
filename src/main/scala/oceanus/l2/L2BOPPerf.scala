@@ -5,7 +5,8 @@ import chisel3._
 /** Observation only. Indices are shared by slice XSPerf and hierarchical tests. */
 object L2BOPPerf {
   val names = Seq("useful", "late", "redundant", "redundant_after_demand",
-    "redundant_resident", "issued_downstream", "useless_evict", "useless_snoop")
+    "redundant_resident", "issued_downstream", "useless_evict", "useless_snoop",
+    "redundant_on_accessed_prefetch")
   val Useful = 0
   val Late = 1
   val Redundant = 2
@@ -14,6 +15,7 @@ object L2BOPPerf {
   val IssuedDownstream = 5
   val UselessEvict = 6
   val UselessSnoop = 7
+  val RedundantOnAccessedPrefetch = 8
 }
 
 /** Internal observation wires; never exposed at L2Top. */
