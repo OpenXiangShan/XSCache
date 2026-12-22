@@ -34,6 +34,14 @@ class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
   val refill = Bool()
 }
 
+class ResidencyEvents extends Bundle {
+  val insert = Valid(UInt(6.W))
+  val remove = Valid(UInt(6.W))
+  val eviction = Bool()
+  val access = Valid(UInt(6.W))
+  val miss = Bool()
+}
+
 class Task(implicit p: Parameters) extends LLCBundle {
   val set = UInt(setBits.W)
   val bank = UInt(bankBits.W)

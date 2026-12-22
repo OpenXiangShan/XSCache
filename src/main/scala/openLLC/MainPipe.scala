@@ -34,6 +34,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
     /* update self/client directory at stage 3 */
     val dirWReq_s3 = new DirWriteIO()
+    val events = Output(new ResidencyEvents)
 
     /* get refill data at stage 4 */
     val refillBufResp_s4 = Input(new DSBlock())
@@ -251,6 +252,16 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     wayOH = UIntToOH(selfDirResp_s3.way, cacheParams.ways),
     data = new_self_meta_s3
   )
+
+  io.events.insert.valid := selfTagW_s3.valid
+  io.events.insert.bits := req_s3.mcid
+  io.events.eviction := selfTagW_s3.valid && self_meta_s3.valid
+  io.events.remove.valid := io.events.eviction ||
+    (selfMetaW_s3.valid && self_meta_s3.valid && !new_self_meta_s3.valid)
+  io.events.remove.bits := self_meta_s3.owner.getOrElse(0.U)
+  io.events.access.valid := task_s3.valid && (readNotSharedDirty_s3 || readUnique_s3)
+  io.events.access.bits := req_s3.mcid
+  io.events.miss := io.events.access.valid && !self_hit_s3
 
   // assert(
   //   !releaseReq_s3 || releaseReq_s3 && clients_meta_s3(srcID_s3).valid,

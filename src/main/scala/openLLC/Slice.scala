@@ -26,6 +26,7 @@ import xscache.chi._
 
 class Slice()(implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
+    val events = Output(new ResidencyEvents)
     val in = Flipped(new DecoupledPortIO)
     val out = new DecoupledNoSnpPortIO
     val snpMask = Output(Vec(numRNs, Bool()))
@@ -90,6 +91,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   reqBuf.io.in <> rxreqUp.io.task
 
   reqArb.io.busTask_s1 <> reqBuf.io.out
+  io.events := mainPipe.io.events
   reqArb.io.refillTask_s1 <> refillUnit.io.task
   reqArb.io.pipeInfo <> mainPipe.io.pipeInfo
   reqArb.io.refillInfo <> refillUnit.io.refillInfo
