@@ -1862,7 +1862,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // held owner still needs valid on the upper half after the lower fires.
   io.UpTXDAT_pair := s_rd_up_compdata0 && s_rd_up_compdata2
   io.UpTXDAT_prepare := (s_rd_up_compdata0 || issue_up_rd_compdata0) &&
-                     (s_rd_up_compdata2 || issue_up_rd_compdata2)
+                        (s_rd_up_compdata2 || issue_up_rd_compdata2)
   io.UpTXDAT.valid := s_rd_up_compdata0 || s_rd_up_compdata2
   io.UpTXDAT.bits.TxnID := p_rxreq.TxnID
   io.UpTXDAT.bits.SrcID := io.consts.sliceNID
