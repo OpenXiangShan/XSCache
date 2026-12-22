@@ -234,6 +234,11 @@ class L2VPipeEVT(
   metaMask.state := false.B
   metaMask.dirty := false.B
   metaMask.alias := false.B
+  // Release can bypass the full Directory read. Only clear the training
+  // mark, leaving source/depth and accessed untouched even on WayValid.
+  metaMask.pfMarked := evtRelease
+  newMeta.pfMarked := false.B
+  metaMask.accessed := false.B
   metaMask.pfSource := false.B
   metaMask.clients.foreach(_ := false.B)
   metaMask.prefetch := evtRelease
@@ -243,6 +248,8 @@ class L2VPipeEVT(
   // drives the mask (the assertion below forbids that case).
   when ((wbCommitNow || (state === sWaitCommit && !pIsWbFull && !commitStall)) &&
     (pIsWbFull || dirHit)) {
+    // During prefill the client commit can occur without a DRRIP release.
+    metaMask.pfMarked := true.B
     metaMask.clients(0) := true.B
     when (pIsWbFull) {
       metaMask.dirty := true.B
