@@ -121,13 +121,14 @@ class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo wi
     Cat(snpInfo.map(e => e.valid && e.bits.reqID === reqID_s1)).orR ||
     (inflight_snoop +& potential_snoop) >= mshrs.snoop.U
   )
+  val reserveWrite = if (cacheParams.enableBandwidth && mshrs.memory > 1) isRead_s1 else false.B
   val blockByMem = Cat(memInfo.map(e =>
     e.valid && Cat(e.bits.tag, e.bits.set) === Cat(tag_s1, set_s1) &&
       e.bits.opcode === WriteNoSnpFull &&
       (task_s1.bits.refillTask || isClean_s1 || !e.bits.w_datRsp && isRead_s1)
   )).orR ||
     Cat(memInfo.map(e => e.valid && e.bits.reqID === reqID_s1 && !task_s1.bits.refillTask)).orR ||
-    (inflight_memAccess +& potential_memAccess) >= mshrs.memory.U
+    (inflight_memAccess +& potential_memAccess +& reserveWrite) >= mshrs.memory.U
 
   val blockEntrance = blockByMainPipe || blockByRefill || blockByResp || blockByMem
 
