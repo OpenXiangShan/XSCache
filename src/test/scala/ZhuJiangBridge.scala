@@ -9,6 +9,30 @@ import xscache.chi.{CHIDAT, CHIREQ, CHIRSP, CHISNP, DecoupledPortIO, MemAttr}
 import zhujiang.axi.ExtAxiBundle
 import zhujiang.chi.{DataFlit, ReqFlit, RespFlit, SnoopFlit}
 import zhujiang.device.socket.{SocketDevSide, SocketIcnSideBundle}
+import xscache.openLLC.{BandwidthEvents, BandwidthScheduler, OpenLLCParamKey, ReadLimitIO}
+
+object ZhuJiangBandwidth {
+  def apply(ports: Vec[MemoryPort])(implicit p: Parameters): (ReadLimitIO, Vec[BandwidthEvents]) = {
+    val params = p.alterPartial {
+      case OpenLLCParamKey => p(OpenLLCParamKey).copy(banks = ports.size, beatBytes = p(ZJParametersKey).beBits)
+    }
+    val scheduler = Module(new BandwidthScheduler()(params))
+    val events = Wire(Vec(ports.size, new BandwidthEvents()(params)))
+    ports.zip(scheduler.io.ports).zip(events).foreach { case ((port, schedule), event) =>
+      schedule.reads := port.reads
+      schedule.urgent := port.urgent
+      schedule.write := false.B
+      port.grant.valid := schedule.grant.valid
+      port.grant.bits.urgent := schedule.grant.bits.urgent
+      port.grant.bits.rcid := schedule.grant.bits.rcid
+      event := port.events
+    }
+    val issued = ports.map(_.issued)
+    scheduler.io.fire := issued.reduce(_ || _)
+    assert(chisel3.util.PopCount(issued) <= 1.U)
+    (scheduler.io.control, events)
+  }
+}
 
 trait HasZhuJiangAXI4Bridge {
   protected def connectZJToAXI4(zjAxi: ExtAxiBundle, axi: AXI4Bundle): Unit = {
