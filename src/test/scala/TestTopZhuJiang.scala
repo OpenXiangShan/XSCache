@@ -165,6 +165,7 @@ class TestTopZhuJiang(
     }
 
     val zj = withClockAndReset(clock, reset) { Module(new Zhujiang) }
+    zj.capacity.foreach(_.wayMasks.foreach(_ := ~0.U(p(ZJParametersKey).djParams.llcWays.W)))
 
     require(zj.ccnIO.size >= numCores, s"ZhuJiang exposes ${zj.ccnIO.size} CCN IOs, but $numCores cores are requested")
     l2_nodes.zipWithIndex.foreach { case (l2, i) =>
