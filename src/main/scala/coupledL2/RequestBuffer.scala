@@ -80,8 +80,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     /* Snoop task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
 
-    /* status of s2 and s3 */
-    val pipeStatusVec = Flipped(Vec(2, ValidIO(new PipeStatus)))
+    val pfThrottleByMSHR = Input(Bool())
 
     val ATag        = Output(UInt(tagBits.W))
     val ASet        = Output(UInt(setBits.W))
@@ -93,6 +92,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
     val pfStatInMSHR = Output(new PfStatInMSHRBundle())
     val hasMergeA = Output(Bool())
+    val flushPending = Option.when(localSetBankFlush)(Output(Bool()))
   })
 
   /* ======== Data Structure ======== */
@@ -105,6 +105,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   ArbPerf(issueArb, "issueArb")
   val chosenQ = Module(new Queue(new ChosenQBundle(entries), entries = 1, pipe = true, flow = false))
   val chosenQValid = chosenQ.io.deq.valid
+  io.flushPending.foreach(_ := io.in.valid || chosenQValid || buffer.map(_.valid).reduce(_ || _))
 
   /* ======== Enchantment ======== */
   val NWay = cacheParams.ways
@@ -177,7 +178,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   }
   def noFreeWay(task: TaskBundle): Bool = noFreeWayForSet(task.set)
 
-  val pfThrottleByMSHR = RegNext(PopCount(io.pipeStatusVec.map(_.valid) ++ io.mshrInfo.map(_.valid)) >= (mshrsAll - 3).U)
+  val pfThrottleByMSHR = io.pfThrottleByMSHR
 
   // prefetch valve: once the buffer is mostly occupied, stop admitting prefetch
   // requests so a demand request always finds a free entry; input-side only,
