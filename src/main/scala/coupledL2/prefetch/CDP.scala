@@ -1309,7 +1309,7 @@ class SentUnit(implicit p: Parameters) extends CDPModule {
 
   val chosenEntry = entries(pft_s2_chosen_idx)
   XSPerfAccumulate("pf_req_fromCPU", out.fire && chosenEntry.pfSource === PfSource.NoWhere.id.U)
-  XSPerfAccumulate("pf_req_fromBOP", out.fire && (chosenEntry.pfSource === PfSource.BOP.id.U || chosenEntry.pfSource === PfSource.PBOP.id.U))
+  XSPerfAccumulate("pf_req_fromBOP", out.fire && chosenEntry.pfSource === PfSource.BOP.id.U)
   XSPerfAccumulate("pf_req_fromSMS", out.fire && chosenEntry.pfSource === PfSource.SMS.id.U)
   XSPerfAccumulate("pf_req_fromStream", out.fire && chosenEntry.pfSource === PfSource.Stream.id.U)
   XSPerfAccumulate("pf_req_fromStride", out.fire && chosenEntry.pfSource === PfSource.Stride.id.U)
@@ -1391,7 +1391,7 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     */
     val detectTrigFromCDP = detectTrig.bits.pfSource === PfSource.CDP.id.U
     val detectTrigFromSMS = detectTrig.bits.pfSource === PfSource.SMS.id.U
-    val detectTrigFromBOP = detectTrig.bits.pfSource === PfSource.BOP.id.U || detectTrig.bits.pfSource === PfSource.PBOP.id.U
+    val detectTrigFromBOP = detectTrig.bits.pfSource === PfSource.BOP.id.U
     val detectTrigFromStream = detectTrig.bits.pfSource === PfSource.Stream.id.U
     val detectTrigFromStride = detectTrig.bits.pfSource === PfSource.Stride.id.U
     val detectTrigFromCPU = detectTrig.bits.pfSource === PfSource.NoWhere.id.U

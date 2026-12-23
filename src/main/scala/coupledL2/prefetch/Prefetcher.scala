@@ -126,15 +126,13 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   def addr: UInt = Cat(tag, set, 0.U(offsetBits.W))
   def setaddr: UInt = Cat(tag, set)
   def isBOP:Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U
-  def isPBOP:Bool = pfSource === MemReqSource.Prefetch2L2PBOP.id.U
   def isSMS:Bool = pfSource === MemReqSource.Prefetch2L2SMS.id.U
   def isTP:Bool = pfSource === MemReqSource.Prefetch2L2TP.id.U
   def isNL:Bool = pfSource === MemReqSource.Prefetch2L2NL.id.U
   def isCDP:Bool = pfSource === MemReqSource.Prefetch2L2CDP.id.U
-  def needAck:Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U || pfSource === MemReqSource.Prefetch2L2PBOP.id.U
+  def needAck:Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U
   def fromL2:Bool =
     pfSource === MemReqSource.Prefetch2L2BOP.id.U ||
-      pfSource === MemReqSource.Prefetch2L2PBOP.id.U ||
       pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfSource === MemReqSource.Prefetch2L2TP.id.U  ||
       pfSource === MemReqSource.Prefetch2L2NL.id.U  ||
@@ -150,13 +148,11 @@ class PrefetchResp(implicit p: Parameters) extends PrefetchBundle {
 
   def addr = Cat(tag, set, 0.U(offsetBits.W))
   def isBOP: Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U
-  def isPBOP: Bool = pfSource === MemReqSource.Prefetch2L2PBOP.id.U
   def isSMS: Bool = pfSource === MemReqSource.Prefetch2L2SMS.id.U
   def isTP: Bool = pfSource === MemReqSource.Prefetch2L2TP.id.U
   def isNL: Bool = pfSource === MemReqSource.Prefetch2L2NL.id.U
   def fromL2: Bool =
     pfSource === MemReqSource.Prefetch2L2BOP.id.U ||
-      pfSource === MemReqSource.Prefetch2L2PBOP.id.U ||
       pfSource === MemReqSource.Prefetch2L2SMS.id.U ||
       pfSource === MemReqSource.Prefetch2L2TP.id.U  ||
       pfSource === MemReqSource.Prefetch2L2NL.id.U  ||
@@ -241,8 +237,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val strideDegree = prefetchController.io.l2PfFbCtrl.strideDegree
   val bertiDegree = prefetchController.io.l2PfFbCtrl.bertiDegree
   val smsDegree = prefetchController.io.l2PfFbCtrl.smsDegree
-  val vbopDegree = prefetchController.io.l2PfFbCtrl.vbopDegree
-  val pbopDegree = prefetchController.io.l2PfFbCtrl.pbopDegree
+  val bopDegree = prefetchController.io.l2PfFbCtrl.bopDegree
   val tpDegree = prefetchController.io.l2PfFbCtrl.tpDegree
 
   l2ToL1PfCtrl.streamDegree := streamDegree
@@ -251,8 +246,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   l2ToL1PfCtrl.smsDegree := smsDegree
 
   val pfRcv_en = RegNextN(pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pf_recv_en, 2, Some(true.B))
-  val pbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pbop_en
-  val vbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_vbop_en
+  val bop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_bop_en
   val tp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_tp_en
   val cdp_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_cdp_en
   val delay_latency = pfCtrlFromCore.l2_pf_delay_latency
@@ -290,65 +284,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   stashPrefetcher.io.rxrsp <> io.stash_rxrsp
 
   // =================== Prefetchers =====================
-  // TODO: consider separate VBOP and PBOP in prefetch param
-  val pbop = if (hasBOP) Some(
-    Module(new PBestOffsetPrefetch()(p.alterPartial({
-      case L2ParamKey =>
-        val l2Params = p(L2ParamKey)
-        l2Params.copy(prefetch = Seq(BOPParameters(
-            virtualTrain = false,
-            badScore = 1,
-            crossPage = false,
-            useDelayOut = false,
-            enableStudentCover = true,
-            studentPoolSize = 8,
-            studentFilterTableBits = 2048,
-            studentHashMode = "bop_rr",
-            studentCovThreshold = 5,
-            issueGateEnable = true,
-            issueConfThreshold = 14,
-            offsetList = Seq(
-              -32, -30, -27, -25, -24, -20, -18, -16, -15,
-              -12, -10, -9, -8, -6, -5, -4, -3, -2, -1,
-              1, 2, 3, 4, 5, 6, 8, 9, 10,
-              12, 15, 16, 18, 20, 24, 25, 27, 30
-            )
-          )) ++ l2Params.prefetch.filterNot(_.isInstanceOf[BOPParameters])
-        )
-    })))
-  ) else None
-
-  val vbop = if (hasBOP) Some(
-    Module(new VBestOffsetPrefetch()(p.alterPartial({
-      case L2ParamKey =>
-        val l2Params = p(L2ParamKey)
-        l2Params.copy(prefetch = Seq(BOPParameters(
-            badScore = 2,
-            crossPage = true,
-            useDelayOut = true,
-            enableStudentCover = true,
-            studentPoolSize = 4,
-            studentFilterTableBits = 4096,
-            studentHashMode = "pairs_low9",
-            studentCovThreshold = 0,
-            issueGateEnable = true,
-            issueConfThreshold = 14,
-            offsetList = Seq(
-              -117, -147, -91, 117, 147, 91,
-              -256, -250, -243, -240, -225, -216, -200,
-              -192, -180, -162, -160, -150, -144, -135, -128,
-              -125, -120, -108, -100, -96, -90, -81, -80,
-              -75, -72, -64, -60, -54, -50, -48, -45,
-              -40, -36, 32, 36, 40, 45, 48,
-              50, 54, 60, 64, 72, 75, 80, 81,
-              90, 96, 100, 108, 120, 125, 128, 135,
-              144, 150, 160, 162, 180, 192, 200, 216,
-              225, 240, 243, 250 /*, 256*/
-            )
-          )) ++ l2Params.prefetch.filterNot(_.isInstanceOf[BOPParameters])
-        )
-    })))
-  ) else None
+  val bop = if (hasBOP) Some(Module(new BestOffsetPrefetch)) else None
 
   val tp = if (hasTPPrefetcher) Some(Module(new TemporalPrefetch())) else None
   // define Next-Line Prefetcher
@@ -368,35 +304,22 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     MemReqSource.isCPUReq(train.bits.reqsource) || MemReqSource.isL1Prefetch(train.bits.reqsource)
   )
   // =================== Connection for each Prefetcher =====================
-  // Rcv > NL > VBOP > PBOP > TP > CDP
+  // Rcv > NL > BOP > TP > CDP
   train.ready := true.B
   if (hasBOP) {
-    val vbop_train_buf = Module(new Queue(new PrefetchTrain, entries = 4))
-    vbop_train_buf.io.enq.valid := train.valid && train.bits.is_other_train.getOrElse(true.B)
-    vbop_train_buf.io.enq.bits  := train.bits
-    XSPerfAccumulate("vbop_train_drop", vbop_train_buf.io.enq.valid && !vbop_train_buf.io.enq.ready)
-    XSPerfAccumulate("vbop_train_accept", vbop_train_buf.io.enq.fire)
+    val bop_train_buf = Module(new Queue(new PrefetchTrain, entries = 4))
+    bop_train_buf.io.enq.valid := train.valid && train.bits.is_other_train.getOrElse(true.B)
+    bop_train_buf.io.enq.bits  := train.bits
+    XSPerfAccumulate("bop_train_drop", bop_train_buf.io.enq.valid && !bop_train_buf.io.enq.ready)
+    XSPerfAccumulate("bop_train_accept", bop_train_buf.io.enq.fire)
 
-    vbop.get.io.enable := vbop_en
-    vbop.get.io.fdbkDegree := vbopDegree
-    vbop.get.io.pfCtrlOfDelayLatency := delay_latency
-    vbop.get.io.train <> vbop_train_buf.io.deq
-    vbop.get.io.resp <> resp
-    vbop.get.io.resp.valid := resp.valid && resp.bits.isBOP
-    vbop.get.io.tlb_req <> bop_tlb_req
-
-    val pbop_train_buf = Module(new Queue(new PrefetchTrain, entries = 4))
-    pbop_train_buf.io.enq.valid := train.valid && train.bits.is_other_train.getOrElse(true.B)
-    pbop_train_buf.io.enq.bits  := train.bits
-    XSPerfAccumulate("pbop_train_drop", pbop_train_buf.io.enq.valid && !pbop_train_buf.io.enq.ready)
-    XSPerfAccumulate("pbop_train_accept", pbop_train_buf.io.enq.fire)
-
-    pbop.get.io.enable := pbop_en
-    pbop.get.io.fdbkDegree := pbopDegree
-    pbop.get.io.pfCtrlOfDelayLatency := delay_latency
-    pbop.get.io.train <> pbop_train_buf.io.deq
-    pbop.get.io.resp <> resp
-    pbop.get.io.resp.valid := resp.valid && resp.bits.isPBOP
+    bop.get.io.enable := bop_en
+    bop.get.io.fdbkDegree := bopDegree
+    bop.get.io.pfCtrlOfDelayLatency := delay_latency
+    bop.get.io.train <> bop_train_buf.io.deq
+    bop.get.io.resp <> resp
+    bop.get.io.resp.valid := resp.valid && resp.bits.isBOP
+    bop.get.io.tlb_req <> bop_tlb_req
   }
   if (hasReceiver) {
     pfRcv.get.io.enable := pfRcv_en
@@ -458,13 +381,12 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
 
   // =================== Connection of all Prefetchers =====================
   /* prefetchers -> pftQueue -> pipe -> Slices.SinkA */
-  private val SRC_NUM = 6
-  private val Seq(rcv_idx, nl_idx, vbop_idx, pbop_idx, tp_idx, cdp_idx) = (0 until SRC_NUM).toSeq
+  private val SRC_NUM = 5
+  private val Seq(rcv_idx, nl_idx, bop_idx, tp_idx, cdp_idx) = (0 until SRC_NUM).toSeq
   val reqs = Seq(
     if (hasReceiver) Some(pfRcv.get.io.req) else None,
     if (hasNLPrefetcher) Some(nl.get.io.req) else None,
-    if (hasBOP) Some(vbop.get.io.req) else None,
-    if (hasBOP) Some(pbop.get.io.req) else None,
+    if (hasBOP) Some(bop.get.io.req) else None,
     if (hasTPPrefetcher) Some(tp.get.io.req) else None,
     if (hasCDP) Some(cdp.get.io.pftReq) else None
   )
@@ -484,8 +406,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val reqsAllowed = Seq(
     true.B,
     true.B,
-    vbopDegree.orR,
-    pbopDegree.orR,
+    bopDegree.orR,
     tpDegree.orR,
     true.B
   )
@@ -514,23 +435,19 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   XSPerfAccumulate("prefetch_resp_valid", resp.valid)
   XSPerfAccumulate("prefetch_resp_in_valid", PopCount(io.resp.map(_.valid)))
   XSPerfAccumulate("prefetch_req_fromL1", reqsValid(rcv_idx))
-  XSPerfAccumulate("prefetch_req_fromVBOP", reqsValid(vbop_idx))
-  XSPerfAccumulate("prefetch_req_fromPBOP", reqsValid(pbop_idx))
-  XSPerfAccumulate("prefetch_req_fromBOP", reqsValid(vbop_idx) || reqsValid(pbop_idx))
+  XSPerfAccumulate("prefetch_req_fromBOP", reqsValid(bop_idx))
   XSPerfAccumulate("prefetch_req_fromTP", reqsValid(tp_idx))
   XSPerfAccumulate("prefetch_req_fromNL", reqsValid(nl_idx))
   XSPerfAccumulate("prefetch_req_fromCDP", reqsValid(cdp_idx))
 
   XSPerfAccumulate("prefetch_req_selectL1", reqsFire(rcv_idx))
-  XSPerfAccumulate("prefetch_req_selectVBOP", reqsFire(vbop_idx))
-  XSPerfAccumulate("prefetch_req_selectPBOP", reqsFire(pbop_idx))
-  XSPerfAccumulate("prefetch_req_selectBOP", reqsFire(vbop_idx) || reqsFire(pbop_idx))
+  XSPerfAccumulate("prefetch_req_selectBOP", reqsFire(bop_idx))
   XSPerfAccumulate("prefetch_req_selectTP", reqsFire(tp_idx))
   XSPerfAccumulate("prefetch_req_selectNL", reqsFire(nl_idx))
   XSPerfAccumulate("prefetch_req_selectCDP", reqsFire(cdp_idx))
   XSPerfAccumulate("prefetch_req_SMS_other_overlapped",
     reqsValid(rcv_idx) &&
-      (reqsValid(vbop_idx) || reqsValid(pbop_idx) || reqsValid(tp_idx) || reqsValid(nl_idx) || reqsValid(cdp_idx))
+      (reqsValid(bop_idx) || reqsValid(tp_idx) || reqsValid(nl_idx) || reqsValid(cdp_idx))
   )
 
   // NOTE: set basicDB false when debug over

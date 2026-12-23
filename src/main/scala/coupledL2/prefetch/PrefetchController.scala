@@ -33,8 +33,7 @@ class L2PfFeedbackCtrl(implicit p: Parameters) extends PrefetchBundle {
   val strideDegree = UInt(degreeBits.W)
   val bertiDegree = UInt(degreeBits.W)
   val smsDegree = UInt(degreeBits.W)
-  val vbopDegree = UInt(degreeBits.W)
-  val pbopDegree = UInt(degreeBits.W)
+  val bopDegree = UInt(degreeBits.W)
   val tpDegree = UInt(degreeBits.W)
 }
 
@@ -75,11 +74,10 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   private val PF_STRIDE = 1
   private val PF_BERTI  = 2
   private val PF_SMS    = 3
-  private val PF_VBOP   = 4
-  private val PF_PBOP   = 5
-  private val PF_TP     = 6
-  private val PF_NUM    = 7
-  private val PF_NAME_VEC = Seq("Stream", "Stride", "Berti", "SMS", "VBOP", "PBOP", "TP")
+  private val PF_BOP    = 4
+  private val PF_TP     = 5
+  private val PF_NUM    = 6
+  private val PF_NAME_VEC = Seq("Stream", "Stride", "Berti", "SMS", "BOP", "TP")
 
   private def pfIdxFromReqSource(src: UInt): UInt = {
     MuxLookup(src, PF_NUM.U)(Seq(
@@ -87,8 +85,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
       MemReqSource.Prefetch2L2Stride.id.U -> PF_STRIDE.U,
       MemReqSource.Prefetch2L2Berti.id.U  -> PF_BERTI.U,
       MemReqSource.Prefetch2L2SMS.id.U    -> PF_SMS.U,
-      MemReqSource.Prefetch2L2BOP.id.U    -> PF_VBOP.U,
-      MemReqSource.Prefetch2L2PBOP.id.U   -> PF_PBOP.U,
+      MemReqSource.Prefetch2L2BOP.id.U    -> PF_BOP.U,
       MemReqSource.Prefetch2L2TP.id.U     -> PF_TP.U
     ))
   }
@@ -99,8 +96,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
       PfSource.Stride.id.U -> PF_STRIDE.U,
       PfSource.Berti.id.U  -> PF_BERTI.U,
       PfSource.SMS.id.U    -> PF_SMS.U,
-      PfSource.BOP.id.U    -> PF_VBOP.U,
-      PfSource.PBOP.id.U   -> PF_PBOP.U,
+      PfSource.BOP.id.U    -> PF_BOP.U,
       PfSource.TP.id.U     -> PF_TP.U
     ))
   }
@@ -112,7 +108,6 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
       src === MemReqSource.Prefetch2L2Berti.id.U,
       src === MemReqSource.Prefetch2L2SMS.id.U,
       src === MemReqSource.Prefetch2L2BOP.id.U,
-      src === MemReqSource.Prefetch2L2PBOP.id.U,
       src === MemReqSource.Prefetch2L2TP.id.U
     ))
   }
@@ -124,7 +119,6 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
       src === PfSource.Berti.id.U,
       src === PfSource.SMS.id.U,
       src === PfSource.BOP.id.U,
-      src === PfSource.PBOP.id.U,
       src === PfSource.TP.id.U
     ))
   }
@@ -620,8 +614,7 @@ when(controlMode === ipop.U) {
   io.l2PfFbCtrl.strideDegree := pfDegree(PF_STRIDE)
   io.l2PfFbCtrl.bertiDegree := pfDegree(PF_BERTI)
   io.l2PfFbCtrl.smsDegree := pfDegree(PF_SMS)
-  io.l2PfFbCtrl.vbopDegree := pfDegree(PF_VBOP)
-  io.l2PfFbCtrl.pbopDegree := pfDegree(PF_PBOP)
+  io.l2PfFbCtrl.bopDegree := pfDegree(PF_BOP)
   io.l2PfFbCtrl.tpDegree := pfDegree(PF_TP)
 
   // record for debug //

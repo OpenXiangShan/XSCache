@@ -917,13 +917,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     val dirResult_s5_fromCDP  = RegNextN(dirResult_s3.meta.prefetchSrc.getOrElse(0.U) === PfSource.CDP.id.U, 2)
     val dirResult_s5_fromSMS  = RegNextN(dirResult_s3.meta.prefetchSrc.getOrElse(0.U) === PfSource.SMS.id.U, 2)
     val dirResult_s5_fromBOP  = RegNextN(dirResult_s3.meta.prefetchSrc.getOrElse(0.U) === PfSource.BOP.id.U, 2)
-    val dirResult_s5_fromPBOP = RegNextN(dirResult_s3.meta.prefetchSrc.getOrElse(0.U) === PfSource.PBOP.id.U, 2)
 
     val req_s5_sinkA = !task_s5.bits.mshrTask && task_s5.bits.fromA
     val req_s5_acquire_block = req_s5_sinkA && task_s5.bits.opcode === GrantData
 
     val is_hit_trigger_s5     = task_s5.valid && dirResult_s5_hit && req_s5_acquire_block &&
-      (dirResult_s5_fromCDP || dirResult_s5_fromSMS || dirResult_s5_fromBOP || dirResult_s5_fromPBOP)
+      (dirResult_s5_fromCDP || dirResult_s5_fromSMS || dirResult_s5_fromBOP)
     val hit_trigger_data_s5   = out_data_s5
     val hit_trigger_depth_s3  = dirResult_s3.meta.cdpPfDepth.getOrElse(0.U)
     val hit_trigger_pfSrc_s3  = Mux(dirResult_s3.meta.accessed, PfSource.NoWhere.id.U, dirResult_s3.meta.prefetchSrc.getOrElse(0.U))
