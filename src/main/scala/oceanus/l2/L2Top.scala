@@ -33,9 +33,8 @@ case class L2UpstreamTableEntry(portType: L2UpstreamPortType, nid: Int)
  * Type-1 client is supported for now), and all their node IDs are passed to
  * L2ClientTable translated as the same client.
  *
- * NOTE: with multiple Type-1 ports, the user must guarantee that they have no
- * operational address overlapping between each other. This is a documented
- * contract only — intentionally NOT checked by any assertion. */
+ * Multiple Type-1 ports must have disjoint line ownership. Exchange uses
+ * Type-1 table order as the PA[6] channel number and checks it on REQ/EVT. */
 class L2UpstreamTable(val entries: Seq[L2UpstreamTableEntry]) {
   require(entries.nonEmpty, "L2UpstreamTable must contain at least one entry")
   require(entries.map(_.nid).distinct.size == entries.size,
@@ -59,7 +58,10 @@ class L2Configuration(
   val nodeId: Int,
   val eSAM: Boolean,
   val slices: Seq[Int],
-  val upstream: L2UpstreamTable = L2UpstreamTable.defaults
+  val upstream: L2UpstreamTable = L2UpstreamTable.defaults,
+  // Four-slice, dual-channel DCache clients select their port with PA[6].
+  // Set this to false for clients using a different channel selection rule.
+  val addressSelectedChannels: Boolean = true
 ) {
   def sliceNum = slices.size
 }
@@ -68,6 +70,11 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   val t1NIDs = config.upstream.type1.map(_.nid)
   val t4NIDs = config.upstream.type4.map(_.nid)
+
+  private val useAffinity = config.addressSelectedChannels && config.eSAM &&
+    config.sliceNum == 4 && t1NIDs.size == 2 && paramL2.enablePairedUpTXDAT &&
+    paramL2.blockBytes == 64 && paramL2.physicalAddrWidth == 48
+  private val layout = Option.when(useAffinity)(L2ReturnLayout(t1NIDs, t4NIDs))
 
   val io = IO(new Bundle {
     val t1p = Vec(t1NIDs.size, new CCHIInterfaceType1)
@@ -114,11 +121,20 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     VecInit(config.slices.map(_.U))(mappingTable(mappedIndex))
   }
 
+  // Exchange the original even parity with the low set bit. All clients
+  // use this home; the Directory still has exactly one copy of each line.
+  private def homeIndex(addr: UInt): UInt = {
+    val odd = VecInit((7 until 48 by 2).map(i => addr(i))).asUInt.xorR
+    Cat(odd, addr(6))
+  }
+
   def map4(addr: UInt): UInt = {
-    val mappingAddr = addr >> 6
-    val mappedIndex0 = addr.asBools.zipWithIndex.filter(_._2 % 2 == 0).map(_._1).xorR
-    val mappedIndex1 = addr.asBools.zipWithIndex.filter(_._2 % 2 == 1).map(_._1).xorR
-    VecInit(config.slices.map(_.U))(Cat(mappedIndex1, mappedIndex0))
+    val index = if (useAffinity) homeIndex(addr) else {
+      val mappedIndex0 = addr.asBools.zipWithIndex.filter(_._2 % 2 == 0).map(_._1).xorR
+      val mappedIndex1 = addr.asBools.zipWithIndex.filter(_._2 % 2 == 1).map(_._1).xorR
+      Cat(mappedIndex1, mappedIndex0)
+    }
+    VecInit(config.slices.map(_.U))(index)
   }
 
   if (config.eSAM) {
@@ -143,7 +159,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   //
   val slices = Seq.tabulate(config.sliceNum) { i =>
     withReset(managedReset) {
-      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId))
+      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId, layout))
     }
   }
 
@@ -151,152 +167,222 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     slice.io.consts.sliceIdx := i.U
     slice.io.consts.sliceNID := config.slices(i).U
     slice.io.consts.nodeId := config.nodeId.U
-    // Snoops target the first listed Type-1 port: multiple Type-1 ports are
-    // sources of the same single coherent client (see L2UpstreamTable).
-    slice.io.consts.clientNID := t1NIDs.head.U
+    // Probe the owning DCache channel in Exchange, or the first Type-1
+    // port in the shared layout. Both channels represent the same client.
+    slice.io.consts.clientNID := t1NIDs(if (useAffinity) i % 2 else 0).U
   }
 
-  // - Upstream RXEVT routing
-  val postSAM_UpEVTs = postSAM_t1p.map(_.UpEVT).toSeq
-  val preArb_UpEVTs = Wire(Vec(config.sliceNum, Vec(postSAM_UpEVTs.size, Decoupled(new FlitEVT))))
+  // PA[6] is a physical channel contract, not a client ID. Only the upper
+  // home bit is hashed. Keep the stored request IDs for response routing.
+  if (useAffinity) {
+    require(config.slices.distinct.size == 4)
+    postSAM_t1p.zipWithIndex.foreach { case (port, ch) =>
+      val owners = slices.indices.filter(i => i % 2 == ch)
+      val targets = owners.map(i => config.slices(i).U)
+      def routes(nid: UInt) = targets.map(_ === nid).reduce(_ || _)
+      when (port.UpREQ.valid) {
+        assert(port.UpREQ.bits.SrcID === t1NIDs(ch).U && port.UpREQ.bits.Addr(6) === ch.U)
+      }
+      when (port.UpEVT.valid) {
+        assert(port.UpEVT.bits.SrcID === t1NIDs(ch).U && port.UpEVT.bits.Addr(6) === ch.U)
+      }
+      // CompAck, SnpResp, SnpRespData and CopyBackWrData echo a slice NID.
+      // The channel restricts the set of targets, but never replaces TgtID.
+      port.UpRSP.ready := true.B
+      port.UpDAT.ready := true.B
+      when (port.UpRSP.valid) {
+        assert(routes(port.UpRSP.bits.TgtID) && port.UpRSP.bits.SrcID === t1NIDs(ch).U)
+      }
+      when (port.UpDAT.valid) {
+        assert(routes(port.UpDAT.bits.TgtID) && port.UpDAT.bits.SrcID === t1NIDs(ch).U)
+      }
+      port.UpEVT.ready := owners.map(i => slices(i).io.UpRXEVT.fire).reduce(_ || _)
+      owners.foreach { i =>
+        val sink = slices(i).io
+        sink.UpRXEVT.valid := port.UpEVT.valid && port.UpEVT.bits.TgtID === config.slices(i).U
+        sink.UpRXEVT.bits := port.UpEVT.bits
+        sink.UpRXRSP.valid := port.UpRSP.valid && port.UpRSP.bits.TgtID === config.slices(i).U
+        sink.UpRXRSP.bits := port.UpRSP.bits
+        sink.UpRXDAT.valid := port.UpDAT.valid && port.UpDAT.bits.TgtID === config.slices(i).U
+        sink.UpRXDAT.bits := port.UpDAT.bits
+        when (sink.UpTXRSP.valid) { assert(sink.UpTXRSP.bits.TgtID === t1NIDs(ch).U) }
+        when (sink.UpTXSNP.valid) {
+          assert(sink.UpTXSNP.bits.TgtID === t1NIDs(ch).U && sink.UpTXSNP.bits.Addr(3) === ch.U)
+        }
+      }
+      fastArb(owners.map(i => slices(i).io.UpTXSNP), port.DnSNP, Some(s"DnSNP_$ch"))
+      fastArb(owners.map(i => slices(i).io.UpTXRSP), port.DnRSP, Some(s"DnRSP_$ch"))
+    }
 
-  postSAM_UpEVTs.zip(preArb_UpEVTs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
+    // Type-4 clients can access either group. A Type-1 REQ can compete
+    // only with those clients, never with the opposite coherent channel.
+    val requests = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
+    val inputs = slices.indices.map { i =>
+      val sources = requests.indices.filter(j => j >= t1NIDs.size || j == i % 2)
+      val choices = sources.map { j =>
+        val in = Wire(Decoupled(new FlitREQ))
+        in.bits := requests(j).bits
+        in.valid := requests(j).valid && requests(j).bits.TgtID === config.slices(i).U
+        (j, in)
+      }
+      if (choices.size == 1) slices(i).io.UpRXREQ <> choices.head._2
+      else fastArb(choices.map(_._2), slices(i).io.UpRXREQ, Some(s"UpRXREQ_remote_$i"))
+      choices
+    }
+    requests.indices.foreach { j =>
+      requests(j).ready := inputs.flatten.collect { case (`j`, req) => req.fire }.reduce(_ || _)
+    }
+  } else {
+    // - Upstream RXEVT routing
+    val postSAM_UpEVTs = postSAM_t1p.map(_.UpEVT).toSeq
+    val preArb_UpEVTs = Wire(Vec(config.sliceNum, Vec(postSAM_UpEVTs.size, Decoupled(new FlitEVT))))
 
-  slices.zipWithIndex.foreach { case (slice, i) => {
-    postSAM_UpEVTs.zipWithIndex.foreach { case (postSAM_UpEVT, j) => {
-      preArb_UpEVTs(i)(j).bits := postSAM_UpEVT.bits
-      preArb_UpEVTs(i)(j).valid := postSAM_UpEVT.valid && postSAM_UpEVT.bits.TgtID === config.slices(i).U
+    postSAM_UpEVTs.zip(preArb_UpEVTs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
     }}
-    fastArb(preArb_UpEVTs(i), slice.io.UpRXEVT, Some(s"UpRXEVT_$i"))
-  }}
 
-  // - Upstream RXREQ routing (Including local loop-back)
-  val postSAM_UpREQs = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
-  val preArb_UpREQs = Wire(Vec(config.sliceNum, Vec(postSAM_UpREQs.size, Decoupled(new FlitREQ))))
-
-  postSAM_UpREQs.zip(preArb_UpREQs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  slices.zipWithIndex.foreach { case (slice, i) => {
-    postSAM_UpREQs.zipWithIndex.foreach { case (postSAM_UpREQ, j) => {
-      preArb_UpREQs(i)(j).bits := postSAM_UpREQ.bits
-      preArb_UpREQs(i)(j).valid := postSAM_UpREQ.valid && postSAM_UpREQ.bits.TgtID === config.slices(i).U
+    slices.zipWithIndex.foreach { case (slice, i) => {
+      postSAM_UpEVTs.zipWithIndex.foreach { case (postSAM_UpEVT, j) => {
+        preArb_UpEVTs(i)(j).bits := postSAM_UpEVT.bits
+        preArb_UpEVTs(i)(j).valid := postSAM_UpEVT.valid && postSAM_UpEVT.bits.TgtID === config.slices(i).U
+      }}
+      fastArb(preArb_UpEVTs(i), slice.io.UpRXEVT, Some(s"UpRXEVT_$i"))
     }}
-    val slice_io_UpRXREQ_remote = Wire(Decoupled(new FlitREQ))
-    fastArb(preArb_UpREQs(i), slice_io_UpRXREQ_remote, Some(s"UpRXREQ_remote_$i"))
-    arb(Seq(slice_io_UpRXREQ_remote), slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
-  }}
 
-  // - Upstream RXRSP routing
-  val postSAM_UpRSPs = postSAM_t1p.map(_.UpRSP).toSeq
-  val preArb_UpRSPs = Wire(Vec(config.sliceNum, Vec(postSAM_UpRSPs.size, Decoupled(new FlitUpRSP))))
+    // - Upstream RXREQ routing (Including local loop-back)
+    val postSAM_UpREQs = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
+    val preArb_UpREQs = Wire(Vec(config.sliceNum, Vec(postSAM_UpREQs.size, Decoupled(new FlitREQ))))
 
-  postSAM_UpRSPs.zip(preArb_UpRSPs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  slices.zipWithIndex.foreach { case (slice, i) => {
-    postSAM_UpRSPs.zipWithIndex.foreach { case (postSAM_UpRSP, j) => {
-      preArb_UpRSPs(i)(j).bits := postSAM_UpRSP.bits
-      preArb_UpRSPs(i)(j).valid := postSAM_UpRSP.valid && postSAM_UpRSP.bits.TgtID === config.slices(i).U
+    postSAM_UpREQs.zip(preArb_UpREQs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
     }}
-    val slice_io_UpRXRSP_decoupled = Wire(Decoupled(new FlitUpRSP))
-    slice.io.UpRXRSP.bits := slice_io_UpRXRSP_decoupled.bits
-    slice.io.UpRXRSP.valid := slice_io_UpRXRSP_decoupled.valid
-    slice_io_UpRXRSP_decoupled.ready := true.B
-    fastArb(preArb_UpRSPs(i), slice_io_UpRXRSP_decoupled, Some(s"UpRXRSP_$i"))
-  }}
 
-  // Assert: an upstream RXRSP flit must target a configured slice NID. An
-  // unmatched TgtID never fires any demux entry and the flit stalls at the
-  // demux forever (sink.ready above is the OR of entry fires).
-  postSAM_UpRSPs.zipWithIndex.foreach { case (flit, j) => {
-    assert(!flit.valid || config.slices.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
-      s"UpRXRSP flit from upstream port $j with TgtID matching no slice NID @ %m")
-  }}
-
-  // - Upstream RXDAT routing
-  val postSAM_UpDATs = postSAM_t1p.map(_.UpDAT).toSeq
-  val preArb_UpDATs = Wire(Vec(config.sliceNum, Vec(postSAM_UpDATs.size, Decoupled(new FlitUpDAT))))
-
-  postSAM_UpDATs.zip(preArb_UpDATs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  slices.zipWithIndex.foreach { case (slice, i) => {
-    postSAM_UpDATs.zipWithIndex.foreach { case (postSAM_UpDATs, j) => {
-      preArb_UpDATs(i)(j).bits := postSAM_UpDATs.bits
-      preArb_UpDATs(i)(j).valid := postSAM_UpDATs.valid && postSAM_UpDATs.bits.TgtID === config.slices(i).U
+    slices.zipWithIndex.foreach { case (slice, i) => {
+      postSAM_UpREQs.zipWithIndex.foreach { case (postSAM_UpREQ, j) => {
+        preArb_UpREQs(i)(j).bits := postSAM_UpREQ.bits
+        preArb_UpREQs(i)(j).valid := postSAM_UpREQ.valid && postSAM_UpREQ.bits.TgtID === config.slices(i).U
+      }}
+      val slice_io_UpRXREQ_remote = Wire(Decoupled(new FlitREQ))
+      fastArb(preArb_UpREQs(i), slice_io_UpRXREQ_remote, Some(s"UpRXREQ_remote_$i"))
+      arb(Seq(slice_io_UpRXREQ_remote), slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
     }}
-    val slice_io_UpRXDAT_decoupled = Wire(Decoupled(new FlitUpDAT))
-    slice.io.UpRXDAT.bits := slice_io_UpRXDAT_decoupled.bits
-    slice.io.UpRXDAT.valid := slice_io_UpRXDAT_decoupled.valid
-    slice_io_UpRXDAT_decoupled.ready := true.B
-    fastArb(preArb_UpDATs(i), slice_io_UpRXDAT_decoupled, Some(s"UpRXDAT_$i"))
-  }}
 
-  // Assert: an upstream RXDAT flit must target a configured slice NID (same
-  // stall-forever failure mode as RXRSP above).
-  postSAM_UpDATs.zipWithIndex.foreach { case (flit, j) => {
-    assert(!flit.valid || config.slices.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
-      s"UpRXDAT flit from upstream port $j with TgtID matching no slice NID @ %m")
-  }}
+    // - Upstream RXRSP routing
+    val postSAM_UpRSPs = postSAM_t1p.map(_.UpRSP).toSeq
+    val preArb_UpRSPs = Wire(Vec(config.sliceNum, Vec(postSAM_UpRSPs.size, Decoupled(new FlitUpRSP))))
 
-  // - Upstream TXSNP routing
-  // Snoops are generated only for the first listed Type-1 NID (single coherent
-  // client, see L2UpstreamTable); the demux still routes by TgtID.
-  val port_DnSNPs = postSAM_t1p.map(_.DnSNP).toSeq.zip(t1NIDs)
-
-  val postSAM_DnSNPs = slices.map(_.io.UpTXSNP)
-  val preArb_DnSNPs = Wire(Vec(port_DnSNPs.size, Vec(postSAM_DnSNPs.size, Decoupled(new FlitSNP))))
-
-  postSAM_DnSNPs.zip(preArb_DnSNPs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  port_DnSNPs.zipWithIndex.foreach { case (port, i) => {
-    postSAM_DnSNPs.zipWithIndex.foreach { case (postSAM_DnSNP, j) => {
-      preArb_DnSNPs(i)(j).bits := postSAM_DnSNP.bits
-      preArb_DnSNPs(i)(j).valid := postSAM_DnSNP.valid && postSAM_DnSNP.bits.TgtID === port._2.U
+    postSAM_UpRSPs.zip(preArb_UpRSPs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
     }}
-    fastArb(preArb_DnSNPs(i), port._1, Some(s"DnSNP_$i"))
-  }}
 
-  // - Upstream TXRSP routing
-  val port_DnRSPs = postSAM_t1p.map(_.DnRSP).toSeq.zip(t1NIDs)
-
-  val postSAM_DnRSPs = slices.map(_.io.UpTXRSP)
-  val preArb_DnRSPs = Wire(Vec(port_DnRSPs.size, Vec(postSAM_DnRSPs.size, Decoupled(new FlitDnRSP))))
-
-  postSAM_DnRSPs.zip(preArb_DnRSPs.transpose).foreach { case (sink, sources) => {
-    sink.ready := sources.map(_.fire).orR
-  }}
-
-  port_DnRSPs.zipWithIndex.foreach { case (port, i) => {
-    postSAM_DnRSPs.zipWithIndex.foreach { case (postSAM_DnRSP, j) => {
-      preArb_DnRSPs(i)(j).bits := postSAM_DnRSP.bits
-      preArb_DnRSPs(i)(j).valid := postSAM_DnRSP.valid && postSAM_DnRSP.bits.TgtID === port._2.U
+    slices.zipWithIndex.foreach { case (slice, i) => {
+      postSAM_UpRSPs.zipWithIndex.foreach { case (postSAM_UpRSP, j) => {
+        preArb_UpRSPs(i)(j).bits := postSAM_UpRSP.bits
+        preArb_UpRSPs(i)(j).valid := postSAM_UpRSP.valid && postSAM_UpRSP.bits.TgtID === config.slices(i).U
+      }}
+      val slice_io_UpRXRSP_decoupled = Wire(Decoupled(new FlitUpRSP))
+      slice.io.UpRXRSP.bits := slice_io_UpRXRSP_decoupled.bits
+      slice.io.UpRXRSP.valid := slice_io_UpRXRSP_decoupled.valid
+      slice_io_UpRXRSP_decoupled.ready := true.B
+      fastArb(preArb_UpRSPs(i), slice_io_UpRXRSP_decoupled, Some(s"UpRXRSP_$i"))
     }}
-    fastArb(preArb_DnRSPs(i), port._1, Some(s"DnRSP_$i"))
-  }}
 
-  // Assert: a slice-emitted UpTXRSP flit must target a configured upstream
-  // Type-1 port NID (its TgtID is the requester SrcID recorded at allocation).
-  // An unmatched TgtID never fires any demux entry and the flit stalls at the
-  // demux forever (sink.ready above is the OR of entry fires).
-  postSAM_DnRSPs.zipWithIndex.foreach { case (flit, j) => {
-    assert(!flit.valid || t1NIDs.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
-      s"UpTXRSP flit from slice $j with TgtID matching no upstream Type-1 port NID @ %m")
-  }}
+    // Assert: an upstream RXRSP flit must target a configured slice NID. An
+    // unmatched TgtID never fires any demux entry and the flit stalls at the
+    // demux forever (sink.ready above is the OR of entry fires).
+    postSAM_UpRSPs.zipWithIndex.foreach { case (flit, j) => {
+      assert(!flit.valid || config.slices.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
+        s"UpRXRSP flit from upstream port $j with TgtID matching no slice NID @ %m")
+    }}
+
+    // - Upstream RXDAT routing
+    val postSAM_UpDATs = postSAM_t1p.map(_.UpDAT).toSeq
+    val preArb_UpDATs = Wire(Vec(config.sliceNum, Vec(postSAM_UpDATs.size, Decoupled(new FlitUpDAT))))
+
+    postSAM_UpDATs.zip(preArb_UpDATs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
+    }}
+
+    slices.zipWithIndex.foreach { case (slice, i) => {
+      postSAM_UpDATs.zipWithIndex.foreach { case (postSAM_UpDATs, j) => {
+        preArb_UpDATs(i)(j).bits := postSAM_UpDATs.bits
+        preArb_UpDATs(i)(j).valid := postSAM_UpDATs.valid && postSAM_UpDATs.bits.TgtID === config.slices(i).U
+      }}
+      val slice_io_UpRXDAT_decoupled = Wire(Decoupled(new FlitUpDAT))
+      slice.io.UpRXDAT.bits := slice_io_UpRXDAT_decoupled.bits
+      slice.io.UpRXDAT.valid := slice_io_UpRXDAT_decoupled.valid
+      slice_io_UpRXDAT_decoupled.ready := true.B
+      fastArb(preArb_UpDATs(i), slice_io_UpRXDAT_decoupled, Some(s"UpRXDAT_$i"))
+    }}
+
+    // Assert: an upstream RXDAT flit must target a configured slice NID (same
+    // stall-forever failure mode as RXRSP above).
+    postSAM_UpDATs.zipWithIndex.foreach { case (flit, j) => {
+      assert(!flit.valid || config.slices.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
+        s"UpRXDAT flit from upstream port $j with TgtID matching no slice NID @ %m")
+    }}
+
+    // - Upstream TXSNP routing
+    // Snoops are generated only for the first listed Type-1 NID (single coherent
+    // client, see L2UpstreamTable); the demux still routes by TgtID.
+    val port_DnSNPs = postSAM_t1p.map(_.DnSNP).toSeq.zip(t1NIDs)
+
+    val postSAM_DnSNPs = slices.map(_.io.UpTXSNP)
+    val preArb_DnSNPs = Wire(Vec(port_DnSNPs.size, Vec(postSAM_DnSNPs.size, Decoupled(new FlitSNP))))
+
+    postSAM_DnSNPs.zip(preArb_DnSNPs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
+    }}
+
+    port_DnSNPs.zipWithIndex.foreach { case (port, i) => {
+      postSAM_DnSNPs.zipWithIndex.foreach { case (postSAM_DnSNP, j) => {
+        preArb_DnSNPs(i)(j).bits := postSAM_DnSNP.bits
+        preArb_DnSNPs(i)(j).valid := postSAM_DnSNP.valid && postSAM_DnSNP.bits.TgtID === port._2.U
+      }}
+      fastArb(preArb_DnSNPs(i), port._1, Some(s"DnSNP_$i"))
+    }}
+
+    // - Upstream TXRSP routing
+    val port_DnRSPs = postSAM_t1p.map(_.DnRSP).toSeq.zip(t1NIDs)
+
+    val postSAM_DnRSPs = slices.map(_.io.UpTXRSP)
+    val preArb_DnRSPs = Wire(Vec(port_DnRSPs.size, Vec(postSAM_DnRSPs.size, Decoupled(new FlitDnRSP))))
+
+    postSAM_DnRSPs.zip(preArb_DnRSPs.transpose).foreach { case (sink, sources) => {
+      sink.ready := sources.map(_.fire).orR
+    }}
+
+    port_DnRSPs.zipWithIndex.foreach { case (port, i) => {
+      postSAM_DnRSPs.zipWithIndex.foreach { case (postSAM_DnRSP, j) => {
+        preArb_DnRSPs(i)(j).bits := postSAM_DnRSP.bits
+        preArb_DnRSPs(i)(j).valid := postSAM_DnRSP.valid && postSAM_DnRSP.bits.TgtID === port._2.U
+      }}
+      fastArb(preArb_DnRSPs(i), port._1, Some(s"DnRSP_$i"))
+    }}
+
+    // Assert: a slice-emitted UpTXRSP flit must target a configured upstream
+    // Type-1 port NID (its TgtID is the requester SrcID recorded at allocation).
+    // An unmatched TgtID never fires any demux entry and the flit stalls at the
+    // demux forever (sink.ready above is the OR of entry fires).
+    postSAM_DnRSPs.zipWithIndex.foreach { case (flit, j) => {
+      assert(!flit.valid || t1NIDs.map(n => flit.bits.TgtID === n.U).reduce(_ || _),
+        s"UpTXRSP flit from slice $j with TgtID matching no upstream Type-1 port NID @ %m")
+    }}
+
+  }
 
   // - Upstream TXDAT routing
   val port_DnDATs = postSAM_t1p.map(_.DnDAT).toSeq.zip(t1NIDs) ++
                     postSAM_t4p.map(_.DnDAT).toSeq.zip(t4NIDs)
 
-  if (paramL2.enablePairedUpTXDAT) {
+  if (layout.isDefined) {
+    withReset(managedReset) {
+      L2ReturnFabric.global(layout.get, paramL2.enableL1Hint,
+        slices.map(s => s.io.UpTXDAT +: s.io.UpTXDAT_extra.toSeq),
+        slices.map(s => s.io.UpTXDAT_schedule.get +: s.io.UpTXDAT_extra_schedule.toSeq),
+        port_DnDATs.map(_._1), io.l1Hint.toSeq)
+    }
+  } else if (paramL2.enablePairedUpTXDAT) {
     withReset(managedReset) {
       // Type-1 destinations lead the port table and are the only hint sinks.
       val upTXDATGlobal = Module(new L2UpTXDATGlobal(
@@ -352,7 +438,10 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     } else if (config.sliceNum == 3) {
       rxsnpSliceId := map3(chiLink.io.rxsnp.bits.Addr.get << 3)
     } else if (config.sliceNum == 4) {
-      rxsnpSliceId := map4(chiLink.io.rxsnp.bits.Addr.get << 3)
+      // CHI carries PA[47:3]. The channel bit is SNP.Addr[3]. Use an
+      // index for both valid and ready, even for nonidentity slice NIDs.
+      val snoopAddress = chiLink.io.rxsnp.bits.Addr.get << 3
+      rxsnpSliceId := (if (useAffinity) homeIndex(snoopAddress) else map4(snoopAddress))
     } else {
       require(false, s"Unsupported slice count ${config.sliceNum} under eSAM")
     }

@@ -54,9 +54,9 @@ object L2UpTXDAT {
   }
 }
 
-// One scheduler per slice. Each one-hot bit identifies a TSHR. The slice
-// can offer two candidates, but sends only one beat and books at most one
-// future line per cycle. A booking retains the owner, not a copy of the data.
+// Each local scheduler can offer two candidates, send one beat and book
+// at most one future line per cycle. Exchange uses separate schedulers for
+// DCache and Type-4 traffic. A booking retains the TSHR, not a copy of its data.
 class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
     val tshr = Vec(numTSHRs, new L2UpTXDATLane)
@@ -170,7 +170,7 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   }
 }
 
-// One scheduler per L2. The local scheduler retains the TSHR identity;
+// One global scheduler per return domain. The local scheduler retains the TSHR;
 // this module retains the matching slice identity for each destination.
 // In port_* vectors the index selects the port and each one-hot bit selects
 // a slice. In slice_* vectors the index selects the slice directly.
@@ -259,7 +259,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     link.bookDirect := slice_booked(s) && !slice_use_ordinary(s)
     link.bookOrdinary := slice_booked(s) && slice_use_ordinary(s)
     assert(!link.ordinary.valid || portNIDs.map(matches(_, link.ordinary)).reduce(_ || _))
-    assert(!link.direct.valid || portNIDs.take(numHintPorts).map(matches(_, link.direct)).reduce(_ || _))
+    assert(!link.direct.valid || portNIDs.take(numHintPorts).map(matches(_, link.direct)).foldLeft(false.B)(_ || _))
     assert(PopCount(port_winner_oh.map(_(s))) <= 1.U)
     assert(PopCount(port_booking_oh.map(_(s))) <= 1.U)
   }
@@ -340,6 +340,80 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
       val hint_txn = ShiftRegister(hint.bits.txnId, 3)
       when (hint_due) { assert(first && port.bits.TxnID === hint_txn) }
       when (RegNext(hint_due, false.B)) { assert(port.fire && upper.orR) }
+    }
+  }
+}
+
+// A domain owns independent selectors at both arbitration levels. Domain
+// membership is fixed at elaboration; the line stays in its original TSHR.
+case class L2ReturnDomain(slices: Seq[Int], ports: Seq[Int], hints: Int)
+
+// Exchange gives each DCache port its two home slices. ICache and PTW
+// keep a shared return path from every slice, independent of the DCache.
+case class L2ReturnLayout(dc: Seq[Int], other: Seq[Int]) {
+  require(dc.size == 2)
+  private val all = 0 until 4
+  private val coherent = dc.zipWithIndex.map { case (id, ch) =>
+    L2ReturnDomain(all.filter(i => (i & 1) == ch), Seq(id), 1)
+  }
+  val domains = coherent ++ Option.when(other.nonEmpty)(L2ReturnDomain(all, other, 0))
+  def local(slice: Int) = domains.filter(_.slices.contains(slice))
+  val width = local(0).size
+  require(all.forall(i => local(i).size == width))
+  require(domains.flatMap(_.ports) == dc ++ other)
+}
+
+// Both the standalone scheduler and L2Top use these connections. A ready
+// bit acknowledges a transferred beat, never just a future reservation.
+object L2ReturnFabric {
+  def local(layout: L2ReturnLayout, index: Int, lanes: Seq[L2UpTXDATLane],
+            outputs: Seq[DecoupledIO[FlitDnDAT]], schedules: Seq[L2DataSchedule])
+           (implicit p: Parameters): Unit = {
+    val groups = layout.local(index)
+    require(groups.size == outputs.size && groups.size == schedules.size)
+    val schedulers = groups.zipWithIndex.map { case (group, k) =>
+      val scheduler = Module(new L2UpTXDATLocal(lanes.size))
+      scheduler.io.tshr.zip(lanes).foreach { case (dst, src) =>
+        val selected = group.ports.map(id => src.header.TgtID === id.U).reduce(_ || _)
+        dst.valid := src.valid
+        dst.header := src.header
+        dst.lower := src.lower
+        dst.upper := src.upper
+        dst.prepare := selected && src.prepare
+        dst.pair := src.pair
+        dst.direct := (if (group.hints == 0) false.B else selected && src.direct)
+        dst.launch := (if (group.hints == 0) false.B else selected && src.launch)
+      }
+      outputs(k) <> scheduler.io.UpTXDAT
+      schedules(k) <> scheduler.io.schedule
+      scheduler
+    }
+    lanes.zipWithIndex.foreach { case (lane, i) =>
+      val accepted = VecInit(schedulers.map(_.io.tshr(i).ready))
+      lane.ready := accepted.asUInt.orR
+      assert(PopCount(accepted) <= 1.U)
+      when (lane.prepare || lane.direct) {
+        assert(PopCount(VecInit(groups.map(g => g.ports.map(id => lane.header.TgtID === id.U).reduce(_ || _)))) === 1.U)
+      }
+    }
+  }
+
+  def global(layout: L2ReturnLayout, precise: Boolean,
+             data: Seq[Seq[DecoupledIO[FlitDnDAT]]], schedules: Seq[Seq[L2DataSchedule]],
+             ports: Seq[DecoupledIO[FlitDnDAT]], hints: Seq[ValidIO[L2L1Hint]])
+            (implicit p: Parameters): Unit = {
+    layout.domains.foreach { group =>
+      val arb = Module(new L2UpTXDATGlobal(group.slices.size, group.ports, group.hints,
+        precise && group.hints > 0))
+      group.slices.zipWithIndex.foreach { case (slice, i) =>
+        val lane = layout.local(slice).indexOf(group)
+        arb.io.slice(i) <> data(slice)(lane)
+        arb.io.schedule(i) <> schedules(slice)(lane)
+      }
+      group.ports.zipWithIndex.foreach { case (nid, i) =>
+        ports((layout.dc ++ layout.other).indexOf(nid)) <> arb.io.port(i)
+        if (i < group.hints) hints(layout.dc.indexOf(nid)) := arb.io.l1Hint(i)
+      }
     }
   }
 }

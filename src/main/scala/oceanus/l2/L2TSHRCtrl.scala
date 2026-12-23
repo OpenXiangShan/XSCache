@@ -34,10 +34,15 @@ trait L2SliceLocatable {
   def getTxnIDFromTSHRId(tshrId: Int) = (tshrId.U << log2Ceil(sliceNum)) | sliceIdx.U(log2Ceil(sliceNum).W)
 }
 
-class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int)(implicit val p: Parameters) extends Module 
+class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int,
+                 val returnLayout: Option[L2ReturnLayout] = None)(implicit val p: Parameters) extends Module
     with HasL2Params 
     with L2SliceLocatable
     with HasCCHIParameters {
+
+  private val affinity = returnLayout.isDefined
+  private def localBit(addr: UInt): Bool = VecInit((6 until 48 by 2).map(i => addr(i))).asUInt.xorR
+  private def indexed(addr: UInt, bit: Bool): UInt = Cat(addr(47, 7), bit, addr(5, 0))
 
   val io = IO(new Bundle {
     val consts = Input(new L2SliceConsts(sliceNum))
@@ -55,6 +60,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpTXRSP = Decoupled(new FlitDnRSP)
     val UpTXDAT = Decoupled(new FlitDnDAT)
     val UpTXDAT_schedule = Option.when(paramL2.enablePairedUpTXDAT)(new L2DataSchedule)
+    val UpTXDAT_extra = Vec(returnLayout.map(_.width - 1).getOrElse(0), Decoupled(new FlitDnDAT))
+    val UpTXDAT_extra_schedule = Vec(UpTXDAT_extra.size, new L2DataSchedule)
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
@@ -187,7 +194,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
     withReset(tshrResetBranches(i / resetTshrGroupSize)) {
-      Module(new L2TSHR(sliceNum, i))
+      Module(new L2TSHR(sliceNum, i, affinity))
     }
   }
 
@@ -293,7 +300,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
+  // Compute set parity once per incoming line, in parallel with allocation.
+  // The allocator still compares true physical addresses, including EVB.
+  private val setBitsBySource = Option.when(affinity)(Seq(
+    localBit(upRxReqEntry.bits.Addr), localBit(upRxEvtEntry.bits.Addr),
+    localBit(dnRxSnpEntry.bits.Addr.get << 3), localBit(EVB.bits.Addr)))
+
   tshrs.foreach { case t =>
+    t.io.allocationSetBit.foreach { bit =>
+      val a = tshrAlloc.io.toTSHR(t.tshrId).alloc
+      bit := Mux1H(Seq(a.REQ, a.EVT, a.SNP, a.EVB), setBitsBySource.get)
+    }
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
     tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
     t.io.fromAlloc := tshrAlloc.io.toTSHR(t.tshrId)
@@ -332,8 +349,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
   withReset(resetBranch("up_txdat_reset")) {
     if (paramL2.enablePairedUpTXDAT) {
-      val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
-      upTXDATLocal.io.tshr.zip(tshrs).foreach { case (lane, tshr) =>
+      val lanes = Wire(Vec(tshrs.size, new L2UpTXDATLane))
+      lanes.zip(tshrs).foreach { case (lane, tshr) =>
         lane.valid   := tshr.io.UpTXDAT.valid
         lane.header  := tshr.io.UpTXDAT.bits
         lane.lower   := tshr.io.UpTXDAT_lower.get
@@ -344,8 +361,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
         lane.direct  := tshr.io.UpTXDAT_direct.get
         tshr.io.UpTXDAT.ready := lane.ready
       }
-      io.UpTXDAT <> upTXDATLocal.io.UpTXDAT
-      io.UpTXDAT_schedule.get <> upTXDATLocal.io.schedule
+      returnLayout match {
+        case Some(layout) => L2ReturnFabric.local(layout, sliceIdx, lanes.toSeq,
+          io.UpTXDAT +: io.UpTXDAT_extra.toSeq, io.UpTXDAT_schedule.get +: io.UpTXDAT_extra_schedule.toSeq)
+        case None =>
+          val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
+          upTXDATLocal.io.tshr <> lanes
+          io.UpTXDAT <> upTXDATLocal.io.UpTXDAT
+          io.UpTXDAT_schedule.get <> upTXDATLocal.io.schedule
+      }
     } else {
       fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
     }
@@ -392,6 +416,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     replacement.io.replRd(i) <> port.req.rd
     port.req.retry := replacement.io.replRdRetry(i)
     port.req.resp <> replacement.io.replResp(i)
+    if (affinity) {
+      // The victim response holds a local set, not the physical channel bit.
+      // Restore PA[6] before self-alias checks, snooping or EVB allocation.
+      port.req.resp.bits.paddr := indexed(replacement.io.replResp(i).bits.paddr, (sliceIdx % 2 == 1).B)
+    }
     replacement.io.dirRd(i) <> port.repl_hit_update
     replacement.io.dirRel(i) <> port.repl_release_update
     port.repl_release_update_done := replacement.io.dirRelUpdateDone(i)
@@ -420,13 +449,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       a.REQ && !a.EVT && !a.EVB && !a.SNP
     }).asUInt
     early.valid := ownerOH.orR
-    early.bits.paddr := upRxReqEntry.bits.Addr
+    early.bits.paddr := (if (affinity) indexed(upRxReqEntry.bits.Addr, setBitsBySource.get.head)
+                         else upRxReqEntry.bits.Addr)
     early.bits.ownerOH := ownerOH
     for ((t, i) <- tshrs.zipWithIndex) {
       t.io.earlyDirReadAccepted.get := early.ready && ownerOH(i)
       when (early.ready && ownerOH(i)) {
         assert(upRxReqEntry.fire && !t.io.valid)
-        assert(tshrAlloc.io.toTSHR(i).paddr === early.bits.paddr)
+        assert(tshrAlloc.io.toTSHR(i).paddr === upRxReqEntry.bits.Addr)
+        if (affinity) assert(early.bits.paddr(6) === tshrs(i).io.allocationSetBit.get)
       }
     }
   }
