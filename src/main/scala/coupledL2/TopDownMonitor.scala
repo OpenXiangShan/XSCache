@@ -136,6 +136,7 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
     ("NextLine", (x: UInt) => x === MemReqSource.Prefetch2L2NL.id.U, (y: UInt) => y === PfSource.NL.id.U),
     ("TP", (x: UInt) => x === MemReqSource.Prefetch2L2TP.id.U, (y: UInt) => y === PfSource.TP.id.U),
     ("Berti", (x: UInt) => x === MemReqSource.Prefetch2L2Berti.id.U, (y: UInt) => y === PfSource.Berti.id.U),
+    ("LLDPScan", (x: UInt) => x === MemReqSource.Prefetch2L2LLDPScan.id.U, (y: UInt) => y === PfSource.LLDPScan.id.U),
     ("CDP", (x: UInt) => x === MemReqSource.Prefetch2L2CDP.id.U, (y: UInt) => y === PfSource.CDP.id.U)
   )
   val lateHitTypes: Seq[(String, UInt => Bool, UInt => Bool)] = Seq(
@@ -170,7 +171,7 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
       io.pfStatInMSHR.map(r => r.pfLate && reqSrcCheck(r.pfLateReqSrc) && hitReqSrcCheck(r.pfLateHitReqSrc))
     }
   }
-  val l2hitPfVec = l2hitPfInCacheVec.zip(l2hitPfInMSHRVec).map { case (c, m) => PopCount(c) + PopCount(m) }
+  val l2hitPfVec = l2hitPfInCacheVec.zip(l2hitPfInMSHRVec).map { case (c, m) => PopCount(c) +& PopCount(m) }
   val l2pfLateVec = l2pfLateInCache.zip(l2pfLateInMSHR).map { case (c, m) => PopCount(c) + PopCount(m) }
   val l2demandMiss = dirResultMatchVec(
     r => MemReqSource.isCPUReq(r.replacerInfo.reqSource) && !r.hit
@@ -183,6 +184,10 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
   )
 
   // PF Accuracy/Coverage/Late Accumulate/Rolling
+  val scanHitByL1Prefetch = dirResultMatchVec(r =>
+    MemReqSource.isL1Prefetch(r.replacerInfo.reqSource) && r.hit && r.meta.prefetch.getOrElse(false.B) &&
+      r.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U) === PfSource.LLDPScan.id.U)
+  XSPerfAccumulate("l2prefetchHitByL1PrefetchLLDPScan", PopCount(scanHitByL1Prefetch))
   XSPerfAccumulate("l2demandMiss", PopCount(l2demandMiss))
   XSPerfAccumulate("l1prefetchMiss", PopCount(l1prefetchMiss))
   XSPerfAccumulate("l2prefetchMiss", PopCount(l2prefetchMiss))
@@ -204,6 +209,10 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
     XSPerfAccumulate(s"l2prefetchHit$name", l2hitPfVec(i))
     XSPerfAccumulate(s"l2prefetchHitInCache$name", PopCount(l2hitPfInCacheVec(i)))
     XSPerfAccumulate(s"l2prefetchHitInMSHR$name", PopCount(l2hitPfInMSHRVec(i)))
+    if (name == "LLDPScan") {
+      XSPerfRolling("L2PrefetchUsefulLLDPScan", PopCount(l2hitPfInCacheVec(i)), PopCount(l2pfSentVec(i)),
+        1000, io.debugTopDown.robTrueCommit, clock, reset)
+    }
     XSPerfAccumulate(s"l2prefetchLate$name", l2pfLateVec(i))
     XSPerfAccumulate(s"l2prefetchLateInCache$name", PopCount(l2pfLateInCache(i)))
     XSPerfAccumulate(s"l2prefetchLateInMSHR$name", PopCount(l2pfLateInMSHR(i)))

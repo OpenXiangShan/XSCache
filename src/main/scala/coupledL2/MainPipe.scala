@@ -724,6 +724,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     u.bits.reqSource := req_s3.reqSource
     u.bits.victimPAddr := Cat(io.replResp.bits.tag, req_s3.set, 0.U(offsetBits.W))
     u.bits.victimPfSource := io.replResp.bits.meta.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)
+    val victim = io.replResp.bits.meta
+    XSPerfAccumulate("l2prefetchUnusedLLDPScan", refillVictim && !victim.accessed &&
+      victim.prefetch.getOrElse(false.B) && u.bits.victimPfSource === PfSource.LLDPScan.id.U)
   }
 
   io.prefetchTrain.foreach {

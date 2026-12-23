@@ -212,7 +212,11 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   // statistics io
   val latePrefetchRes = latePrefetch(in) // demand request hit entry of pf
-  io.pfStatInMSHR.hitPf := latePrefetchRes._1 && io.in.valid && !sameAddr(in, RegNext(in))
+  // For scans, only a CPU acquire accepted by the prefetch MSHR is useful.
+  // A same-address request waiting in the buffer may later hit the directory.
+  val scanMatch = latePrefetchRes._2 === MemReqSource.Prefetch2L2LLDPScan.id.U
+  io.pfStatInMSHR.hitPf := latePrefetchRes._1 && io.in.valid &&
+    Mux(scanMatch, mergeA && MemReqSource.isCPUReq(in.reqSource), !sameAddr(in, RegNext(in)))
   io.pfStatInMSHR.hitPfReqSrc := latePrefetchRes._2
   io.pfStatInMSHR.hitPfLatency := latePrefetchRes._3
   io.pfStatInMSHR.pfLate := io.in.valid && dup
