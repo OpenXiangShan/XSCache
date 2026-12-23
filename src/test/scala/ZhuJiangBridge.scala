@@ -164,8 +164,9 @@ trait HasCHIToZhuJiangBridge {
     dst.Excl := src.excl
     dst.ExpCompAck := src.expCompAck
     dst.RSVDC := src.rsvdc
-    dst.PBHA := src.mpam.map(_.partID).getOrElse(0.U)
-    dst.MPAM := src.mpam.map(_.partID).getOrElse(0.U)
+    val partID = src.mpam.map(_.partID).getOrElse(0.U)
+    dst.PBHA := partID
+    dst.MPAM := (if (dst.zjParams.enableCBQRI) src.mpam.map(_.asUInt).getOrElse(0.U) else partID)
     dst.ReturnTxnID.foreach(_ := src.returnTxnID)
     dst.ReturnNID.foreach(_ := src.returnNID)
   }
@@ -249,5 +250,6 @@ trait HasCHIToZhuJiangBridge {
     dst.ns := false.B
     dst.doNotGoToSD := src.DoNotGoToSD
     dst.retToSrc := src.RetToSrc
+    if (src.zjParams.enableCBQRI) dst.mpam.foreach(group => group := src.MPAM.asTypeOf(group))
   }
 }
