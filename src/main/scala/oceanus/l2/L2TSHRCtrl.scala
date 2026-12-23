@@ -34,7 +34,8 @@ trait L2SliceLocatable {
   def getTxnIDFromTSHRId(tshrId: Int) = (tshrId.U << log2Ceil(sliceNum)) | sliceIdx.U(log2Ceil(sliceNum).W)
 }
 
-class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int)(implicit val p: Parameters) extends Module 
+class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int,
+                 t1NIDs: Seq[Int] = L2UpstreamTable.defaults.type1.map(_.nid))(implicit val p: Parameters) extends Module
     with HasL2Params 
     with L2SliceLocatable
     with HasCCHIParameters {
@@ -410,6 +411,25 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }}
 
   directory.io.tshrIdle := tshrs.map(!_.io.valid)
+
+  // An enqueue into an empty SKID is guaranteed to be next cycle's head.
+  // Do not probe a tail, even when the old head is leaving this cycle.
+  // Directory availability never feeds back into the enqueue handshake.
+  directory.io.speculativeDirRead.foreach { probe =>
+    val req = io.UpRXREQ
+    val fromType1 = t1NIDs.map(id => req.bits.SrcID === id.U).reduce(_ || _)
+    probe.empty := !upRxReqEntry.valid
+    probe.paddr := req.bits.Addr
+    probe.valid := !upRxReqEntry.valid && req.fire && fromType1 && req.bits.Opcode === ReadShared.U
+
+    withReset(controlReset) {
+      val previous = RegNext(req.bits)
+      when (RegNext(probe.valid, false.B)) {
+        assert(upRxReqEntry.valid && upRxReqEntry.bits.asUInt === previous.asUInt,
+          "Speculative Directory request did not become the next SKID head")
+      }
+    }
+  }
 
   // Only a fresh REQ owns an early read. A same-cycle merge also asserts
   // alloc.REQ, but shares its slot with another allocation. Leave merged

@@ -109,7 +109,11 @@ case class L2Params(
     // Precise hints require paired UpTXDAT and continuously ready return ports.
     // Disable hints if any upstream data sink can apply backpressure.
     enableL1Hint: Boolean = true,
+    // Probe the Directory on a Type-1 ReadShared entering an empty REQ SKID.
+    enableSpeculativeDirRead: Boolean = false,
 ) {
+    require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
+      "Speculative Directory reads require a REQ SKID and early Directory admission")
     require(!enableL1Hint || enablePairedUpTXDAT, "Precise hints require paired UpTXDAT")
     require(resetInputPipelineStages >= 0, "Reset input pipeline depth must be non-negative")
     require(resetTreeTshrGroupSize > 0, "Reset-tree TSHR group size must be positive")
