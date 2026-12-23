@@ -389,8 +389,7 @@ class NestedWriteback(implicit p: Parameters) extends L2Bundle {
 class PrefetchCtrlFromCore extends Bundle {
   val l2_pf_master_en = Bool()
   val l2_pf_recv_en = Bool()
-  val l2_pbop_en = Bool()
-  val l2_vbop_en = Bool()
+  val l2_bop_en = Bool()
   val l2_tp_en = Bool()
   val l2_cdp_en = Bool()
   val l2_pf_delay_latency = UInt(10.W)
