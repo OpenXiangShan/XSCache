@@ -147,6 +147,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val bopTrain = Valid(new L2PrefetchTrain(pfTrainEnable))
     val cdpStart = Valid(new L2CDPContext)
+    val cdpGrantData = Output(Bool())
     val cdpTrain = Valid(new L2CDPTrain)
     val cdpEvict = Valid(new L2CDPEvict)
   })
@@ -245,45 +246,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
       Cat(context.vpn, io.tshr_paddr(11, 6)), 0.U)
     io.bopTrain.bits.reqSource.get := context.reqSource
     io.bopTrain.bits.trainEnable.get := context.trainEnable
-  }
-  if (p(L2CDPObserveEnableKey)) {
-    // MainPipe s5 hit scans GrantData from CDP/SMS/BOP/PBOP, using OLD meta.
-    // Ordinary release/writeback is not a scan. Probe-supplied data is allowed
-    // only while completing one of these read/refill requests.
-    val scanSource = Mux(dirResult.accessed, L2PfSource.NoWhere.U, dirResult.pfSource)
-    val cdpHitSource = Seq(L2PfSource.CDP, L2PfSource.SMS, L2PfSource.BOP, L2PfSource.PBOP)
-      .map(s => scanSource === s.U).reduce(_ || _)
-    // A merged demand needs the data path even for sources that do not
-    // normally scan on hit. TSHR emits that data as a default-meta refill.
-    val cdpHit = rxreq_demand && dirResult.hit && (cdpHitSource || mergeA) &&
-      (rxreq_readshared || rxreq_readunique) && rxreq.ExpCompData
-    // Scan data-bearing read refills and HintAck-equivalent Stash refills,
-    // including source zero. MakeUnique returns permission without line data.
-    val cdpRefill = !dirResult.hit && (rxreq_readshared || rxreq_readunique ||
-      rxreq_stashshared || rxreq_stashunique)
-    io.cdpStart.valid := rxreq_fire && (cdpHit || cdpRefill)
-    io.cdpStart.bits.paddr := io.tshr_paddr
-    io.cdpStart.bits.isHit := cdpHit
-    io.cdpStart.bits.eventType := Mux(cdpHit, L2CDPEvent.Hit.U, L2CDPEvent.Refill.U)
-    io.cdpStart.bits.pfSource := Mux(cdpHit, scanSource,
-      Mux(requestFromPrefetch, rxreqPfSource, L2PfSource.NoWhere.U))
-    io.cdpStart.bits.pfDepth := Mux(cdpHit, dirResult.cdpPfDepth,
-      Mux(requestFromPrefetch, L2PrefetchTxnID.depth(rxreq.TxnID), 0.U))
-    // VPN/filter training includes ordinary demand hits as well as misses.
-    // Preserve trainEnable and reqSource for the eventual CDP input filter.
-    io.cdpTrain.valid := acquire
-    io.cdpTrain.bits.prefetched := dirResult.hit && (dirResult.prefetch || mergeA)
-    io.cdpTrain.bits.accessed := dirResult.hit && dirResult.accessed
-    io.cdpTrain.bits.paddr := io.tshr_paddr
-    io.cdpTrain.bits.pfSource := Mux(dirResult.hit, dirResult.pfSource, 0.U)
-    io.cdpTrain.bits.pfDepth := Mux(dirResult.hit, dirResult.cdpPfDepth, 0.U)
-    io.cdpTrain.bits.hit := dirResult.hit
-    io.cdpTrain.bits.vaddr := io.bopTrain.bits.vaddr.getOrElse(0.U)
-    io.cdpTrain.bits.reqSource := io.bopTrain.bits.reqSource.getOrElse(0.U)
-    io.cdpTrain.bits.trainEnable := io.bopTrain.bits.trainEnable.getOrElse(true.B)
-  } else {
-    io.cdpStart := 0.U.asTypeOf(io.cdpStart)
-    io.cdpTrain := 0.U.asTypeOf(io.cdpTrain)
   }
   XSPerfAccumulate("prefetchedHitTrain", prefetched_hit_train)
 
@@ -405,6 +367,66 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val issue_up_rd_comp = Wire(Bool())
 
   // ----------------------------------------------------------------
+
+  // MainPipe.need_mshr_s3_a and MSHR.mp_grant. A hit upgrading S to U
+  // or resolving an alias inherits the mark and re-encodes the request.
+  // mergeA takes precedence over an upgrade and writes a demand-only entry.
+  val grantHit = acquireHit && !mergeA && (rxreq_unsatisfied_readunique ||
+    rxreq_unsatisfied_makeunique || (dirResult.clients(0) && dirResult.alias =/= rxreq.TagAlias))
+  val demandSource = io.UpRXREQTrain.map(t => L2PfSource.fromMemReqSource(t.reqSource))
+    .getOrElse(L2PfSource.NoWhere.U(L2PfSource.Width.W))
+  val directHit = acquireHit && !mergeA && !grantHit
+
+  if (p(L2CDPObserveEnableKey)) {
+    // MainPipe s5 hit scans GrantData from CDP/SMS/BOP/PBOP, using OLD meta.
+    // Ordinary release/writeback is not a scan. Probe-supplied data is allowed
+    // only while completing one of these read/refill requests.
+    val scanSource = Mux(dirResult.accessed, L2PfSource.NoWhere.U, dirResult.pfSource)
+    val cdpHitSource = Seq(L2PfSource.CDP, L2PfSource.SMS, L2PfSource.BOP, L2PfSource.PBOP)
+      .map(s => scanSource === s.U).reduce(_ || _)
+    // A merged demand needs the data path even for sources that do not
+    // normally scan on hit. TSHR emits that data as a default-meta refill.
+    val cdpHit = ((directHit && cdpHitSource) || mergeA) &&
+      (rxreq_readshared || rxreq_readunique) && rxreq.ExpCompData
+    // Scan data-bearing read refills and HintAck-equivalent Stash refills,
+    // including source zero. MakeUnique returns permission without line data.
+    val cdpRefill = !dirResult.hit && (rxreq_readshared || rxreq_readunique ||
+      rxreq_stashshared || rxreq_stashunique)
+    // Use the actual first CompData issue. An RU with ExpCompData clear
+    // can still return data if the requester lacks a copy at completion.
+    // p_prefill_meta captures demandSource and zero depth on every Acquire,
+    // including directory hits. VPN training below still samples the old line.
+    val grantData = RegEnable(grantHit, false.B, rxreq_fire) && issue_up_rd_compdata_first
+    io.cdpGrantData := grantData
+    io.cdpStart.valid := (rxreq_fire && (cdpHit || cdpRefill)) || grantData
+    io.cdpStart.bits.paddr := io.tshr_paddr
+    io.cdpStart.bits.isHit := cdpHit
+    io.cdpStart.bits.eventType := Mux(cdpHit, L2CDPEvent.Hit.U, L2CDPEvent.Refill.U)
+    io.cdpStart.bits.pfSource := Mux(cdpHit, scanSource,
+      Mux(requestFromPrefetch, rxreqPfSource, L2PfSource.NoWhere.U))
+    io.cdpStart.bits.pfDepth := Mux(cdpHit, dirResult.cdpPfDepth,
+      Mux(requestFromPrefetch, L2PrefetchTxnID.depth(rxreq.TxnID), 0.U))
+    when (grantData) {
+      io.cdpStart.bits.pfSource := p_prefill_meta.pfSource
+      io.cdpStart.bits.pfDepth := p_prefill_meta.cdpPfDepth
+    }
+    // VPN/filter training includes ordinary demand hits as well as misses.
+    // Preserve trainEnable and reqSource for the eventual CDP input filter.
+    io.cdpTrain.valid := acquire
+    io.cdpTrain.bits.prefetched := dirResult.hit && (dirResult.prefetch || mergeA)
+    io.cdpTrain.bits.accessed := dirResult.hit && dirResult.accessed
+    io.cdpTrain.bits.paddr := io.tshr_paddr
+    io.cdpTrain.bits.pfSource := Mux(dirResult.hit, dirResult.pfSource, 0.U)
+    io.cdpTrain.bits.pfDepth := Mux(dirResult.hit, dirResult.cdpPfDepth, 0.U)
+    io.cdpTrain.bits.hit := dirResult.hit
+    io.cdpTrain.bits.vaddr := io.bopTrain.bits.vaddr.getOrElse(0.U)
+    io.cdpTrain.bits.reqSource := io.bopTrain.bits.reqSource.getOrElse(0.U)
+    io.cdpTrain.bits.trainEnable := io.bopTrain.bits.trainEnable.getOrElse(true.B)
+  } else {
+    io.cdpStart := 0.U.asTypeOf(io.cdpStart)
+    io.cdpGrantData := false.B
+    io.cdpTrain := 0.U.asTypeOf(io.cdpTrain)
+  }
 
   // -- Interaction with Client Table
   io.toClientTable := Mux(rxreq_fire, rxreq.SrcID, p_rxreq.SrcID)
@@ -1417,14 +1439,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                       meta_wr_alias_readshared ||
                       meta_wr_alias_makeunique
 
-  // MainPipe.need_mshr_s3_a and MSHR.mp_grant. A hit upgrading S to U
-  // or resolving an alias inherits the mark and re-encodes the request.
-  // mergeA takes precedence over an upgrade and writes a demand-only entry.
-  val grantHit = acquireHit && !mergeA && (rxreq_unsatisfied_readunique ||
-    rxreq_unsatisfied_makeunique || (dirResult.clients(0) && dirResult.alias =/= rxreq.TagAlias))
-  val demandSource = io.UpRXREQTrain.map(t => L2PfSource.fromMemReqSource(t.reqSource))
-    .getOrElse(L2PfSource.NoWhere.U(L2PfSource.Width.W))
-  val directHit = acquireHit && !mergeA && !grantHit
   // Repeated direct hits already in the target state need no extra DirWb.
   val clearDepth = if (p(L2CDPObserveEnableKey)) dirResult.cdpPfDepth.orR else false.B
   val updateHit = grantHit || mergeA || (directHit && (dirResult.prefetch || !dirResult.accessed || clearDepth))
