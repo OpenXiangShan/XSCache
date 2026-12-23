@@ -78,6 +78,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val req_valid = RegInit(false.B)
   val req       = RegInit(0.U.asTypeOf(new TaskBundle()))
   val dirResult = RegInit(0.U.asTypeOf(new DirResult()))
+  // Nested writebacks can invalidate dirResult.hit after allocation.
+  val allocatedCpuMiss = RegEnable(
+    io.alloc.bits.task.fromA && MemReqSource.isCPUReq(io.alloc.bits.task.reqSource) && !io.alloc.bits.dirResult.hit,
+    false.B,
+    io.alloc.valid
+  )
   val meta      = dirResult.meta
   val initState = Wire(new FSMState())
   initState.elements.foreach(_._2 := true.B)
@@ -1141,10 +1147,12 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   // RXDAT
   val rxdatLastValid = WireInit(false.B)
+  io.dataRefill.bits.isCleanCpuMiss := false.B
   when (rxdat.valid) {
     val nderr = rxdat.bits.respErr.getOrElse(OK) === NDERR
     val derr = rxdat.bits.respErr.getOrElse(OK) === DERR
     val rxdatCorrupt = rxdat.bits.corrupt
+    io.dataRefill.bits.isCleanCpuMiss := allocatedCpuMiss && !denied && !corrupt && !nderr && !derr && !rxdatCorrupt
     ifAfterIssueC {
       when (rxdat.bits.chiOpcode.get === DataSepResp) {
         require(beatSize == 2) // TODO: This is ugly

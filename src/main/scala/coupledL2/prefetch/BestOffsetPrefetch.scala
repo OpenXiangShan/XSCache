@@ -770,6 +770,55 @@ class PrefetchReqBuffer(name: String = "vbop")(implicit p: Parameters) extends B
   */
 }
 
+// Mode 0 preserves the configured delay. Mode 1 samples the refill average every
+// phase. Mode 2 gates it on BOP training misses. Mode 3 uses CPU directory and refill events.
+class BopDelayPolicy(implicit p: Parameters) extends BOPModule {
+  val io = IO(new Bundle {
+    val mode = Input(UInt(2.W))
+    val csr = Input(UInt(10.W))
+    val refillLatency = Input(UInt(timestampBits.W))
+    val demand = Input(Vec(banks, new BopDemandSample))
+    val train = Input(Bool())
+    val miss = Input(Bool())
+    val phaseEnd = Input(Bool())
+    val delay = Output(UInt(10.W))
+    val dynamic = Output(Bool())
+  })
+
+  private val samples = RegInit(0.U(studentPhaseTrainBits.W))
+  private val misses = RegInit(0.U(studentPhaseTrainBits.W))
+  private val gate = RegInit(false.B)
+  private val phaseDelay = RegInit(300.U(10.W))
+  private val average = io.refillLatency
+  // Clamp before narrowing. Zero means the refill estimator is still cold.
+  private val nextDelay = Mux(average === 0.U || average > 300.U, 300.U, Mux(average < 64.U, 64.U, average))
+  when(io.train) {
+    samples := samples + 1.U
+    when(io.miss) { misses := misses + 1.U }
+  }
+  // The teacher drains the last lookup and stalls training across this pulse.
+  when(io.phaseEnd) {
+    assert(!io.train && samples =/= 0.U && misses <= samples)
+    when((misses << 2) >= samples) {
+      gate := true.B
+    }.elsewhen((misses << 3) < samples) {
+      gate := false.B
+    }
+    phaseDelay := nextDelay(9, 0)
+    samples := 0.U
+    misses := 0.U
+  }
+
+  private val demandDelay = Module(new BopDemandDelay)
+  demandDelay.io.demand := io.demand
+  demandDelay.io.phaseEnd := io.phaseEnd
+
+  private val mixed = io.mode === 1.U || (io.mode === 2.U && gate)
+  private val useDemand = io.mode === 3.U
+  io.dynamic := !io.csr.orR && (mixed || (useDemand && demandDelay.io.dynamic))
+  io.delay := Mux(io.csr.orR, io.csr, Mux(useDemand, demandDelay.io.delay, Mux(mixed, phaseDelay, 0.U)))
+}
+
 class DelayQueue(name: String = "")(implicit p: Parameters) extends  BOPModule{
   val io = IO(new Bundle(){
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
@@ -836,6 +885,9 @@ class DelayQueue(name: String = "")(implicit p: Parameters) extends  BOPModule{
   XSPerfAccumulate("empty", empty)
   XSPerfAccumulate("entryNumber", PopCount(valids.asUInt))
   XSPerfAccumulate("enqueued", io.in.valid && !full)
+  XSPerfAccumulate("delay_queue_latency_sum", Mux(io.in.valid && !full, setDqLatency, 0.U))
+  XSPerfAccumulate("delay_queue_latency_short", io.in.valid && !full && setDqLatency < 300.U)
+  XSPerfAccumulate("delay_queue_latency_300", io.in.valid && !full && setDqLatency === 300.U)
   XSPerfAccumulate("dropped", io.in.valid && full)
   XSPerfAccumulate("dequeued", io.out.fire)
   XSPerfAccumulate("write_blocked", io.out.valid && !io.out.ready)
@@ -848,6 +900,8 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle() {
     val enable = Input(Bool())
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
+    val refillLatency = Input(UInt(timestampBits.W))
+    val demand = Input(Vec(banks, new BopDemandSample))
     val fdbkDegree = Input(UInt(degreeBits.W))
     val train = Flipped(DecoupledIO(new PrefetchTrain))
     val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
@@ -904,7 +958,16 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   }
 
   // All lookups use the same accepted VA. Queries have priority over delay writes.
-  delayQueue.io.pfCtrlOfDelayLatency := io.pfCtrlOfDelayLatency
+  private val policy = Module(new BopDelayPolicy)
+  private val mode = Constantin.createRecord("bop_delayPolicy", 3)
+  policy.io.mode := mode(1, 0)
+  policy.io.csr := io.pfCtrlOfDelayLatency
+  policy.io.refillLatency := io.refillLatency
+  policy.io.demand := io.demand
+  policy.io.train := s0_fire
+  policy.io.miss := !io.train.bits.hit
+  policy.io.phaseEnd := phaseEnd
+  delayQueue.io.pfCtrlOfDelayLatency := policy.io.delay
   delayQueue.io.in.valid := s0_fire
   delayQueue.io.in.bits := s0_oldFullAddrNoOff
   delayQueue.io.out.ready := !s0_fire
@@ -976,6 +1039,13 @@ class OneBestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("bop_req", io.req.fire)
   emitOffsetDistCounters("prefetch_sent_issue_offset", reqFilter.io.out_issueOffset, io.req.fire)
   XSPerfAccumulate("bop_train", io.train.fire)
+  XSPerfAccumulate("bop_train_miss", s0_fire && !io.train.bits.hit)
+  XSPerfAccumulate("bop_delay_mode_a_cycles", mode === 1.U)
+  XSPerfAccumulate("bop_delay_mode_b_cycles", mode === 2.U)
+  XSPerfAccumulate("bop_delay_mode_c_cycles", mode === 3.U)
+  XSPerfAccumulate("bop_delay_csr_samples", s0_fire && io.pfCtrlOfDelayLatency.orR)
+  XSPerfAccumulate("bop_delay_dynamic_samples", s0_fire && policy.io.dynamic)
+  XSPerfAccumulate("bop_delay_dynamic_phases", phaseEnd && policy.io.dynamic)
   XSPerfAccumulate("bop_resp", io.resp.fire)
   XSPerfAccumulate("bop_train_stall_for_st_not_ready", io.train.valid && !scoreTable.io.ready)
   XSPerfAccumulate("bop_train_stall_for_stu_not_ready", io.train.valid && !studentTrainReady)

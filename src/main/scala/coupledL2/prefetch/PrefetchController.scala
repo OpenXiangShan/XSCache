@@ -15,6 +15,7 @@ class ReplaceBundle()(implicit p: Parameters) extends L2Bundle {
 
 class DemandRefillBundle()(implicit p: Parameters) extends L2Bundle {
   val isDemand = Bool()
+  val isCleanCpuMiss = Bool()
   val isPrefetch = Bool()
   val pfReqSrc = UInt(MemReqSource.reqSourceBits.W)
   val addr = UInt(fullAddressBits.W)
@@ -50,6 +51,7 @@ class PrefetchControllerIO(implicit p: Parameters) extends PrefetchBundle {
   val isDemandTrain = Input(Bool())
   val pfFeedbackVec = Input(Vec(banks, new PrefetchFeedbackBundle()))
   val l2PfFbCtrl = Output(new L2PfFeedbackCtrl)
+  val refillLatency = Output(UInt(timestampBits.W))
 }
 
 class PrefetchController(implicit p: Parameters) extends PrefetchModule {
@@ -197,6 +199,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   ))
   val latencyAvgSliceVecReg = RegNext(latencyAvgSliceVec)
   latencyAvg := latencyAvgSliceVecReg.reduce(_ + _) >> bankBits
+  io.refillLatency := latencyAvg
 
   // record for debug //
   val refillRecordTable = ChiselDB.createTable("RefillRecordTable", new DemandRefillBundle, basicDB = true)

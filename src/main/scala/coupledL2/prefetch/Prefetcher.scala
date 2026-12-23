@@ -321,6 +321,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     vbop.get.io.enable := vbop_en
     vbop.get.io.fdbkDegree := vbopDegree
     vbop.get.io.pfCtrlOfDelayLatency := delay_latency
+    vbop.get.io.refillLatency := prefetchController.io.refillLatency
+    for ((sample, feedback) <- vbop.get.io.demand.zip(pfFeedbackVec)) sample.observe(feedback)
     vbop.get.io.train <> vbop_train_buf.io.deq
     vbop.get.io.resp <> resp
     vbop.get.io.resp.valid := resp.valid && resp.bits.isBOP
