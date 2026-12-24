@@ -708,12 +708,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   io.UpTXSNP <> snoopAgent.io.txSnp
 
-  // Same FastArbiter and ordering as fastArb. Expose the local choice so
-  // release eligibility can be prepared before slice-wide response ready.
-  val UpTXRSP_arb = Module(new FastArbiter(chiselTypeOf(io.UpTXRSP.bits), 2))
-  UpTXRSP_arb.io.in(0) <> vPipeEVT.io.UpTXRSP
-  UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
-  io.UpTXRSP <> UpTXRSP_arb.io.out
+  fastArb(Seq(vPipeEVT.io.UpTXRSP, vPipeREQ.io.UpTXRSP), io.UpTXRSP, Some("UpTXRSP"))
 
   io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
   io.UpTXDAT_launch.foreach(_ := false.B)
@@ -766,24 +761,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.meta := meta
   proxyDir.io.meta_way := meta.way
   proxyDir.io.meta_modify := meta_modify
-  // Split early write intent by whether the write depends on UpTXRSP grant.
-  // REQ intent and fixed EVT/SNP writes block release without waiting for the
-  // response arbiter; only EVT's grant-dependent intent uses the chosen port
-  // and response readiness. A new transaction must use the matching intent
-  // class, or lock release can precede its metadata update.
-  val fixed_change = !meta_drop && ((local_peer_writes &&
-    (vPipeEVT.io.repl_lock_meta_write_fixed || meta_write_SNP_mask.asUInt.orR)) || vPipeREQ.io.release_meta_when_quiet)
-  val response_change = !meta_drop && local_peer_writes &&
-    vPipeEVT.io.repl_lock_meta_write_on_grant && UpTXRSP_arb.io.chosenOH(0)
-  proxyDir.io.release_meta_fixed := fixed_change
-  proxyDir.io.release_meta_on_ready := response_change
-  proxyDir.io.response_ready := io.UpTXRSP.ready
   when (!snoopAgent.io.snoop_active) {
     assert(!meta_write_SA_mask.asUInt.orR)
-    assert(vPipeREQ.io.release_meta_when_quiet === (local_req_writes && meta_write_REQ_mask.asUInt.orR))
   }
-  assert((snoopAgent.io.snoop_active || meta_modify) ===
-    (snoopAgent.io.snoop_active || fixed_change || (response_change && io.UpTXRSP.ready)))
   proxyDir.io.meta_modified := meta_modified
   proxyDir.io.tag_modify := tag_modify
   proxyDir.io.tag_modified := tag_modified
