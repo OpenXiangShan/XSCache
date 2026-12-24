@@ -447,17 +447,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val rdStarved = anyDirRd && ageRd === MAX_AGE
   val grantDirWb = normalSlot && anyDirWb && (!rdStarved || wbStarved)
   val grantDirRd = normalSlot && anyDirRd && !grantDirWb
-  // The incoming REQ can fill an unused slot only. It never competes with
-  // an existing read/write or changes their round-robin or age state.
-  io.earlyDirRead.foreach { early =>
-    early.ready := normalSlot && !anyDirWb && !anyDirRd
-    when (early.fire) {
-      assert(PopCount(early.bits.ownerOH) === 1.U)
-      assert((early.bits.ownerOH & io.tshrIdle.asUInt) === early.bits.ownerOH)
-    }
-  }
-  val grantEarlyDirRd = io.earlyDirRead.map(_.fire).getOrElse(false.B)
-  val anyGrant = grantReplRd || grantDirWb || grantDirRd || grantEarlyDirRd
+  val idleSlot = normalSlot && !anyDirWb && !anyDirRd
 
   // S1 can borrow an idle slot before allocation. An empty SKID excludes
   // an allocation-time read, so the probe need not wait for the allocator.
@@ -465,15 +455,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val early = io.earlyDirRead.get
     assert(!probe.valid || probe.empty)
     assert(!probe.empty || !early.valid)
-    probe.valid && early.ready
+    probe.valid && idleSlot
   }.getOrElse(false.B)
   val s2_probe = if (paramL2.enableSpeculativeDirRead) RegNext(grantProbe, false.B) else false.B
 
-  // Only the next cycle's normal early handshake can bind this physical
-  // read. A stall, merge or competing operation discards it. On a bind the
-  // proxy still sees its grant, but S1 must not issue a duplicate command.
-  val bindProbe = s2_probe && grantEarlyDirRd
-  val issueEarlyDirRd = grantEarlyDirRd && !s2_probe
+  // Binding consumes the previous command, never the current S1 slot.
+  // Keep write arbitration off both the physical read enable and address.
+  val issueEarlyDirRd = io.earlyDirRead.map(_.valid && idleSlot && !s2_probe).getOrElse(false.B)
 
   val rrDirWbUpper = RegInit(0.U(idxW.W))
   val rrDirRdUpper = RegInit(0.U(idxW.W))
@@ -518,7 +506,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     io.earlyDirRead.map { early =>
       val head = field(early.bits.paddr)
       val addr = io.speculativeDirRead.map(p => Mux(p.empty, field(p.paddr), head)).getOrElse(head)
-      Mux(early.ready, addr, normal)
+      Mux(idleSlot, addr, normal)
     }.getOrElse(normal)
 
   val s2_valid = RegNext(grantReplRd || grantDirRd || issueEarlyDirRd || grantProbe, false.B)
@@ -542,6 +530,25 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     dirReadData_s2(w).tag := tagReadData_s2(w)
     dirReadData_s2(w).meta := metaReadData_s2(w)
   }
+
+  // S2: a fresh allocation can claim the probe while S1 grants a write
+  // to another set. The read accesses SRAM now, the write next cycle.
+  // Compare each writer in parallel with arbitration; only the winner
+  // matters. Even a metadata-only write to the same set blocks binding.
+  val bindWithWrite = if (paramL2.enableSpeculativeDirRead) {
+    val sameSet = VecInit(io.toDir.map(w => requestSet(w) === s2_set)).asUInt
+    s2_probe && grantDirWb && !anyDirRd && !(winDirWbOH & sameSet).orR
+  } else false.B
+  io.earlyDirRead.foreach { early =>
+    early.ready := idleSlot || bindWithWrite
+    when (early.fire) {
+      assert(PopCount(early.bits.ownerOH) === 1.U)
+      assert((early.bits.ownerOH & io.tshrIdle.asUInt) === early.bits.ownerOH)
+    }
+  }
+  val grantEarlyDirRd = io.earlyDirRead.map(_.fire).getOrElse(false.B)
+  val bindProbe = s2_probe && grantEarlyDirRd
+  val anyGrant = grantReplRd || grantDirWb || grantDirRd || grantEarlyDirRd
 
   // Always perform the registered S2 access. Discard unowned rows before
   // they can enable the S4 capture, response or any policy/DS consumer.
@@ -653,6 +660,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   if (paramL2.enableSpeculativeDirRead) {
     when (grantProbe) { assert(!anyGrant && io.initialized) }
     when (s2_probe) { assert(s2_valid && !s2_isRepl) }
+    when (bindProbe && grantDirWb) {
+      assert(!anyDirRd && s2_set =/= reqSet && !issueEarlyDirRd)
+    }
+    when (RegNext(bindProbe && grantDirWb, false.B)) {
+      assert(s3_valid && metaWriteValidLaunch_s1 && s3_set =/= dirWriteSetLaunch_s1)
+    }
     when (bindProbe) {
       val addr = io.earlyDirRead.get.bits.paddr
       assert(Cat(s2_tag, s2_set) === (addr >> offsetBits), "Bound a different Directory line")
@@ -977,8 +990,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     o.META.way := hitWay
     o.META.hit := true.B
   }
-  assert(PopCount(Seq(grantReplRd, grantDirWb, grantDirRd, grantEarlyDirRd)) <= 1.U,
-    "Directory: multiple grants in one cycle")
+  assert(PopCount(Seq(grantReplRd, grantDirWb, grantDirRd, issueEarlyDirRd, grantProbe)) <= 1.U,
+    "Directory: multiple physical commands in one cycle")
   when(initActive) {
     assert(!anyGrant,
       "Directory: functional traffic must not be arbitrated while directory init is in progress")
@@ -996,6 +1009,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   if (paramL2.enableSpeculativeDirRead) {
     XSPerfAccumulate("dir_probe", grantProbe)
     XSPerfAccumulate("dir_probe_bound", bindProbe)
+    XSPerfAccumulate("dir_probe_bound_with_write", bindProbe && grantDirWb)
     XSPerfAccumulate("dir_probe_discarded", s2_probe && !grantEarlyDirRd)
   }
   XSPerfAccumulate("grant_replRd",  grantReplRd)
