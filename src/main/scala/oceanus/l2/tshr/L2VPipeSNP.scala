@@ -298,8 +298,13 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
                                  (rxsnp_fwd || (!rxsnp_fwd && (io.DnRXSNP.bits.RetToSrc.get.asBool || io.tshr_dirResult.dirty))) && 
                                  !rxsnp_do_not_read_ds && !io.tbuf_modified && !io.prefill_meta_valid
   val enter_noop_meta_write = io.tshr_dirResult.state === L2Directory.MetaState.I
-  val enter_need_meta_write = io.DnRXSNP.fire && (meta_write_shared || meta_write_invalid || rxsnp_snpCleanShared) &&
-                              !enter_noop_meta_write
+  // Stable OnceFwd and an upper-owner Once need a ProbeAck history write
+  // even without a coherence transition. Keep nested eviction rules intact.
+  val enterHistoryOnly = !req_evict_valid && io.tshr_dirResult.hit && !enter_noop_meta_write &&
+    (rxsnp_snpOnceFwd || (rxsnp_snpOnce && snpProbe))
+  val historyOnly = RegEnable(enterHistoryOnly, false.B, io.DnRXSNP.fire)
+  val enter_need_meta_write = io.DnRXSNP.fire && !enter_noop_meta_write &&
+    (meta_write_shared || meta_write_invalid || rxsnp_snpCleanShared || enterHistoryOnly)
   val need_home_txdat = io.tshr_dirResult.state =/= L2Directory.MetaState.I && !commit_do_not_send_home_data &&
                         (p_rxsnp.RetToSrc.get.asBool || dirty_or_passdirty)
   val enter_need_dct_txdat = io.DnRXSNP.fire && rxsnp_fwd && io.tshr_dirResult.state =/= L2Directory.MetaState.I
@@ -720,8 +725,14 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   when (active) {
     assert(!need_dct_txdat || rxsnp_fwd,
       "TSHR @ %m SNP vPipe latched DCT work for a non-Fwd snoop")
-    assert(!s_meta_write || meta_write_invalid || meta_write_shared || rxsnp_snpCleanShared,
-      "TSHR @ %m SNP vPipe retained a meta write for an opcode that does not modify meta")
+    when (s_meta_write && historyOnly) {
+      assert(p_probeAck && (rxsnp_snpOnce || rxsnp_snpOnceFwd) &&
+             !meta_write_invalid && !meta_write_shared && !rxsnp_to_invalid,
+        "TSHR @ %m SNP vPipe retained a history-only write outside a stable ProbeAck")
+    }.otherwise {
+      assert(!s_meta_write || meta_write_invalid || meta_write_shared || rxsnp_snpCleanShared,
+        "TSHR @ %m SNP vPipe retained a meta write for an opcode that does not modify meta")
+    }
     assert(!s_snpcompack || rxsnp_snpCleanShared,
       "TSHR @ %m SNP vPipe retained SnpCompAck on a non-ToClean path")
     assert(p_rxsnp_shared_class === rxsnp_to_shared &&
@@ -832,12 +843,26 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   assert(meta_write_any === do_meta_write,
     "TSHR @ %m SNP vPipe meta-write output disagrees with its commit event")
   when (meta_write_any) {
-    assert(active && s_meta_write && io.tshr_meta_write_en.dirty,
-      "TSHR @ %m SNP vPipe emitted an inactive meta write or failed to write dirty")
+    assert(active && s_meta_write,
+      "TSHR @ %m SNP vPipe emitted an inactive meta write")
     assert(io.tshr_meta_write_en.asUInt === rxsnp_meta_write_en.asUInt,
       "TSHR @ %m SNP vPipe emitted a meta-write mask inconsistent with snoop decode")
     assert(!rxsnp_snpQuery,
       "TSHR @ %m SNP vPipe modified meta for SnpQuery")
+  }
+  when (meta_write_any && historyOnly) {
+    val mask = io.tshr_meta_write_en
+    assert(io.tshr_dirResult.hit && io.tshr_dirResult.state =/= L2Directory.MetaState.I &&
+           mask.pfSource && !mask.pfMarked && !mask.accessed && !mask.prefetch &&
+           !mask.state && !mask.dirty && !mask.clients.asUInt.orR && !mask.alias,
+      "TSHR @ %m SNP vPipe history-only write must clear only a valid line's source and depth")
+    assert(io.tshr_meta_write_meta.pfSource === L2PfSource.NoWhere.U &&
+           io.tshr_meta_write_meta.cdpPfDepth === 0.U,
+      "TSHR @ %m SNP vPipe history-only write retained source or depth")
+  }
+  when (meta_write_any && !historyOnly) {
+    assert(io.tshr_meta_write_en.dirty,
+      "TSHR @ %m SNP vPipe coherence write failed to write dirty")
     assert(!io.tshr_meta_write_meta.dirty &&
            io.tshr_meta_write_meta.alias === io.tshr_dirResult.alias,
       "TSHR @ %m SNP vPipe meta write did not commit clean data or preserve alias")
