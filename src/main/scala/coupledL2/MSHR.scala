@@ -807,6 +807,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.wayMask := 0.U(cacheParams.ways.W)
     mp_grant.mshrRetry := !state.s_retry
     mp_grant.reqSource := req.reqSource
+    mp_grant.matrixTask.foreach(_ := req.matrixTask.get)
+    mp_grant.ameChannel.foreach(_ := req.ameChannel.get)
+    mp_grant.ameIndex.foreach(_ := req.ameIndex.get)
 
     // Add merge grant task for Acquire and late Prefetch
     mp_grant.mergeA := mergeA

@@ -64,6 +64,17 @@ class TestTop_CHIL2(numCores: Int = 1, numULAgents: Int = 0, banks: Int = 1, ext
   }
 
   val l1d_nodes = (0 until numCores).map(i => createClientNode(s"l1d$i", 64))
+  val matrixNodes = Option.when(p(EnableMatrix)) {
+    (0 until numCores).map { i =>
+      TLClientNode(Seq(TLMasterPortParameters.v2(
+        masters = Seq(TLMasterParameters.v1(name = s"matrix$i", sourceId = IdRange(0, 32))),
+        channelBytes = TLChannelBeatBytes(cacheParams.blockBytes),
+        minLatency = 1,
+        requestFields = Seq(MatrixField(2), AmeChannelField(), AmeIndexField()),
+        responseKeys = cacheParams.respKey
+      )))
+    }
+  }
   val l1i_nodes = (0 until numCores).map {i =>
     (0 until numULAgents).map { j =>
       TLClientNode(Seq(
@@ -83,6 +94,7 @@ class TestTop_CHIL2(numCores: Int = 1, numULAgents: Int = 0, banks: Int = 1, ext
       hartId              = i,
     )
     case CHIIssue => p(CHIIssue)
+    case EnableMatrix => p(EnableMatrix)
     case BankBitsKey => log2Ceil(banks)
     case MaxHartIdBits => log2Up(numCores)
     case LogUtilsOptionsKey => LogUtilsOptions(
@@ -113,6 +125,7 @@ class TestTop_CHIL2(numCores: Int = 1, numULAgents: Int = 0, banks: Int = 1, ext
         TLLogger(s"L2_L1[${i}].UL[${j}]", !cacheParams.FPGAPlatform && cacheParams.enableTLLog) :=
         l1i
     }
+    matrixNodes.foreach(nodes => l1xbar := TLBuffer() := nodes(i))
 
     l2.managerNode :=
       TLXbar() :=*
@@ -167,6 +180,12 @@ class TestTop_CHIL2(numCores: Int = 1, numULAgents: Int = 0, banks: Int = 1, ext
       case (node, i) =>
         node.makeIOs()(ValName(s"mmio_port_$i"))
     }
+    matrixNodes.foreach(_.zipWithIndex.foreach { case (node, i) =>
+      node.makeIOs()(ValName(s"matrix_port_$i"))
+    })
+    val matrixDataOut = Option.when(p(EnableMatrix)) {
+      IO(Vec(numCores, Vec(banks, DecoupledIO(new MatrixDataBundle))))
+    }
 
     val io = IO(Vec(numCores, new Bundle() {
       val chi = new PortIO
@@ -199,6 +218,7 @@ class TestTop_CHIL2(numCores: Int = 1, numULAgents: Int = 0, banks: Int = 1, ext
       l2.module.io.lcreditCHI.get <> io(i).chi
 
       l2.module.io.l2_hint <> io_l1(i)
+      matrixDataOut.foreach(_(i) <> l2.module.io.matrixDataOut.get)
 
       dontTouch(l2.module.io)
 
@@ -219,7 +239,8 @@ object TestTopCHIHelper {
           enableChiselDB: Boolean,
           enableTLLog: Boolean,
           enableCHILog: Boolean,
-          xsDefault: Boolean = true)(args: Array[String]) = {
+          xsDefault: Boolean = true,
+          enableMatrix: Boolean = false)(args: Array[String]) = {
 
     val config = new Config((_, _, _) => {
       case L2ParamKey => {
@@ -276,6 +297,7 @@ object TestTopCHIHelper {
         if (xsDefault) xsDefaultParam else functionalParam
       }
       case CHIIssue => issue
+      case EnableMatrix => enableMatrix
     })
 
     CLogB.init(true)
@@ -314,6 +336,7 @@ Usage: TestTop_CHIL2 [<--option> <values>]
       --xs-default <1>          use L2 params matching XiangShan DefaultConfig
                                 (8 ways, 1024 sets, dcache client with 44-bit vaddr);
                                 0 for small functional-test params (4 ways, 256 sets)
+      --matrix <1>              expose a Matrix Get client and per-bank read response ports
   """
 
   if (args.contains("--help"))
@@ -336,6 +359,7 @@ Usage: TestTop_CHIL2 [<--option> <values>]
   var eTime: Boolean = false
   var vTime: Boolean = false
   var xsDefault: Boolean = true
+  var enableMatrix: Boolean = false
 
   val varArgsToDrop = args.sliding(2, 1).zipWithIndex.collect {
     case (Array("--issue", value), i) => (issue = value, i)
@@ -349,6 +373,7 @@ Usage: TestTop_CHIL2 [<--option> <values>]
     case (Array("--etime", value), i) => (eTime = value.toInt != 0, i)
     case (Array("--vtime", value), i) => (vTime = value.toInt != 0, i)
     case (Array("--xs-default", value), i) => (xsDefault = value.toInt != 0, i)
+    case (Array("--matrix", value), i) => (enableMatrix = value.toInt != 0, i)
   }
 
   varArgsToDrop.map(_._2).foreach(i => {
@@ -370,6 +395,7 @@ Usage: TestTop_CHIL2 [<--option> <values>]
     enableChiselDB,
     enableTLLog,
     enableCHILog,
-    xsDefault
+    xsDefault,
+    enableMatrix
   )(varArgs.toArray)
 }

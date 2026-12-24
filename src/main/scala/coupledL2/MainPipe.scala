@@ -63,6 +63,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     val replResp = Flipped(ValidIO(new ReplacerResult()))
     val retryFastFwd_s2 = Input(Bool())
     val hint_s1QueueFull = Output(Bool())
+    val matrixDataOutHintReady = Option.when(enableMatrix)(Output(Bool()))
+    val matrixDataOutFire = Option.when(enableMatrix)(Input(Bool()))
+    val blockSinkReqForHint = Option.when(enableMatrix)(Output(Bool()))
+    val blockMSHRReqForHint = Option.when(enableMatrix)(Output(Bool()))
 
     /* send task to MSHRCtl at stage 3 */
     val toMSHRCtl = new Bundle() {
@@ -888,6 +892,16 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   customL1Hint.io.s3.need_mshr := need_mshr_s3_a
 
   customL1Hint.io.l1Hint <> io.l1Hint
+
+  if (enableMatrix) {
+    io.matrixDataOutHintReady.get := customL1Hint.io.matrixDataOutReady.get
+    customL1Hint.io.matrixDataOutFire.get := io.matrixDataOutFire.get
+    customL1Hint.io.pendingSinkHints.get := PopCount(Seq(task_s2, task_s3).map { task =>
+      task.valid && !task.bits.mshrTask && task.bits.fromA
+    })
+    io.blockSinkReqForHint.get := customL1Hint.io.blockSinkReqForHint.get
+    io.blockMSHRReqForHint.get := customL1Hint.io.blockMSHRReqForHint.get
+  }
 
   io.releaseBufWrite.valid := task_s5.valid && need_write_releaseBuf_s5
   io.releaseBufWrite.bits.id := task_s5.bits.mshrId
