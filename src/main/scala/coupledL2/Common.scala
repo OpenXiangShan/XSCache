@@ -112,6 +112,10 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val cmoTask = Bool() // cmo with address
   val cmoAll = Bool()  // cmo without address but to flush whole L2$ to memory 
 
+  val matrixTask = Option.when(enableMatrix)(Bool())
+  val ameChannel = Option.when(enableMatrix)(UInt(4.W))
+  val ameIndex = Option.when(enableMatrix)(UInt(64.W))
+
   // for TopDown Monitor (# TopDown)
   val reqSource = UInt(MemReqSource.reqSourceBits.W)
 

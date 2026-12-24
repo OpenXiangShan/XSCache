@@ -43,6 +43,7 @@ import xscache.chi._
 trait HasCoupledL2Parameters {
   val p: Parameters
   def enableClockGate = p(EnableL2ClockGate)
+  def enableMatrix = p(EnableMatrix)
   def cacheParams = p(L2ParamKey)
   def PrivateClintRange = cacheParams.PrivateClintRange
 
@@ -365,7 +366,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    requestKeys = cacheParams.fullReqKey(enableMatrix),
     endSinkId = idsAll * (1 << bankBits)
   )
   val managerNode = TLManagerNode(Seq(managerParameters))
@@ -393,7 +394,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     beatBytes = 32,
     minLatency = 2,
     responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    requestKeys = cacheParams.fullReqKey(enableMatrix),
     endSinkId = idsAll
   )
 
