@@ -28,6 +28,7 @@ import utility.{Code, MemReqSource, ReqSourceKey}
 import xscache.common.{AliasKey, CacheParameters, IsHitKey, PrefetchKey, BankBitsKey}
 
 case object EnableL2ClockGate extends Field[Boolean](true)
+case object EnableMatrix extends Field[Boolean](false)
 case object EnableL2DecoupledDownstreamCHI extends Field[Boolean](false)
 
 // L1 Cache Params, used for TestTop generation
@@ -62,6 +63,15 @@ case class VaddrField(width: Int) extends BundleField[UInt](VaddrKey, Output(UIn
 // Pass load_miss_acquire_keyword of upper level cache (L1)
 case object IsKeywordKey extends ControlKey[Bool]("isKeyword")
 case class IsKeywordField() extends BundleField[Bool](IsKeywordKey, Output(Bool()), _ := false.B)
+
+case object MatrixKey extends ControlKey[UInt]("matrix")
+case class MatrixField(width: Int) extends BundleField[UInt](MatrixKey, Output(UInt(width.W)), _ := 0.U(width.W))
+
+case object AmeChannelKey extends ControlKey[UInt]("AmeChannel")
+case class AmeChannelField() extends BundleField[UInt](AmeChannelKey, Output(UInt(4.W)), _ := 0.U)
+
+case object AmeIndexKey extends ControlKey[UInt]("AmeIndex")
+case class AmeIndexField() extends BundleField[UInt](AmeIndexKey, Output(UInt(64.W)), _ := 0.U)
 
 //memblock pass pc of load_miss to l2
 case object PCKey extends ControlKey[UInt]("pc")
@@ -153,6 +163,9 @@ case class L2Param(
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
   PrivateClintRange: Option[AddressSet] = None
 ) {
+  def fullReqKey(enableMatrix: Boolean): Seq[BundleKeyBase] =
+    if (enableMatrix) reqKey ++ Seq(MatrixKey, AmeChannelKey, AmeIndexKey) else reqKey
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
