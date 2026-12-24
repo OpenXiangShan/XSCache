@@ -139,6 +139,25 @@ class CompressingQueue[T <: Data](gen: T, supportEject: Boolean = false) extends
 
 object L2Common {
 
+  // The caller supplies the control reset for all three entry channels.
+  def entryPipeline[T <: Bundle](
+    input: DecoupledIO[T], mode: String, name: String
+  ): DecoupledIO[T] = {
+    if (mode == "direct") {
+      input
+    } else if (mode == "pipe") {
+      val queue = Module(new Queue(chiselTypeOf(input.bits), entries = 1, pipe = true, flow = false))
+      queue.suggestName(name)
+      queue.io.enq <> input
+      queue.io.deq
+    } else {
+      val queue = Module(new CompressingQueue(chiselTypeOf(input.bits)))
+      queue.suggestName(name)
+      queue.io.enq <> input
+      queue.io.deq
+    }
+  }
+
   def parallelFirstOne(valids: UInt): (UInt, Bool) = {
     val width = valids.getWidth
     var prefix = VecInit((0 until width).map(i => valids(i)))

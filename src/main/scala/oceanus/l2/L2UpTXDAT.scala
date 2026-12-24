@@ -3,6 +3,7 @@ package oceanus.l2
 import chisel3._
 import chisel3.util._
 import oceanus.compactchi.{FlitDnDAT, FlitDnDATWithoutData}
+import oceanus.l2.L2Common.fastArb
 import org.chipsalliance.cde.config.Parameters
 import xscache.oceanus.compactchi.HasCCHIParameters
 
@@ -28,9 +29,16 @@ class L2DataSchedule(implicit p: Parameters) extends Bundle {
 
 // Keep each slice's beat and its scheduling feedback on the same link.
 // A booking reserves a future pair. Only data.fire transfers a beat now.
-class L2ReturnLink(implicit p: Parameters) extends Bundle {
+class L2ReturnLink(paired: Boolean)(implicit p: Parameters) extends Bundle {
   val data = Decoupled(new FlitDnDAT)
-  val schedule = new L2DataSchedule
+  val schedule = Option.when(paired)(new L2DataSchedule)
+}
+
+// The primary link serves all clients except in Exchange, where it is
+// dedicated to the slice's owning DCache channel.
+class L2SliceReturnPort(layout: L2UpstreamLayout)(implicit p: Parameters) extends Bundle {
+  val primary = new L2ReturnLink(layout.paired)
+  val type4 = Option.when(layout.separateType4)(new L2ReturnLink(paired = true))
 }
 
 // One TSHR lane, viewed from the local scheduler. Only the header follows
@@ -46,6 +54,28 @@ class L2UpTXDATLane(implicit val p: Parameters) extends Bundle with HasCCHIParam
   val pair    = Input(Bool())
   val launch  = Input(Bool())
   val direct  = Input(Bool())
+}
+
+// Legacy arbitration consumes a complete beat. Paired scheduling sees the
+// two buffer halves directly, so no beat mux precedes local selection.
+class L2TSHRReturnPort(paired: Boolean)(implicit p: Parameters) extends Bundle {
+  val beat = Option.when(!paired)(Flipped(Decoupled(new FlitDnDAT)))
+  val lane = Option.when(paired)(new L2UpTXDATLane)
+
+  def connect(tshr: L2TSHR): Unit = {
+    beat.foreach(_ <> tshr.io.UpTXDAT)
+    lane.foreach { input =>
+      input.valid   := tshr.io.UpTXDAT.valid
+      input.header  := tshr.io.UpTXDAT.bits
+      input.lower   := tshr.io.UpTXDAT_lower.get
+      input.upper   := tshr.io.UpTXDAT_upper.get
+      input.prepare := tshr.io.UpTXDAT_prepare.get
+      input.pair    := tshr.io.UpTXDAT_pair.get
+      input.launch  := tshr.io.UpTXDAT_launch.get
+      input.direct  := tshr.io.UpTXDAT_direct.get
+      tshr.io.UpTXDAT.ready := input.ready
+    }
+  }
 }
 
 // Combinational round-robin helpers. Each arbiter owns its mask register
@@ -351,110 +381,150 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   }
 }
 
-// Exchange assigns each slice to one DCache channel at elaboration. Channel
-// numbers index the Type-1 port table; the NIDs need not be consecutive.
-case class L2ReturnLayout(dcNIDs: Seq[Int], type4NIDs: Seq[Int]) {
-  require(dcNIDs.size == 2)
-
-  val slices = 0 until 4
-  val hasType4 = type4NIDs.nonEmpty
-
-  def dcChannel(slice: Int): Int = slice % 2
-  def homeSlices(ch: Int): Seq[Int] = slices.filter(dcChannel(_) == ch)
-}
-
-// Each slice can send one DCache beat and one Type-4 beat in parallel.
-// The TSHRs retain both halves of each line until their beats are accepted.
-class L2SliceReturnFabric(layout: L2ReturnLayout, sliceIdx: Int, numTSHRs: Int)
+// -- Local return paths ------------------------------------------------------
+// Keep all wide payload selection inside the slice. Each scheduler holds the
+// identity of its TSHR until both beats have been accepted.
+class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int)
                          (implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
-    val tshr = Vec(numTSHRs, new L2UpTXDATLane)
-    val dc = new L2ReturnLink
-    val type4 = Option.when(layout.hasType4)(new L2ReturnLink)
+    val tshr = Vec(numTSHRs, new L2TSHRReturnPort(layout.paired))
+    val out = new L2SliceReturnPort(layout)
   })
 
-  // -- Independent local schedulers -----------------------------------
-  val dcScheduler = Module(new L2UpTXDATLocal(numTSHRs))
-  io.dc.data <> dcScheduler.io.UpTXDAT
-  io.dc.schedule <> dcScheduler.io.schedule
+  val primaryNIDs = if (layout.affinity) Seq(layout.snoopNID(sliceIdx)) else layout.portNIDs
+  println(s"L2SliceReturnFabric S$sliceIdx ${layout.returnMode} $numTSHRs TSHRs -> " +
+    s"primary[${primaryNIDs.mkString(",")}]" +
+    (if (layout.separateType4) s" + type4[${layout.type4NIDs.mkString(",")}]" else ""))
 
-  val type4Scheduler = Option.when(layout.hasType4)(Module(new L2UpTXDATLocal(numTSHRs)))
-  type4Scheduler.foreach { scheduler =>
-    io.type4.get.data <> scheduler.io.UpTXDAT
-    io.type4.get.schedule <> scheduler.io.schedule
-  }
+  if (!layout.paired) {
+    // Legacy mode arbitrates each beat, without a schedule or reservations.
+    fastArb(io.tshr.map(_.beat.get), io.out.primary.data, Some("TSHRsToUpTXDAT"))
+  } else if (!layout.affinity) {
+    val sharedScheduler = Module(new L2UpTXDATLocal(numTSHRs))
+    sharedScheduler.io.tshr.zip(io.tshr).foreach { case (input, port) => input <> port.lane.get }
+    io.out.primary.data <> sharedScheduler.io.UpTXDAT
+    io.out.primary.schedule.get <> sharedScheduler.io.schedule
+  } else {
+    // -- Independent local schedulers -----------------------------------
+    val dcScheduler = Module(new L2UpTXDATLocal(numTSHRs))
+    io.out.primary.data <> dcScheduler.io.UpTXDAT
+    io.out.primary.schedule.get <> dcScheduler.io.schedule
 
-  // -- TSHR destination and beat acceptance ---------------------------
-  // Decode TgtID on the nomination path so the wide payload can feed both
-  // selectors directly. Only DCache can nominate a direct DS hit for a hint.
-  private val dcNID = layout.dcNIDs(layout.dcChannel(sliceIdx))
-  io.tshr.zipWithIndex.foreach { case (lane, i) =>
-    val toDC = lane.header.TgtID === dcNID.U
-    val toType4 = layout.type4NIDs.map(nid => lane.header.TgtID === nid.U).foldLeft(false.B)(_ || _)
-    val dc = dcScheduler.io.tshr(i)
-    val type4 = type4Scheduler.map(_.io.tshr(i))
-
-    (dc +: type4.toSeq).foreach { input =>
-      input.valid  := lane.valid
-      input.header := lane.header
-      input.lower  := lane.lower
-      input.upper  := lane.upper
-      input.pair   := lane.pair
+    val type4Scheduler = Option.when(layout.separateType4)(Module(new L2UpTXDATLocal(numTSHRs)))
+    type4Scheduler.foreach { scheduler =>
+      io.out.type4.get.data <> scheduler.io.UpTXDAT
+      io.out.type4.get.schedule.get <> scheduler.io.schedule
     }
 
-    dc.prepare := toDC && lane.prepare
-    dc.direct  := toDC && lane.direct
-    dc.launch  := toDC && lane.launch
+    // -- TSHR destination and beat acceptance ---------------------------
+    // Decode TgtID on the nomination path so the wide payload can feed both
+    // selectors directly. Only DCache can nominate a direct DS hit for a hint.
+    val dcNID = layout.dcNIDs(layout.dcChannel(sliceIdx))
+    io.tshr.zipWithIndex.foreach { case (port, i) =>
+      val lane = port.lane.get
+      val toDC = lane.header.TgtID === dcNID.U
+      val toType4 = layout.type4NIDs.map(nid => lane.header.TgtID === nid.U).foldLeft(false.B)(_ || _)
+      val dc = dcScheduler.io.tshr(i)
+      val type4 = type4Scheduler.map(_.io.tshr(i))
 
-    type4.foreach { input =>
-      input.prepare := toType4 && lane.prepare
-      input.direct  := false.B
-      input.launch  := false.B
+      (dc +: type4.toSeq).foreach { input =>
+        input.valid  := lane.valid
+        input.header := lane.header
+        input.lower  := lane.lower
+        input.upper  := lane.upper
+        input.pair   := lane.pair
+      }
+
+      dc.prepare := toDC && lane.prepare
+      dc.direct  := toDC && lane.direct
+      dc.launch  := toDC && lane.launch
+
+      type4.foreach { input =>
+        input.prepare := toType4 && lane.prepare
+        input.direct  := false.B
+        input.launch  := false.B
+      }
+
+      // A single TSHR can advance on only one return path per cycle.
+      val type4Ready = type4.map(_.ready).getOrElse(false.B)
+      lane.ready := dc.ready || type4Ready
+      assert(!(dc.ready && type4Ready))
+      when (lane.prepare || lane.direct) { assert(toDC ^ toType4) }
     }
-
-    // A single TSHR can advance on only one return path per cycle.
-    val type4Ready = type4.map(_.ready).getOrElse(false.B)
-    lane.ready := dc.ready || type4Ready
-    assert(!(dc.ready && type4Ready))
-    when (lane.prepare || lane.direct) { assert(toDC ^ toType4) }
   }
 }
 
-// Only selected beats and nominations cross the slice boundary. Each global
-// scheduler returns bookings and beat acknowledgements to its own local lanes.
-class L2ReturnFabric(layout: L2ReturnLayout, enableL1Hint: Boolean)
-                    (implicit p: Parameters) extends Module {
+// -- Global return paths -----------------------------------------------------
+// Each scheduler sees only the slice links that can reach its destinations.
+// Keep the port table order for the shared and legacy arbitration modes.
+class L2ReturnFabric(layout: L2UpstreamLayout)(implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
-    val dc = Flipped(Vec(layout.slices.size, new L2ReturnLink))
-    val type4 = Option.when(layout.hasType4)(Flipped(Vec(layout.slices.size, new L2ReturnLink)))
-
+    val slice = Flipped(Vec(layout.slices.size, new L2SliceReturnPort(layout)))
     val dcPort = Vec(layout.dcNIDs.size, Decoupled(new FlitDnDAT))
     val type4Port = Vec(layout.type4NIDs.size, Decoupled(new FlitDnDAT))
     val l1Hint = Vec(layout.dcNIDs.size, Valid(new L2L1Hint))
   })
 
-  // -- DCache: S0/S2 to DC0, S1/S3 to DC1 ----------------------------
-  // Each channel books its own port and emits the corresponding L1 hint.
-  val dcScheduler = layout.dcNIDs.zipWithIndex.map { case (nid, ch) =>
-    Module(new L2UpTXDATGlobal(layout.homeSlices(ch).size, Seq(nid), 1, enableL1Hint))
-  }
-  dcScheduler.zipWithIndex.foreach { case (scheduler, ch) =>
-    layout.homeSlices(ch).zipWithIndex.foreach { case (slice, i) =>
-      scheduler.io.slice(i) <> io.dc(slice).data
-      scheduler.io.schedule(i) <> io.dc(slice).schedule
-    }
-    io.dcPort(ch) <> scheduler.io.port(0)
-    io.l1Hint(ch) := scheduler.io.l1Hint(0)
+  private val ports = io.dcPort.toSeq ++ io.type4Port.toSeq
+  println(s"L2ReturnFabric mode=${layout.returnMode} hints=${layout.enableL1Hint}")
+  if (!layout.affinity) {
+    println(s"  shared ${layout.sliceNames(layout.slices)} -> NIDs [${layout.portNIDs.mkString(",")}]")
   }
 
-  // -- Type-4: ICache and PTW share all four slices --------------------
-  // These ports never receive hints and may stall independently of DCache.
-  io.type4.foreach { links =>
-    val type4Scheduler = Module(new L2UpTXDATGlobal(links.size, layout.type4NIDs, 0, precise = false))
-    links.zipWithIndex.foreach { case (link, i) =>
-      type4Scheduler.io.slice(i) <> link.data
-      type4Scheduler.io.schedule(i) <> link.schedule
+  if (!layout.paired) {
+    // Legacy: a per-port arbiter acknowledges only the winning slice.
+    io.l1Hint := 0.U.asTypeOf(io.l1Hint)
+    val data = io.slice.map(_.primary.data)
+    val candidates = ports.zipWithIndex.map { case (port, j) =>
+      val inputs = data.map { source =>
+        val input = Wire(Decoupled(new FlitDnDAT))
+        input.bits := source.bits
+        input.valid := source.valid && source.bits.TgtID === layout.portNIDs(j).U
+        input
+      }
+      fastArb(inputs, port, Some(s"DnDAT_$j"))
+      inputs
     }
-    io.type4Port <> type4Scheduler.io.port
+    data.zipWithIndex.foreach { case (source, i) =>
+      source.ready := candidates.map(_(i).fire).reduce(_ || _)
+      assert(!source.valid || layout.portNIDs.map(n => source.bits.TgtID === n.U).reduce(_ || _),
+        "UpTXDAT targets an unknown upstream port")
+    }
+  } else if (!layout.affinity) {
+    // Shared: one beat per slice, with Type-1 destinations first for hints.
+    val sharedScheduler = Module(new L2UpTXDATGlobal(
+      layout.slices.size, layout.portNIDs, layout.dcNIDs.size, layout.enableL1Hint))
+    io.slice.zipWithIndex.foreach { case (link, i) =>
+      sharedScheduler.io.slice(i) <> link.primary.data
+      sharedScheduler.io.schedule(i) <> link.primary.schedule.get
+    }
+    ports.zip(sharedScheduler.io.port).foreach { case (port, data) => port <> data }
+    io.l1Hint := sharedScheduler.io.l1Hint
+  } else {
+    // Exchange: each DCache has its own reservations, feedback and hints.
+    val dcScheduler = layout.dcNIDs.zipWithIndex.map { case (nid, ch) =>
+      Module(new L2UpTXDATGlobal(layout.homeSlices(ch).size, Seq(nid), 1, layout.enableL1Hint))
+    }
+    dcScheduler.zipWithIndex.foreach { case (scheduler, ch) =>
+      val homes = layout.homeSlices(ch)
+      println(s"  dcScheduler_$ch ${layout.sliceNames(homes)} -> T1[$ch] nid=${layout.dcNIDs(ch)}")
+      homes.zipWithIndex.foreach { case (slice, i) =>
+        scheduler.io.slice(i) <> io.slice(slice).primary.data
+        scheduler.io.schedule(i) <> io.slice(slice).primary.schedule.get
+      }
+      io.dcPort(ch) <> scheduler.io.port(0)
+      io.l1Hint(ch) := scheduler.io.l1Hint(0)
+    }
+
+    // ICache and PTW share all slices, with no hints or DCache backpressure.
+    if (layout.separateType4) {
+      println(s"  type4Scheduler ${layout.sliceNames(layout.slices)} -> Type4 [${layout.type4NIDs.mkString(",")}]")
+      val type4Scheduler = Module(new L2UpTXDATGlobal(layout.slices.size, layout.type4NIDs, 0, precise = false))
+      io.slice.zipWithIndex.foreach { case (link, i) =>
+        type4Scheduler.io.slice(i) <> link.type4.get.data
+        type4Scheduler.io.schedule(i) <> link.type4.get.schedule.get
+      }
+      io.type4Port <> type4Scheduler.io.port
+    }
   }
 }
