@@ -34,7 +34,13 @@ case class L2UpstreamTableEntry(portType: L2UpstreamPortType, nid: Int)
  * L2ClientTable translated as the same client.
  *
  * Multiple Type-1 ports must have disjoint line ownership. Exchange uses
- * Type-1 table order as the PA[6] channel number and checks it on REQ/EVT. */
+ * Type-1 table order as the PA[6] channel number and checks it on REQ/EVT.
+ *
+ * Snoop contract when useAffinity is false: every slice sends all snoops to
+ * the first Type-1 port in table order (io.t1p(0)), even for lines acquired
+ * through another port. The upstream client must handle snoops for all banks
+ * there or forward them by address to the owning bank. Independent per-bank
+ * snoop receivers alone cannot satisfy this contract. */
 class L2UpstreamTable(val entries: Seq[L2UpstreamTableEntry]) {
   require(entries.nonEmpty, "L2UpstreamTable must contain at least one entry")
   require(entries.map(_.nid).distinct.size == entries.size,
@@ -61,6 +67,7 @@ class L2Configuration(
   val upstream: L2UpstreamTable = L2UpstreamTable.defaults,
   // Four-slice, dual-channel DCache clients select their port with PA[6].
   // Set this to false for clients using a different channel selection rule.
+  // With multiple Type-1 ports, see the shared snoop contract in L2UpstreamTable.
   val addressSelectedChannels: Boolean = true
 ) {
   def sliceNum = slices.size
@@ -169,15 +176,17 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     slice.io.consts.nodeId := config.nodeId.U
     // Probe the owning DCache channel in Exchange, or the first Type-1
     // port in the shared layout. Both channels represent the same client.
-    slice.io.consts.clientNID := t1NIDs(if (useAffinity) i % 2 else 0).U
+    val snoopChannel = layout.map(_.dcChannel(i)).getOrElse(0)
+    slice.io.consts.clientNID := t1NIDs(snoopChannel).U
   }
 
   // PA[6] is a physical channel contract, not a client ID. Only the upper
   // home bit is hashed. Keep the stored request IDs for response routing.
   if (useAffinity) {
     require(config.slices.distinct.size == 4)
+    val exchange = layout.get
     postSAM_t1p.zipWithIndex.foreach { case (port, ch) =>
-      val owners = slices.indices.filter(i => i % 2 == ch)
+      val owners = exchange.homeSlices(ch)
       val targets = owners.map(i => config.slices(i).U)
       def routes(nid: UInt) = targets.map(_ === nid).reduce(_ || _)
       when (port.UpREQ.valid) {
@@ -218,7 +227,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     // only with those clients, never with the opposite coherent channel.
     val requests = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
     val inputs = slices.indices.map { i =>
-      val sources = requests.indices.filter(j => j >= t1NIDs.size || j == i % 2)
+      val sources = requests.indices.filter(j => j >= t1NIDs.size || j == exchange.dcChannel(i))
       val choices = sources.map { j =>
         val in = Wire(Decoupled(new FlitREQ))
         in.bits := requests(j).bits
@@ -323,8 +332,9 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }}
 
     // - Upstream TXSNP routing
-    // Snoops are generated only for the first listed Type-1 NID (single coherent
-    // client, see L2UpstreamTable); the demux still routes by TgtID.
+    // All slices use t1NIDs.head as clientNID here. The TgtID demux therefore
+    // drives only io.t1p(0).DnSNP. Unlike DnRSP and DnDAT, snoops do not
+    // follow the original requester's SrcID.
     val port_DnSNPs = postSAM_t1p.map(_.DnSNP).toSeq.zip(t1NIDs)
 
     val postSAM_DnSNPs = slices.map(_.io.UpTXSNP)
@@ -377,10 +387,19 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
 
   if (layout.isDefined) {
     withReset(managedReset) {
-      L2ReturnFabric.global(layout.get, paramL2.enableL1Hint,
-        slices.map(s => s.io.UpTXDAT +: s.io.UpTXDAT_extra.toSeq),
-        slices.map(s => s.io.UpTXDAT_schedule.get +: s.io.UpTXDAT_extra_schedule.toSeq),
-        port_DnDATs.map(_._1), io.l1Hint.toSeq)
+      // Keep data, booking feedback and hints on the same channel as the REQ.
+      val returnFabric = Module(new L2ReturnFabric(layout.get, paramL2.enableL1Hint))
+      slices.zipWithIndex.foreach { case (slice, i) =>
+        returnFabric.io.dc(i).data <> slice.io.UpTXDAT
+        returnFabric.io.dc(i).schedule <> slice.io.UpTXDAT_schedule.get
+        returnFabric.io.type4.foreach { links =>
+          links(i) <> slice.io.UpTXDAT_type4.get
+        }
+      }
+
+      postSAM_t1p.zip(returnFabric.io.dcPort).foreach { case (port, data) => port.DnDAT <> data }
+      postSAM_t4p.zip(returnFabric.io.type4Port).foreach { case (port, data) => port.DnDAT <> data }
+      io.l1Hint := returnFabric.io.l1Hint
     }
   } else if (paramL2.enablePairedUpTXDAT) {
     withReset(managedReset) {

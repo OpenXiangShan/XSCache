@@ -58,10 +58,12 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXRSP = Flipped(Valid(new FlitUpRSP))
     val UpRXDAT = Flipped(Valid(new FlitUpDAT))
     val UpTXRSP = Decoupled(new FlitDnRSP)
+
+    // Exchange dedicates the primary link to DCache and adds a shared
+    // Type-4 link. Without affinity all destinations use the primary link.
     val UpTXDAT = Decoupled(new FlitDnDAT)
     val UpTXDAT_schedule = Option.when(paramL2.enablePairedUpTXDAT)(new L2DataSchedule)
-    val UpTXDAT_extra = Vec(returnLayout.map(_.width - 1).getOrElse(0), Decoupled(new FlitDnDAT))
-    val UpTXDAT_extra_schedule = Vec(UpTXDAT_extra.size, new L2DataSchedule)
+    val UpTXDAT_type4 = Option.when(returnLayout.exists(_.hasType4))(new L2ReturnLink)
 
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
@@ -347,6 +349,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   withReset(resetBranch("up_txrsp_reset")) {
     fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
   }
+
+  // -- UpTXDAT: select TSHRs locally before arbitrating between slices
   withReset(resetBranch("up_txdat_reset")) {
     if (paramL2.enablePairedUpTXDAT) {
       val lanes = Wire(Vec(tshrs.size, new L2UpTXDATLane))
@@ -361,9 +365,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
         lane.direct  := tshr.io.UpTXDAT_direct.get
         tshr.io.UpTXDAT.ready := lane.ready
       }
+
       returnLayout match {
-        case Some(layout) => L2ReturnFabric.local(layout, sliceIdx, lanes.toSeq,
-          io.UpTXDAT +: io.UpTXDAT_extra.toSeq, io.UpTXDAT_schedule.get +: io.UpTXDAT_extra_schedule.toSeq)
+        case Some(layout) =>
+          val sliceReturnFabric = Module(new L2SliceReturnFabric(layout, sliceIdx, tshrs.size))
+          sliceReturnFabric.io.tshr <> lanes
+          io.UpTXDAT <> sliceReturnFabric.io.dc.data
+          io.UpTXDAT_schedule.get <> sliceReturnFabric.io.dc.schedule
+          io.UpTXDAT_type4.foreach(_ <> sliceReturnFabric.io.type4.get)
+
         case None =>
           val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
           upTXDATLocal.io.tshr <> lanes
@@ -374,6 +384,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
     }
   }
+
   withReset(resetBranch("dn_txreq_reset")) {
     val arbOutput = Wire(Decoupled(new CHIBundleREQ))
     fastArb(tshrs.map(_.io.DnTXREQ), arbOutput, Some("TSHRsToDnTXREQ"))
