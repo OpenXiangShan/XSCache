@@ -162,6 +162,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val queuedMerge = Input(Bool())
     val bopTrain = Valid(new L2PrefetchTrain(pfTrainEnable))
     val cdpStart = Valid(new L2CDPContext)
+    val cdpGrantData = Output(Bool())
     val cdpTrain = Valid(new L2CDPTrain)
     val cdpEvict = Valid(new L2CDPEvict)
   })
@@ -274,10 +275,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     // nonzero page offset; only external Type-1 demands own a block VA.
     io.bopTrain.bits.vaddr.get := Mux(rxreq_demand,
       Cat(context.vpn, io.tshr_paddr(11, 6)), 0.U)
-    // MainPipe:774-782 takes the Acquire VA/identity but the Hint reqSource.
-    io.bopTrain.bits.reqSource.get := Mux(mergeA, L2PfSource.toMemReqSource(requestPfSource), context.reqSource)
-    io.bopTrain.bits.trainEnable.get := context.trainEnable || mergeA
+    io.bopTrain.bits.reqSource.get := context.reqSource
+    io.bopTrain.bits.trainEnable.get := context.trainEnable
   }
+  val issue_up_rd_compdata_first = Wire(Bool())
   // MSHR.mp_grant reconstructs the source from the request. External TxnIDs
   // do not encode prefetch depth. A merged Acquire installs default metadata.
   val grantSource = io.UpRXREQTrain.map(t => L2PfSource.fromMemReqSource(t.reqSource))
@@ -290,10 +291,13 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
       .map(s => scanSource === s.U).reduce(_ || _)
     val grantData = (rxreq_readshared || rxreq_readunique) && rxreq.ExpCompData
     val cdpHit = directHit && grantData && cdpHitSource
-    // A data grant from an upgrade/alias MSHR or merged Hint is a refill.
+    // Merged Hints still start at execution. For a non-merged upgrade or
+    // alias, only the first actual CompData issue qualifies (even for Exp=0).
     val cdpRefill = (!dirResult_flowable.hit && (rxreq_readshared || rxreq_readunique ||
-      rxreq_stashshared || rxreq_stashunique)) || (grantData && (mergeA || grantHit))
-    io.cdpStart.valid := rxreq_fire && (cdpHit || cdpRefill)
+      rxreq_stashshared || rxreq_stashunique)) || (grantData && mergeA)
+    val readGrant = RegEnable(grantHit && (rxreq_readshared || rxreq_readunique), false.B, rxreq_fire)
+    io.cdpGrantData := readGrant && issue_up_rd_compdata_first
+    io.cdpStart.valid := (rxreq_fire && (cdpHit || cdpRefill)) || io.cdpGrantData
     io.cdpStart.bits.paddr := io.tshr_paddr
     io.cdpStart.bits.isHit := cdpHit
     io.cdpStart.bits.eventType := Mux(cdpHit, L2CDPEvent.Hit.U, L2CDPEvent.Refill.U)
@@ -302,6 +306,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     io.cdpStart.bits.pfSource := Mux(cdpHit, scanSource, refillSource)
     io.cdpStart.bits.pfDepth := Mux(cdpHit, dirResult_flowable.cdpPfDepth,
       Mux(requestFromPrefetch, L2PrefetchTxnID.depth(rxreq.TxnID), 0.U))
+    // Prefill captures the grant source and zero depth even on a hit.
+    // Training below still samples the old line at request execution.
+    when (io.cdpGrantData) {
+      io.cdpStart.bits.pfSource := io.prefill_meta.pfSource
+      io.cdpStart.bits.pfDepth := io.prefill_meta.cdpPfDepth
+    }
     // VPN/filter training includes ordinary demand hits as well as misses.
     // Preserve trainEnable and reqSource for the eventual CDP input filter.
     io.cdpTrain.valid := trainAccess
@@ -318,6 +328,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     io.cdpTrain.bits.trainEnable := io.bopTrain.bits.trainEnable.getOrElse(true.B)
   } else {
     io.cdpStart := 0.U.asTypeOf(io.cdpStart)
+    io.cdpGrantData := false.B
     io.cdpTrain := 0.U.asTypeOf(io.cdpTrain)
   }
   XSPerfAccumulate("prefetchedHitTrain", markedTrainHit)
@@ -477,7 +488,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val p_repl_victim_way = RegEnable(repl.resp.bits.way, repl_done)
 
   // --------------------------------
-  val issue_up_rd_compdata_first = Wire(Bool())
   val issue_up_rd_comp = Wire(Bool())
 
   // ----------------------------------------------------------------

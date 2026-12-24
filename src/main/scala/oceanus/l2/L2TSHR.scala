@@ -669,14 +669,16 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
     val cdpHasContext = cdpStart.valid || (cdpPending && !vPipeREQ.io.UpRXREQ.valid)
     // DS rd_done also asserts when the FIRST RXDAT cancels a pending read: it
     // is not a full-line-valid bit. Track completeness independently of dirty
-    // commit bookkeeping, and reuse buffered data only for an actual hit.
+    // commit bookkeeping. A grant can reuse data already present at issue.
     val cdpBufferValid = RegInit(false.B)
     val cdpRxData = tshr_buffer_wen_RXDAT_0 || tshr_buffer_wen_RXDAT_2
     when(cdpRxData || tshr_dealloc) { cdpBufferValid := false.B }
     when(tshr_buffer_wen_last || tshr_buffer_wen_DS) { cdpBufferValid := true.B }
     val cdpPrefetchScan = !cdpCurrent.isHit && cdpCurrent.pfSource === L2PfSource.CDP.U
-    val cdpFull = tshr_buffer_wen_last || tshr_buffer_wen_DS ||
-      ((cdpCurrent.isHit || cdpPrefetchScan || cdpMergedStart) && cdpBufferValid && !cdpRxData)
+    val cdpFull = Mux(vPipeREQ.io.cdpGrantData,
+      tshr_buffer_wen_last || (!cdpRxData && !tshr_buffer_halfModified && (tshr_buffer_wen_DS || cdpBufferValid)),
+      tshr_buffer_wen_last || tshr_buffer_wen_DS ||
+        ((cdpCurrent.isHit || cdpPrefetchScan || cdpMergedStart) && cdpBufferValid && !cdpRxData))
     // Include a same-edge RBE acceptance in suppression. Buffered data can
     // still satisfy the later hit execution even though its scan is a refill.
     // A deferred prefetch may become idle on the deallocation edge itself.
