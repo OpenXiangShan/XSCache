@@ -60,9 +60,9 @@ class BopDemandDelay(implicit p: Parameters) extends BOPModule {
     gate := nextGate
   }
 
-  // Round 8 * clamp(8*M/(M+H) - 2, 0, 1) at the eight half-step thresholds.
-  // For K >= j, compare 32*(3*M-H) against (2*j-1)*(M+H).
-  private val scaled = Mux(threeMisses > hits, threeMisses - hits, 0.U) << 5
+  // Round 8 * clamp(4*M/(M+H) - 1, 0, 1) at the eight half-step thresholds.
+  // For K >= j, compare 16*(3*M-H) against (2*j-1)*(M+H).
+  private val scaled = Mux(threeMisses > hits, threeMisses - hits, 0.U) << 4
   private val triple = (total << 1) +& total
   private val thresholds = Seq(
     total,
