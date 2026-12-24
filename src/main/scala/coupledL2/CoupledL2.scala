@@ -461,6 +461,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       val pfCtrlFromCore = Input(new PrefetchCtrlFromCore)
       val l2_fdbk_pf_ctrl = Output(new L2ToL1PfCtrl)
       val l2_hint = Vec(hintChannelCount, ValidIO(new L2ToL1Hint()(l2ECCParams)))
+      val matrixDataOut = Option.when(enableMatrix)(Vec(banks, DecoupledIO(new MatrixDataBundle)))
       val l2_tlb_req = new L2ToL1TlbIO(nRespDups = 1)(l2TlbParams)
       val debugTopDown = new Bundle {
         val robTrueCommit = Input(UInt(64.W))
@@ -665,6 +666,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
           }))
         }
         slice.io.in <> in
+        io.matrixDataOut.foreach(_(i) <> slice.io.matrixDataOut.get)
         if (enableHintGuidedGrant) {
           // If the hint of slice X is selected at cycle T, then at cycle (T + 3) & (T + 4)
           // we will try our best to select the grant of slice X.
