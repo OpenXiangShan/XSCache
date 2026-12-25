@@ -965,6 +965,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.releaseBufWrite.bits.id := task_s5.bits.mshrId
   io.releaseBufWrite.bits.data.data := rdata_s5
   io.releaseBufWrite.bits.beatMask := Fill(beatSize, true.B)
+  io.candidate.valid := io.releaseBufWrite.valid && !task_s5.bits.mshrTask && task_s5.bits.atomic.valid
+  io.candidate.bits := task_s5.bits.mshrId
+  io.candidateError := tagError_s5 || dataError_s5 || task_s5.bits.corrupt
+  io.internal.valid := task_s3.valid && mshr_req_s3 && req_s3.atomic.isInternal
+  io.internal.bits := req_s3.mshrId
 
   val chnl_valid_s5 = task_s5.valid && !RegNext(chnl_fire_s4, false.B) && !RegNextN(chnl_fire_s3, 2, Some(false.B))
   d_s5.valid := chnl_valid_s5 && isD_s5
