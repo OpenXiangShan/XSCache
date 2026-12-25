@@ -442,6 +442,19 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   urgentRead.valid := readUrgently
   urgentRead.bits := urgentTask
 
+  val damaged = VecInit(buffer.map(entry => entry.isAtomic && entry.atomic.phase === AtomicPhase.quarantine))
+  val damagedEntry = buffer(PriorityEncoder(damaged))
+  io.fault.valid := damaged.asUInt.orR
+  io.fault.bits.task := damagedEntry.task
+  io.fault.bits.data := damagedEntry.data
+  io.fault.bits.validBytes := damagedEntry.atomic.validMask
+  io.fault.bits.dirtyBytes := Mux(damagedEntry.atomic.dirtySource.orR, damagedEntry.atomic.dirtyMask,
+    Fill(blockBytes, damagedEntry.task.amoDirty))
+  io.fault.bits.writeback := false.B
+  when(io.fault.fire) {
+    damagedEntry.atomic.phase := AtomicPhase.complete
+  }
+
   /* Dealloc */
   val will_free_vec = buffer.map { entry =>
     val state = entry.state
