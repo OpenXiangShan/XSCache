@@ -1004,8 +1004,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txrsp_s5.bits := task_s5.bits
   txrsp_s5.bits.denied := tagError_s5
   txdat_s5.bits.task := task_s5.bits
-  txdat_s5.bits.task.denied := tagError_s5
-  txdat_s5.bits.task.corrupt := task_s5.bits.corrupt || dataError_s5
+  txdat_s5.bits.task.denied := !task_s5.bits.atomic.isSend && tagError_s5
+  txdat_s5.bits.task.corrupt := task_s5.bits.corrupt || !task_s5.bits.atomic.isSend && dataError_s5
   txdat_s5.bits.data.data := out_data_s5
 
   /* ======== s5 CDP Detect Trigger ======== */
