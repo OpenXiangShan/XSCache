@@ -30,6 +30,7 @@ abstract class BaseSliceIO[T_OUT <: BaseOuterBundle](implicit p: Parameters) ext
   val in = Flipped(TLBundle(edgeIn.bundle))
   val out: T_OUT
   val sliceId = Input(UInt(bankBits.W))
+  val reservation = new ReservationPort(tagBits + setBits)
   val l1Hint = DecoupledIO(new L2ToL1HintInsideL2())
   val prefetch = prefetchOpt.map(_ => Flipped(new PrefetchIO))
   val pfMonitorStat = prefetchOpt.map(_ => Output(new PrefetchStatDelta))
