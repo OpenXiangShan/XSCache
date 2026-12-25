@@ -189,6 +189,11 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     new_self_meta_s3.dirty := passDirty_s3 || self_hit_s3 && selfDirty_s3
     new_self_meta_s3.stash := opcode_s3 === StashOnceShared
   }
+  when(commitInstall) {
+    new_self_meta_s3.valid := true.B
+    new_self_meta_s3.dirty := req_s3.amoDirty
+    new_self_meta_s3.stash := false.B
+  }
   when(consumeStash_s3) {
     new_self_meta_s3.stash := false.B
   }
@@ -243,7 +248,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /*** Local Directory update ***/
   // tagArray is updated when directory access of a refill task does not hit
-  selfTagW_s3.valid := task_s3.valid && refill_task_s3 && !selfDirResp_s3.hit
+  selfTagW_s3.valid := task_s3.valid && (refill_task_s3 || commitInstall) && !selfDirResp_s3.hit
   selfTagW_s3.bits.apply(
     lineAddr = reqLineAddr_s3,
     way = selfDirResp_s3.way
@@ -259,7 +264,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     (exclusiveReq_s3 || invalidReq_s3) && self_hit_s3 ||
     cleanReq_s3 && self_hit_s3 && selfDirty_s3 ||
     consumeStash_s3 ||
-    refill_task_s3
+    refill_task_s3 || commitInstall
   )
   selfMetaW_s3.bits.apply(
     lineAddr = reqLineAddr_s3,
