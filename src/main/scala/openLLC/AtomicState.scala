@@ -24,3 +24,17 @@ class AtomicState(implicit p: Parameters) extends LLCBundle {
   val operandError = Bool()
   val lineError = Bool()
 }
+
+class AtomicFeedback(implicit p: Parameters) extends LLCBundle {
+  val lookup = Valid(new Bundle {
+    val owner = new AtomicOwner
+    val data = new DSBlock
+  })
+  val check = Valid(new Bundle {
+    val owner = new AtomicOwner
+    val retry = Bool()
+    val way = UInt(wayBits.W)
+  })
+  val installed = Valid(new AtomicOwner)
+  val evicted = Valid(new AtomicOwner)
+}
