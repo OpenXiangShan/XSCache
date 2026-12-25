@@ -92,6 +92,20 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val lrUpgrade = RegEnable(allocOp.isLR && allocDir.hit && allocDir.meta.state === BRANCH, false.B, io.alloc.valid)
   val localUpdate = RegEnable(allocOp.hasOperand && allocLocal, false.B, io.alloc.valid)
   val remoteAtomic = RegEnable(allocRemote, false.B, io.alloc.valid)
+  val dbidValid = RegInit(false.B)
+  val compSeen = RegInit(false.B)
+  val dataQueued = RegInit(false.B)
+  val dataSent = RegInit(false.B)
+  when (io.alloc.valid) {
+    dbidValid := false.B
+    compSeen := false.B
+    dataQueued := false.B
+    dataSent := false.B
+  }
+  when (io.atomic.sent.valid && io.atomic.sent.bits === io.id) {
+    assert(req_valid && remoteAtomic && dataQueued && !dataSent)
+    dataSent := true.B
+  }
   val scKilled = RegInit(false.B)
   val rsMatch = io.reservation.valid && io.reservation.bits === Cat(req.tag, req.set)
   when (io.alloc.valid) {
@@ -1166,6 +1180,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val c_resp = io.resps.sinkC
   val rxrsp = io.resps.rxrsp
   val rxdat = io.resps.rxdat
+  val atomicDBID = remoteAtomic && rxrsp.valid && (rxrsp.bits.chiOpcode.get === DBIDResp ||
+    afterIssueEbOrElse(rxrsp.bits.chiOpcode.get === DBIDRespOrd, false.B))
+  when (atomicDBID) {
+    assert(state.s_acquire && !dbidValid)
+    dbidValid := true.B
+    tgtid_wcompack := rxrsp.bits.srcID.get
+    txnid_wcompack := rxrsp.bits.dbID.get
+    cbWrDataTraceTag := rxrsp.bits.traceTag.get
+  }
   // Probe core response
   when (c_resp.valid) {
     when (c_resp.bits.opcode === ProbeAck || c_resp.bits.opcode === ProbeAckData) {
