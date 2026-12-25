@@ -509,6 +509,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val need_data_a = dirResult_s3.hit && (req_get_s3 && !acquire_on_hit_s3 || req_acquireBlock_s3) || localWrite
   val need_data_b = sinkB_req_s3 && (doRespData || doFwd || nestable_dirResult_s3.hit && nestable_meta_s3.state === TRUNK)
   val need_data_mshr_repl = mshr_refill_s3 && need_repl && !retry
+  val discardCmo = (req_cbo_flush_s3 || req_cbo_inval_s3) && dirResult_s3.hit && isValid(meta_s3.state)
+  io.discard.valid := task_s3.valid &&
+    (need_data_mshr_repl || discardCmo || req_s3.atomic.action === AtomicAction.invalidate)
+  io.discard.bits := Cat(Mux(need_data_mshr_repl, io.replResp.bits.tag,
+    Mux(discardCmo, dirResult_s3.tag, req_s3.tag)), req_s3.set)
   val need_data_cmo = cmo_cbo_s3 && nestable_dirResult_s3.hit && nestable_meta_s3.dirty
   val ren = need_data_a || need_data_b || need_data_mshr_repl || need_data_cmo
 
