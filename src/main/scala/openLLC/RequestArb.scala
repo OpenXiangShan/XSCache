@@ -131,6 +131,12 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
   val usedCAS = allocatedCAS +& reservedCAS
   assert(usedCAS <= casEntries.U, "Overcommitted CAS slots")
 
+  io.candidates.zip(io.busEligible).foreach { case (candidate, eligible) =>
+    val needsCAS = Atomic.isCompare(candidate.opcode)
+    val resources = Atomic.isRequest(candidate.opcode) || (roomForRefill && roomForWrite)
+    eligible := roomForRequest && resources && !independentConflict(candidate) && (!needsCAS || usedCAS < casEntries.U)
+  }
+
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
