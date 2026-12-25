@@ -466,6 +466,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
     val io = IO(new Bundle {
       val hartId = Input(UInt(hartIdLen.W))
+      val clearL2RS = Option.when(cacheParams.enableExclusive)(Input(Bool()))
       val pfCtrlFromCore = Input(new PrefetchCtrlFromCore)
       val l2_fdbk_pf_ctrl = Output(new L2ToL1PfCtrl)
       val l2_hint = Vec(hintChannelCount, ValidIO(new L2ToL1Hint()(l2ECCParams)))
@@ -742,6 +743,17 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         }
 
         slice
+    }
+
+    if (cacheParams.enableExclusive) {
+      val lineBits = node.in.head._2.bundle.addressBits - offsetBits - bankBits
+      val monitor = Module(new Reservation(banks, lineBits))
+      monitor.io.clearL2RS := io.clearL2RS.get
+      monitor.io.slices.zip(slices).foreach { case (port, slice) => port <> slice.io.reservation }
+    } else {
+      slices.foreach { slice =>
+        slice.io.reservation.current := 0.U.asTypeOf(slice.io.reservation.current)
+      }
     }
 
     val stashTxReqOpt = prefetcher.map { pf =>
