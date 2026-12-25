@@ -125,6 +125,12 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     (inflight_snoop +& potential_snoop) < mshrs.snoop.U
   val roomForWrite = (inflight_memAccess +& potential_memAccess) < mshrs.memory.U
 
+  val allocatedCAS = PopCount(respInfo.map(item => item.valid && Atomic.isCompare(item.bits.opcode)))
+  val reservedCAS = PopCount((0 until 3).map(stage =>
+    pipeInfo.valids(stage) && pipeInfo.lookups(stage) && Atomic.isCompare(pipeInfo.opcodes(stage))))
+  val usedCAS = allocatedCAS +& reservedCAS
+  assert(usedCAS <= casEntries.U, "Overcommitted CAS slots")
+
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
