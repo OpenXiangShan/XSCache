@@ -107,6 +107,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val req_s3         = task_s3.bits
   val opcode_s3      = req_s3.chiOpcode
   val refill_task_s3 = req_s3.refillTask
+  val lookup_s3 = req_s3.amoLookup
+  val install_s3 = req_s3.amoInstall
   val srcID_s3       = req_s3.srcID
   val passDirty_s3   = req_s3.resp(2) // Resp[2: 0] = {PassDirty, CacheState[1: 0]}
 
@@ -134,7 +136,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val writeEvictOrEvict_s3  = !refill_task_s3 && afterIssueEbOrElse(opcode_s3 === WriteEvictOrEvict, false.B)
   val stashOnceShared_s3    = !refill_task_s3 && opcode_s3 === StashOnceShared
 
-  assert(!task_s3.valid || refill_task_s3 ||
+  assert(!task_s3.valid || refill_task_s3 || lookup_s3 || install_s3 ||
     readNotSharedDirty_s3 || readUnique_s3 || makeUnique_s3 || writeBackFull_s3 || evict_s3 || makeInvalid_s3 ||
     cleanInvalid_s3 || cleanShared_s3 || writeCleanFull_s3 || writeEvictOrEvict_s3 || stashOnceShared_s3,
     "Unsupported opcode")
@@ -290,6 +292,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val req_s4          = task_s4.bits
   val refill_task_s4  = req_s4.refillTask
+  val lookup_s4       = req_s4.amoLookup
+  val install_s4      = req_s4.amoInstall
   val srcID_s4        = req_s4.srcID
   val opcode_s4       = req_s4.chiOpcode
   val self_hit_s4     = selfDirResp_s4.hit
