@@ -23,6 +23,14 @@ trait AtomicCollect { this: ResponseUnit =>
           dat.ccID === task.off(5, 4)
         entry.atomic.operandValid := true.B
         entry.atomic.operandError := dat.corrupt || !layout
+        when(Atomic.isCompare(task.chiOpcode)) {
+          val slot = slots(entry.atomic.casIdx)
+          assert(slot.valid && slot.owner.asUInt === task.owner.asUInt)
+          val swap = Atomic.extract(dat.data.data, lane ^ UIntToOH(width, 5), width)
+          slot.data := Cat(swap, operand)
+        }.otherwise {
+          entry.atomic.amoData := operand(63, 0)
+        }
       }
     }
   }
