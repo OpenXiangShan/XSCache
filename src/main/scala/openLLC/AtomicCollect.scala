@@ -34,4 +34,29 @@ trait AtomicCollect { this: ResponseUnit =>
       }
     }
   }
+
+  def collectLine(entry: ResponseEntry): Unit = {
+    val task = entry.task
+    val state = entry.atomic
+    val active = entry.isAtomic && state.phase === AtomicPhase.collect
+    val dat = snpData.bits
+    val rsp = io.rnRxrsp.bits
+    val fromData = UIntToOH(dat.srcID, numRNs)
+    val fromRsp = UIntToOH(rsp.srcID, numRNs)
+    val pending = task.snpVec.asUInt
+    val snoop = active && snpData.valid && dat.txnID === task.reqID &&
+      (dat.opcode === SnpRespData || dat.opcode === SnpRespDataPtl)
+    val ack = active && io.rnRxrsp.valid && rsp.txnID === task.reqID && rsp.opcode === SnpResp
+    val prior = Mux1H(fromData, state.received)
+    val beat = UIntToOH(dat.dataID(1), beatSize)
+    val received = prior | beat
+    val passDirty = dat.resp(2)
+    val dirtyConflict = state.dirtySource.orR && state.dirtySource =/= fromData
+    val useClean = entry.is_miss && (!state.baseSource.orR || state.baseSource === fromData)
+    val dataAccepted = snoop && dat.srcID < numRNs.U && (pending & fromData).orR &&
+      !(prior & beat).orR && !dat.dataID(0) && dat.tgtID === task.homeNID
+    val rspAccepted = ack && rsp.srcID < numRNs.U && (pending & fromRsp).orR &&
+      !Mux1H(fromRsp, state.received).orR && rsp.tgtID === task.homeNID
+
+  }
 }
