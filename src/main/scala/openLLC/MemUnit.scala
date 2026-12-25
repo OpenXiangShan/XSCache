@@ -262,9 +262,11 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
         entry.state.w_dbid := true.B
         entry.state.w_comp := true.B
         entry.task.txnID := memResp.bits.dbID
+        entry.task.tgtID := memResp.bits.srcID
       }.elsewhen(memResp.bits.opcode === DBIDResp) {
         entry.state.w_dbid := true.B
         entry.task.txnID := memResp.bits.dbID
+        entry.task.tgtID := memResp.bits.srcID
       }.elsewhen(memResp.bits.opcode === Comp) {
         entry.state.w_comp := true.B
       }
