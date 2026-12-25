@@ -366,6 +366,15 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def drained(entry: ResponseEntry): Bool = !entry.atomic.localPending && !entry.task.snpVec.asUInt.orR &&
     (!entry.atomic.readIssued || entry.beatValids.asUInt.andR)
 
+  if (cacheParams.enableAtomic) {
+    issueAtomic()
+    scheduleInstall()
+  } else {
+    io.install.valid := false.B
+    io.install.bits := 0.U.asTypeOf(new Task)
+    io.installData := 0.U.asTypeOf(new DSBlock)
+  }
+
   val urgentArb = Module(new RRArbiter(UInt(respBits.W), mshrs.response))
   buffer.zipWithIndex.foreach { case (entry, index) =>
     val state = entry.atomic
