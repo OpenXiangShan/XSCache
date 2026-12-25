@@ -84,6 +84,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   txrsp.io.pipeStatusVec := status_vec_toTX
 
   rxsnp.io.msInfo := mshrCtl.io.msInfo
+  rxsnp.io.reservation := io.reservation.current
+  rxsnp.io.reserve := mainPipe.io.reserve.valid
 
   directory.io.read <> reqArb.io.dirRead_s1
   directory.io.metaWReq := mainPipe.io.metaWReq
