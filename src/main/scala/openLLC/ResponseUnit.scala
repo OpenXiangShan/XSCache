@@ -328,8 +328,13 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
 
   /* Issue */
   val isRead = buffer.map(e => e.task.chiOpcode === ReadUnique || e.task.chiOpcode === ReadNotSharedDirty)
-  txdatArb.io.in.zip(buffer).zip(isRead).foreach { case ((in, e), r) =>
-    in.valid := e.valid && e.state.w_datRsp && e.state.w_snpRsp && e.state.s_urgentRead && !e.state.s_comp && r
+  val datBlocked = RegNext(txdat.valid && !txdat.ready, false.B)
+  val datHeld = RegEnable(txdatArb.io.chosen, txdat.valid && !txdat.ready)
+  txdatArb.io.in.zip(buffer).zipWithIndex.foreach { case ((in, e), index) =>
+    val regular = e.state.w_datRsp && e.state.w_snpRsp && e.state.s_urgentRead && isRead(index)
+    val returning = e.atomic.phase === AtomicPhase.complete && !Atomic.isStore(e.task.chiOpcode)
+    in.valid := e.valid && !e.state.s_comp && (!datBlocked || datHeld === index.U) &&
+      Mux(e.isAtomic, returning, regular)
     in.bits.task := e.task
     in.bits.data := e.data
   }
