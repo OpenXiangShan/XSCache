@@ -79,5 +79,14 @@ trait AtomicExecute { this: ResponseUnit =>
     }
     io.install <> installArb.io.out
 
+    def installing(owner: AtomicOwner, valid: Bool): ResponseEntry = {
+      val entry = buffer(owner.index)
+      when(valid) {
+        assert(entry.isAtomic && entry.task.owner.asUInt === owner.asUInt &&
+          entry.atomic.phase === AtomicPhase.installing, "Stale atomic install event")
+      }
+      entry
+    }
+    io.installData := installing(io.installRead.bits, io.installRead.valid).data
   }
 }
