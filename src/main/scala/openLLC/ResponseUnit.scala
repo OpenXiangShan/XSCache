@@ -438,6 +438,8 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     m.bits.w_compack := buffer(i).state.w_compack || io.rnRxrsp.valid && io.rnRxrsp.bits.opcode === CompAck &&
       io.rnRxrsp.bits.txnID === buffer(i).task.reqID
     m.bits.is_miss := buffer(i).is_miss
+    m.bits.wayValid := buffer(i).isAtomic && buffer(i).task.wayValid
+    m.bits.way := buffer(i).task.way
   }
 
   /* Performance Counter */
