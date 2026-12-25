@@ -5,6 +5,14 @@ import chisel3.util._
 import freechips.rocketchip.tilelink.{TLAtomics, TLMessages}
 import org.chipsalliance.cde.config.Parameters
 
+class AtomicFeedback(implicit p: Parameters) extends L2Bundle {
+  val candidate = Valid(UInt(mshrBits.W))
+  val candidateError = Bool()
+  val internal = Valid(UInt(mshrBits.W))
+  val reply = Valid(UInt(mshrBits.W))
+  val sent = Valid(UInt(mshrBits.W))
+}
+
 object L2Atomic {
   def none = 0.U(4.W)
   def lr   = 1.U(4.W)
