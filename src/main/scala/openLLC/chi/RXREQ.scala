@@ -61,6 +61,17 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     task.bank := bank
     task.off := off
     task.size := r.size
+    task.endian := r.endian
+    task.snoopMe := r.snoopMe
+    when(io.req.fire && Atomic.isRequest(r.opcode)) {
+      assert(r.ns === enableNS.B && r.srcID < numRNs.U, "Unexpected atomic address space or RN")
+      val logBytes = Atomic.width(r.opcode, r.size)
+      val aligned = (off & (UIntToOH(logBytes, 6) - 1.U)) === 0.U
+      assert(Mux(Atomic.isCompare(r.opcode), r.size >= 1.U && r.size <= 5.U, r.size <= 3.U) && aligned,
+        "Invalid atomic size or alignment")
+      assert(r.snpAttr && !r.memAttr.device && !r.expCompAck && !r.likelyshared && !r.order(0),
+        "Invalid atomic request attributes")
+    }
     task.refillTask := false.B
     task.reqID := Cat(0.U(1.W), bank, id_pool)
     // this follows TaskBundle.toCHIReqBundle
