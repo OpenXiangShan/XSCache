@@ -455,6 +455,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   sink_resp_s3.bits.mshrId := (1 << (mshrBits-1)).U + sink_resp_s3.bits.sourceId
   when (req_s3.fromA) {
     sink_resp_s3.bits.opcode := odOpGen(req_s3.opcode)
+    when (operandFault) { sink_resp_s3.bits.corrupt := true.B }
     sink_resp_s3.bits.param := Mux (
       req_acquire_s3,
       Mux(req_s3.param === NtoB && !sink_resp_s3_a_promoteT, toB, toT),
@@ -553,7 +554,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Write Directory ======== */
   // B, C: Requests from Channel B (RXSNP) and Channel C would only downgrade permission,
   //       so there is no need to use 'nestable_*'.
-  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 && !cmo_cbo_s3 // get & prefetch that hit will not write meta
+  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 &&
+    !cmo_cbo_s3 && !scFastFail && !operandFault
   // Also write directory on:
   //  1. SnpOnce nesting WriteCleanFull under UD (SnpOnceFwd always needs MSHR) for UD -> SC
   val metaW_valid_s3_b = sinkB_req_s3 && !need_mshr_s3_b && dirResult_s3.hit &&
@@ -923,6 +925,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   d_s5.bits.task.denied := Mux(task_s5.bits.mshrTask || task_s5.bits.snpHitReleaseWithData, task_s5.bits.denied, tagError_s5)
   d_s5.bits.task.corrupt := Mux(task_s5.bits.mshrTask || task_s5.bits.snpHitReleaseWithData, task_s5.bits.corrupt, dataError_s5)
   d_s5.bits.data.data := out_data_s5
+  when (!task_s5.bits.mshrTask && task_s5.bits.atomic.hasOperand) {
+    d_s5.bits.task.denied := task_s5.bits.denied
+    d_s5.bits.task.corrupt := task_s5.bits.corrupt
+    d_s5.bits.data.data := 0.U
+  }
   txreq_s5.bits := task_s5.bits.toCHIREQBundle()
   txrsp_s5.bits := task_s5.bits
   txrsp_s5.bits.denied := tagError_s5
