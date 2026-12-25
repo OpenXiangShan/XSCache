@@ -37,7 +37,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
   val io = IO(new Bundle {
     val rn = Vec(numRNs, Flipped(new PortIO))
     val sn = new NoSnpPortIO
-    val nodeID = Input(UInt())
+    val nodeID = Input(UInt(NODEID_WIDTH.W))
     val debugTopDown = new Bundle() {
       val robHeadPaddr = Vec(cacheParams.hartIds.length, Flipped(Valid(UInt(48.W))))
       val addrMatch = Vec(cacheParams.hartIds.length, Output(Bool()))
