@@ -77,7 +77,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
+      case "control_reset" => Seq("tshr_allocation_order", "evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -247,6 +247,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
+  // One allocation order per slice. Normal Directory and DS reads and
+  // direct hit returns issue at most once per lifetime. They can share
+  // age even when each resource has a different set of eligible TSHRs.
+  val tshr_allocated = VecInit(tshrAlloc.io.toTSHR.map(_.alloc.asUInt.orR)).asUInt
+  val tshr_allocation_order = withReset(controlReset) {
+    L2TSHRAge.allocationOrder(tshr_allocated)
+  }
+  upstreamFabric.io.allocationOrder := tshr_allocation_order
+
   // Compute set parity once per incoming line, in parallel with allocation.
   // The allocator still compares true physical addresses, including EVB.
   private val setBitsBySource = Option.when(affinity)(Seq(
@@ -315,6 +324,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val directory = withReset(resetBranch("directory_reset")) {
     Module(new Directory)
   }
+  directory.io.allocationOrder := tshr_allocation_order
   directory.resetRoot := resetTree.subtreeRoot("directory_internal")
 
   private val engineConfig = L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width)
@@ -410,6 +420,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val dataStorage = withReset(resetBranch("data_storage_reset")) {
     Module(new DataStorage)
   }
+
+  dataStorage.io.allocationOrder := tshr_allocation_order
 
   // Qualify the Directory hit and DS slot once. Only the responding
   // TSHR can accept; a busy DS leaves its normal read request intact.
