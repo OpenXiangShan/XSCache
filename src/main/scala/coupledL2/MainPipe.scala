@@ -34,6 +34,10 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val io = IO(new Bundle() {
     /* receive task from arbiter at stage 2 */
     val taskFromArb_s2 = Flipped(ValidIO(new TaskBundle()))
+    val reservation = Flipped(Valid(UInt((tagBits + setBits).W)))
+    val reserve = Valid(UInt((tagBits + setBits).W))
+    val discard = Valid(UInt((tagBits + setBits).W))
+    val consume = Output(Bool())
     /* status from arbiter at stage1  */
     val mshrHintQInfo = Flipped(ValidIO(new TaskBundle))
     val sinkCHintQInfo = Flipped(ValidIO(new TaskBundle))
