@@ -32,6 +32,10 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val a = Flipped(DecoupledIO(new TLBundleA(edgeIn.bundle)))
     val prefetchReq = prefetchOpt.map(_ => Flipped(DecoupledIO(new PrefetchReq)))
     val task = DecoupledIO(new TaskBundle)
+    val operands = Output(new AtomicOperands)
+    val operandLane = Output(UInt(5.W))
+    val operandSize = Output(UInt(3.W))
+    val releaseOperands = Input(Bool())
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
   })
   val request = io.a.bits
@@ -71,6 +75,22 @@ class SinkA(implicit p: Parameters) extends L2Module {
   val wayVal = way.getOrElse(0.U)
   val cmoAllValid = stateVal === sCMOREQ
   val cmoAllBlock = stateVal === sCMOREQ || stateVal === sWAITLINE
+  val usesSlot = kind === L2Atomic.sc || kind >= L2Atomic.add
+  val occupied = RegInit(false.B)
+  val takeOperands = io.a.fire && usesSlot
+  val allowA = !cmoAllBlock && !(usesSlot && occupied)
+  val acceptA = io.a.valid && allowA
+  io.operands := RegEnable(AtomicBytes.operands(request.data, lane, request.size), takeOperands)
+  io.operandLane := RegEnable(lane, takeOperands)
+  io.operandSize := RegEnable(request.size, takeOperands)
+  when (takeOperands) {
+    assert(!occupied)
+    occupied := true.B
+  }
+  when (io.releaseOperands) {
+    assert(occupied)
+    occupied := false.B
+  }
   io.cmoAll.foreach { cmoAll => cmoAll.l2FlushDone := stateVal === sDONE }
   io.cmoAll.foreach { cmoAll => cmoAll.cmoAllBlock := cmoAllBlock }
 
@@ -157,18 +177,18 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task
   }
   if (prefetchOpt.nonEmpty) {
-    io.task.valid := io.a.valid && !cmoAllBlock || io.prefetchReq.get.valid || cmoAllValid
+    io.task.valid := acceptA || io.prefetchReq.get.valid && !cmoAllBlock || cmoAllValid
     io.task.bits := Mux(
-      io.a.valid || cmoAllValid,
+      acceptA || cmoAllValid,
       fromTLAtoTaskBundle(io.a.bits),
       fromPrefetchReqtoTaskBundle(io.prefetchReq.get.bits
     ))
-    io.a.ready := io.task.ready && !cmoAllBlock
-    io.prefetchReq.get.ready := io.task.ready && !io.a.valid
+    io.a.ready := io.task.ready && allowA
+    io.prefetchReq.get.ready := io.task.ready && !acceptA && !cmoAllBlock
   } else {
-    io.task.valid := io.a.valid && !cmoAllBlock || cmoAllValid
+    io.task.valid := acceptA || cmoAllValid
     io.task.bits := fromTLAtoTaskBundle(io.a.bits) 
-    io.a.ready := io.task.ready && !cmoAllBlock
+    io.a.ready := io.task.ready && allowA
   }
 
   /*
