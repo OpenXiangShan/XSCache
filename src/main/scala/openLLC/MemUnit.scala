@@ -70,6 +70,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     // urgent indicating high priority
     // used when all snoops to the upper-level cache fail to retrieve data
     val urgentRead = Flipped(DecoupledIO(new Task()))
+    val fault = Decoupled(new LineFault)
 
     /* response from downstream RXRSP channel */
     val snRxrsp = Flipped(ValidIO(new Resp()))
@@ -300,6 +301,17 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.valid && entry.task.chiOpcode === WriteNoSnpFull && entry.sent &&
       state.s_issueReq && state.s_issueDat && state.w_dbid && state.w_comp && state.w_datRsp
   }
+  val failures = VecInit(buffer.zip(finishedWrites).map { case (entry, done) => done && entry.failed })
+  val faultIdx = PriorityEncoder(failures)
+  val failedEntry = buffer(faultIdx)
+  io.fault.valid := failures.asUInt.orR
+  io.fault.bits.task := failedEntry.task
+  io.fault.bits.task.wayValid := false.B
+  io.fault.bits.task.respErr := xscache.chi.RespErrEncodings.NDERR
+  io.fault.bits.data := failedEntry.data
+  io.fault.bits.validBytes := Fill(blockBytes, true.B)
+  io.fault.bits.dirtyBytes := Fill(blockBytes, true.B)
+  io.fault.bits.writeback := true.B
   buffer.zip(finishedWrites).zipWithIndex.foreach { case ((entry, done), index) =>
     when(done && (!entry.failed || (io.fault.fire && faultIdx === index.U))) {
       entry.valid := false.B
