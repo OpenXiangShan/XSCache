@@ -530,6 +530,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   val b_task = {
     val ob = io.tasks.source_b.bits
+    ob.externalInvalidate := cacheParams.hasOffload.B && !state.s_pprobe && req.fromB &&
+      snpToN && isSnpUniqueX(req_chiOpcode)
     ob.tag := dirResult.tag
     ob.set := dirResult.set
     ob.off := 0.U
