@@ -1240,7 +1240,20 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
   // RXDAT
   val rxdatLastValid = WireInit(false.B)
-  when (rxdat.valid) {
+  val atomicData = remoteAtomic && rxdat.valid
+  when (atomicData) {
+    assert(state.s_acquire && !compSeen)
+    assert(rxdat.bits.chiOpcode.get === CompData && rxdat.bits.resp.get === I)
+    assert(rxdat.bits.last === req.off(5))
+    compSeen := true.B
+  }
+  when (atomicDBID || atomicData) {
+    val rspDenied = atomicDBID && rxrsp.bits.respErr.get === NDERR
+    val rspCorrupt = atomicDBID && rxrsp.bits.respErr.get === DERR
+    denied := denied || rspDenied || atomicData && rxdat.bits.denied
+    corrupt := corrupt || rspCorrupt || atomicData && rxdat.bits.corrupt
+  }
+  when (rxdat.valid && !remoteAtomic) {
     val nderr = rxdat.bits.respErr.getOrElse(OK) === NDERR
     val derr = rxdat.bits.respErr.getOrElse(OK) === DERR
     val rxdatCorrupt = rxdat.bits.corrupt
@@ -1341,6 +1354,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       cbWrDataTraceTag := rxrsp.bits.traceTag.get
     }
     when (rxrsp.bits.chiOpcode.get === RetryAck) {
+      assert(!remoteAtomic || !dbidValid && !compSeen && !atomicData)
       srcid_retryack := rxrsp.bits.srcID.getOrElse(0.U)
       pcrdtype := rxrsp.bits.pCrdType.getOrElse(0.U)
       gotRetryAck := true.B
