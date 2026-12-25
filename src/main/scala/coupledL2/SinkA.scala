@@ -44,6 +44,22 @@ class SinkA(implicit p: Parameters) extends L2Module {
   val lane = request.address(4, 0)
   val isExclusive = kind === L2Atomic.lr || kind === L2Atomic.sc
   val isCas = kind === L2Atomic.cas
+  when (io.a.fire) {
+    assert(request.opcode =/= PutPartialData && (request.opcode =/= PutFullData || kind === L2Atomic.sc))
+    assert(exclusive === (isExclusive || isCas))
+    when (request.opcode === ArithmeticData || request.opcode === LogicalData) {
+      assert(cacheParams.enableAtomicOffload.B && kind >= L2Atomic.add)
+      assert(request.size <= Mux(isCas, 4.U, 3.U))
+    }
+    when (isExclusive) {
+      assert((cacheParams.enableExclusive && scResponse).B && request.param === 0.U)
+      assert(request.size === 2.U || request.size === 3.U)
+    }
+    when (kind =/= L2Atomic.none) {
+      assert((lane & (UIntToOH(request.size, 5) - 1.U)) === 0.U)
+      assert(request.mask === (AtomicBytes.mask(request.size) << lane)(31, 0))
+    }
+  }
 
   // flush L2 all control defines
   val set = Option.when(cacheParams.enableL2Flush)(RegInit(0.U(setBits.W))) 
