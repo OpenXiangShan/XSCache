@@ -188,7 +188,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val new_clients_meta_s3 = WireInit(clients_meta_s3)
   new_clients_meta_s3.zipWithIndex.foreach { case (meta, i) =>
-    when(srcID_s3 === i.U) {
+    when(lookup_s3) {
+      meta.valid := false.B
+    }.elsewhen(srcID_s3 === i.U) {
       meta.valid := !(releaseReq_s3 || invalidReq_s3)
     }.otherwise {
       when(exclusiveReq_s3 || invalidReq_s3) {
@@ -213,6 +215,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     * 4. invalid request where peer-RNs have required block
     */
   clientsMetaW_s3.valid := task_s3.valid && (
+    lookup_s3 && clients_hit_s3 ||
     sharedReq_s3 && !originalRN_hit_s3 ||
     exclusiveReq_s3 && (peerRNs_hit_s3 || !originalRN_hit_s3) ||
     releaseReq_s3 && originalRN_hit_s3 ||
