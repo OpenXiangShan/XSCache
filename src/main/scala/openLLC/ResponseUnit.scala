@@ -388,8 +388,11 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   urgentTask := buffer(urgentIdx).task
   urgentTask.chiOpcode := ReadNoSnp
   urgentTask.txnID := buffer(urgentIdx).task.reqID
-  urgentTask.size := log2Ceil(64).U
+  urgentTask.size := log2Ceil(blockBytes).U
+  urgentTask.off := 0.U
+  urgentTask.tgtID := slaveNodeID
   urgentTask.allowRetry := true.B
+  urgentTask.pCrdType := 0.U
   urgentTask.order := OrderEncodings.None
   urgentTask.memAttr := MemAttr()
   urgentTask.snpAttr := false.B
