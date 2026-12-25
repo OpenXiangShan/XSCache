@@ -37,6 +37,15 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
   val out  = io.out
   val full = Cat(buffer.map(_.valid)).andR
 
+  val predecessors = RegInit(VecInit(Seq.fill(entries)(0.U(entries.W))))
+  val retiring = Mux(out.fire, issueArb.io.chosenOH, 0.U)
+  val sameLine = VecInit(buffer.map { entry =>
+    entry.valid && Cat(entry.bits.tag, entry.bits.set) === Cat(in.bits.tag, in.bits.set)
+  }).asUInt
+  when(out.fire) {
+    predecessors.foreach(mask => mask := mask & ~retiring)
+  }
+
   /* Alloc */
   in.ready := !full
 
@@ -46,6 +55,7 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
     val entry = buffer(insertIdx)
     entry.valid := true.B
     entry.bits := in.bits
+    predecessors(insertIdx) := sameLine & ~retiring
   }
 
   /* Issue */
