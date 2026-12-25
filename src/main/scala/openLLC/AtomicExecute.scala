@@ -55,6 +55,13 @@ trait AtomicExecute { this: ResponseUnit =>
         sink.data := Atomic.merge(sink.data.asUInt, result.next, sinkTask.off, sinkWidth).asTypeOf(new DSBlock)
         sinkTask.amoDirty := true.B
       }
+      when(Atomic.isCompare(sinkTask.chiOpcode)) {
+        val slot = slots(sink.atomic.casIdx)
+        assert(slot.valid && slot.owner.asUInt === result.owner.asUInt)
+        slot.data := result.old
+      }.otherwise {
+        sink.atomic.amoData := result.old(63, 0)
+      }
       sink.atomic.phase := AtomicPhase.readyInstall
     }
   }
