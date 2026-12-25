@@ -45,6 +45,15 @@ class Task(implicit p: Parameters) extends LLCBundle {
   val tag = UInt(tagBits.W)
   val off = UInt(offsetBits.W)
   val size = UInt(SIZE_WIDTH.W)
+  val endian = Bool()
+  val snoopMe = Bool()
+  val amoInstall = Bool()
+  val owner = new AtomicOwner
+  val wayValid = Bool()
+  val way = UInt(wayBits.W)
+  val amoDirty = Bool()
+
+  def amoLookup: Bool = !refillTask && !amoInstall && Atomic.isRequest(chiOpcode)
 
   // Refill task
   val refillTask = Bool() // is task from RefillUnit
