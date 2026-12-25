@@ -15,4 +15,12 @@ class AtomicState(implicit p: Parameters) extends LLCBundle {
   val amoData = UInt(64.W)
   val casIdx = UInt(casBits.W)
   val localPending = Bool()
+  val received = Vec(numRNs, UInt(beatSize.W))
+  val baseSource = UInt(numRNs.W)
+  val dirtySource = UInt(numRNs.W)
+  val dirtyMask = UInt(blockBytes.W)
+  val validMask = UInt(blockBytes.W)
+  val readIssued = Bool()
+  val operandError = Bool()
+  val lineError = Bool()
 }
