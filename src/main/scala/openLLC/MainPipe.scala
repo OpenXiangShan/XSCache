@@ -328,7 +328,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val replace_snoop_s4 = clients_meta_conflict_s4
   val request_snoop_s4 = (exclusiveReq_s4 || invalidReq_s4) && peerRNs_hit_s4 || sharedReq_s4 && !self_hit_s4 ||
     cleanReq_s4 && unique_peerRN_s4
-  val need_snoop_s4 = replace_snoop_s4 || request_snoop_s4
+  val atomicTargets = Mux(lookup_s4 && clients_hit_s4,
+    Mux(req_s4.snoopMe, clients_valids_vec_s4.asUInt, peerRNs_valids_vec_s4.asUInt), 0.U)
+  val need_snoop_s4 = replace_snoop_s4 || request_snoop_s4 || atomicTargets.orR
   val snp_address_s4 = Mux(
     replace_snoop_s4,
     Cat(clientsDirResp_s4.tag, clientsDirResp_s4.set, req_s4.bank, req_s4.off),
@@ -341,6 +343,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   snp_task_s4.bank := parseAddress(snp_address_s4)._3
   snp_task_s4.replSnp := replace_snoop_s4
   snp_task_s4.txnID := req_s4.reqID
+  snp_task_s4.reqID := req_s4.reqID
   snp_task_s4.doNotGoToSD := true.B
   snp_task_s4.snpVec := VecInit(
     Mux(
@@ -371,6 +374,11 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     true.B
   )
 
+  when(lookup_s4) {
+    snp_task_s4.snpVec := VecInit(atomicTargets.asBools)
+    snp_task_s4.retToSrc := !self_hit_s4 && PopCount(atomicTargets) === 1.U
+    snp_task_s4.chiOpcode := SnpUnique
+  }
   snp_s4.valid := task_s4.valid && need_snoop_s4
   snp_s4.bits := snp_task_s4
 
