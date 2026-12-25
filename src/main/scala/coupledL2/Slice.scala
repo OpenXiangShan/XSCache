@@ -280,6 +280,15 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   io.out.tx.rsp <> txrsp.io.out
   rxsnp.io.rxsnp <> io.out.rx.snp
   rxdat.io.out <> io.out.rx.dat
+  val remoteResponse = mshrCtl.io.msInfo.zipWithIndex.map { case (entry, index) =>
+    entry.valid && entry.bits.remoteAtomic && rxdat.io.out.bits.txnID === index.U
+  }.reduce(_ || _)
+  val lane = sinkA.io.operandLane
+  val size = sinkA.io.operandSize
+  rxdat.io.atomicMask.valid := remoteResponse
+  rxdat.io.atomicMask.bits := (AtomicBytes.mask(size) << lane)(31, 0)
+  mainPipe.io.remoteValue.valid := remoteResponse && rxdat.io.in.valid
+  mainPipe.io.remoteValue.bits := AtomicBytes.extract(rxdat.io.out.bits.data, lane, size)
   rxrsp.io.out <> io.out.rx.rsp
 
   io_pCrd <> mshrCtl.io.pCrd
