@@ -1088,6 +1088,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   mpAtomic.meta := meta
   mpAtomic.meta.clients := 0.U
   mpAtomic.metaWen := cleanup
+  when (mpAtomic.atomic.isCommit) {
+    mpAtomic.denied := denied
+    mpAtomic.corrupt := corrupt || badCandidate || req.corrupt || tagErr
+    mpAtomic.atomic.scSuccess := req.atomic.isSC && localUpdate && !scKilled
+    mpAtomic.metaWen := localUpdate
+    mpAtomic.dsWen := localUpdate && (probeDirty || releaseDirty)
+    mpAtomic.meta.state := TIP
+    mpAtomic.meta.accessed := true.B
+  }
   when (cleanup) {
     assert(!mp_atomic_valid || meta.state === BRANCH && !meta.dirty)
     mpAtomic.meta := MetaEntry()
