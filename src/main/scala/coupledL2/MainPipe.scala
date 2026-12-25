@@ -329,6 +329,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   alloc_state.elements.foreach(_._2 := true.B)
   io.toMSHRCtl.mshr_alloc_s3.valid := task_s3.valid && !mshr_req_s3 && need_mshr_s3
   io.toMSHRCtl.mshr_alloc_s3.bits.dirResult := nestable_dirResult_s3
+  when (remoteAmo && !dirResult_s3.hit) {
+    io.toMSHRCtl.mshr_alloc_s3.bits.dirResult.meta := MetaEntry()
+  }
   io.toMSHRCtl.mshr_alloc_s3.bits.state := alloc_state
   io.toMSHRCtl.mshr_alloc_s3.bits.task match { case task =>
     task := req_s3
@@ -1045,11 +1048,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // ! Caution: s_ and w_ are false-as-valid
   when (req_s3.fromA) {
     alloc_state.s_refill := cmo_cbo_s3
-    alloc_state.w_replResp := cmo_cbo_s3 || dirResult_s3.hit
+    alloc_state.w_replResp := cmo_cbo_s3 || dirResult_s3.hit || remoteAmo
     // need Acquire downwards
-    when (need_acquire_s3_a) {
+    when (need_acquire_s3_a || remoteAmo) {
       alloc_state.s_acquire := io.cmoAllBlock.getOrElse(false.B)
-      alloc_state.s_rcompack.get := !need_compack_s3_a
+      alloc_state.s_rcompack.get := !need_compack_s3_a || remoteAmo
       alloc_state.w_grantfirst := io.cmoAllBlock.getOrElse(false.B)
       alloc_state.w_grantlast := io.cmoAllBlock.getOrElse(false.B)
       alloc_state.w_grant := io.cmoAllBlock.getOrElse(false.B)
