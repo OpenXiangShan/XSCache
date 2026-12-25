@@ -491,6 +491,14 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   }
 
   /* Performance Counter */
+  if (cacheParams.enableAtomic) {
+    utility.XSPerfAccumulate("l3AtomicFill", urgentRead.fire && buffer(urgentIdx).isAtomic)
+    utility.XSPerfAccumulate("l3AtomicInstallRetry", io.feedback.check.valid && io.feedback.check.bits.retry)
+    utility.XSPerfAccumulate("l3AtomicCASFullCycles", !freeSlots.asUInt.orR)
+    utility.XSPerfAccumulate("l3AtomicDataStallCycles", txdat.valid && datEntry.isAtomic && !txdat.ready)
+    utility.XSPerfAccumulate("l3AtomicCompData", txdat.fire && datEntry.isAtomic)
+    utility.XSPerfAccumulate("l3AtomicStoreComp", txrsp.fire && rspEntry.isAtomic && !granting)
+  }
   if(cacheParams.enablePerf) {
     val bufferTimer = RegInit(VecInit(Seq.fill(mshrs.response)(0.U(16.W))))
     buffer.zip(bufferTimer).zipWithIndex.map { case ((e, t), i) =>
