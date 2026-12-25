@@ -487,8 +487,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   mem_s4.bits.task := mem_task_s4
 
   /** DS read/write **/
-  val dataUnready_s4 = (readNotSharedDirty_s4 || readUnique_s4) && self_hit_s4
-  val cleanSelfDirty_s4 = refill_task_s4 && !self_hit_s4 && self_meta_s4.valid && selfDirty_s4 ||
+  val dataUnready_s4 = (readNotSharedDirty_s4 || readUnique_s4 || lookup_s4) && self_hit_s4
     cleanReq_s4 && self_hit_s4 && selfDirty_s4
 
   io.toDS_s4.read.valid := task_s4.valid && (dataUnready_s4 || cleanSelfDirty_s4)
@@ -513,6 +512,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   task_s5.valid := task_s4.valid && !req_drop_s4
   when(task_s4.valid && !req_drop_s4) {
     task_s5.bits := Mux(dataUnready_s4, comp_task_s4, mem_task_s4)
+    when(lookup_s4) { task_s5.bits.owner := io.allocOwner }
   }
 
   pipeInfo.s5_valid := task_s5.valid
@@ -533,7 +533,10 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val req_s6 = task_s6.bits
 
   // Return CompData when local cache access hits
-  comp_s6.valid := task_s6.valid && !cleanSelfDirty_s6
+  io.feedback.lookup.valid := task_s6.valid && req_s6.amoLookup
+  io.feedback.lookup.bits.owner := req_s6.owner
+  io.feedback.lookup.bits.data := rdata_s6
+  comp_s6.valid := task_s6.valid && !cleanSelfDirty_s6 && !req_s6.amoLookup
   comp_s6.bits.state.s_comp := false.B
   comp_s6.bits.state.s_urgentRead := true.B
   comp_s6.bits.state.w_datRsp := true.B
