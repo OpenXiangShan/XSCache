@@ -78,7 +78,13 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
 
   mmioMerger.io.in.cache <> snXbar.io.out
   mmioMerger.io.in.uncache <> mmioDiverger.io.out.uncache
-  snLinkMonitor.io.in <> mmioMerger.io.out
+  if (cacheParams.retryEntries > 0) {
+    val retry = Module(new DownstreamRetry)
+    retry.io.up <> mmioMerger.io.out
+    snLinkMonitor.io.in <> retry.io.down
+  } else {
+    snLinkMonitor.io.in <> mmioMerger.io.out
+  }
   snLinkMonitor.io.nodeID := io.nodeID
   snLinkMonitor.io.mmioData := mmioMerger.io.in.uncache.tx.dat.valid
 
