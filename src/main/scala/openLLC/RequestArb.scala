@@ -87,6 +87,16 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     }).asUInt.orR
   }
 
+  def busyWrite(candidate: BlockInfo, refill: Boolean): Bool = {
+    val opcode = candidate.opcode
+    val clean = opcode === CleanInvalid || opcode === CleanShared || opcode === WriteCleanFull
+    val read = isDemandReadOpcode(opcode) || isStashOnceSharedOpcode(opcode)
+    memInfo.map { access =>
+      access.valid && sameLine(candidate, access.bits) && access.bits.opcode === WriteNoSnpFull &&
+        (refill.B || Atomic.isRequest(opcode) || clean || (read && !access.bits.w_datRsp))
+    }.reduce(_ || _)
+  }
+
 
   // Since the stages within the MainPipe are non-blocking, when the sum of the requests being processed
   // in the buffer and the potential requests that might occupy the buffer in the MainPipe exceeds the 
