@@ -66,7 +66,7 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   def isGrant(t: TaskBundle):      Bool = t.fromA && t.opcode === Grant
   def isMergeGrantData(t: TaskBundle): Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === GrantData
   def isMergeGrant(t: TaskBundle):     Bool = t.fromA && t.mergeA && t.aMergeTask.opcode === Grant
-  def isAccessAckData(t: TaskBundle):  Bool = t.fromA && t.opcode === AccessAckData
+  def isAccessAckData(t: TaskBundle): Bool = t.fromA && t.opcode === AccessAckData && !t.atomic.valid
   def isCBOAck(t: TaskBundle):         Bool = t.fromA && t.opcode === CBOAck
 
   val mshr_GrantData_s1 = io.mshrHintQInfo.valid && (isGrantData(mshr_s1) || isMergeGrantData(mshr_s1))
@@ -92,7 +92,7 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   // Hint for "chnTask Hit" will fire@s3
   val chn_Grant_s3     = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === Grant
   val chn_GrantData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === GrantData
-  val chn_AccessAckData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === AccessAckData
+  val chn_AccessAckData_s3 = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && isAccessAckData(task_s3.bits)
   val enqBits_s3 = Wire(new HintQueueEntry)
   val enqValid_s3 = chn_Grant_s3 || chn_GrantData_s3 || chn_AccessAckData_s3
   enqBits_s3.source := task_s3.bits.sourceId
