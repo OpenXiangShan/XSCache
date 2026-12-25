@@ -85,7 +85,7 @@ class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   txdatUp.io.task <> responseUnit.io.txdat
   txreqDown.io.task <> memUnit.io.txreq
   txdatDown.io.task <> memUnit.io.txdat
-  txreqDown.io.task <> memUnit.io.txreq
+  memUnit.io.sent <> txdatDown.io.sent
 
   reqBuf.io.in <> rxreqUp.io.task
 
