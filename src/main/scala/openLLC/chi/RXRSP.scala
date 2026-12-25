@@ -38,6 +38,9 @@ class RXRSP (implicit p: Parameters) extends LLCModule {
     rsp.opcode := r.opcode
     rsp.resp := r.resp
     rsp.srcID := r.srcID
+    rsp.tgtID := r.tgtID
+    rsp.respErr := r.respErr
+    rsp.pCrdType := r.pCrdType
     rsp
   }
   io.out.bits := fromCHIRSPtoResp(io.in.bits)
