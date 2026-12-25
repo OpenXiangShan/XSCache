@@ -115,7 +115,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val self_hit_s3       = selfDirResp_s3.hit
   val selfDirty_s3      = self_meta_s3.dirty
   val clients_hit_s3    = clientsDirResp_s3.hit
-  val originalRN_hit_s3 = clients_hit_s3 && clients_meta_s3(srcID_s3).valid
+  val originalRN_hit_s3 = clients_hit_s3 && clients_meta_s3.zipWithIndex.map { case (meta, index) =>
+    meta.valid && srcID_s3 === index.U
+  }.reduce(_ || _)
   val peerRNs_hit_s3    = Cat(clients_meta_s3.zipWithIndex.map { case (meta, i) =>
     Mux(i.U =/= srcID_s3, clients_meta_s3(i).valid, false.B) 
   }).orR && clients_hit_s3
