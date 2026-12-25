@@ -38,3 +38,9 @@ class AtomicFeedback(implicit p: Parameters) extends LLCBundle {
   val installed = Valid(new AtomicOwner)
   val evicted = Valid(new AtomicOwner)
 }
+
+class CompareSlot(implicit p: Parameters) extends LLCBundle {
+  val valid = Bool()
+  val owner = new AtomicOwner
+  val data = UInt(256.W)
+}
