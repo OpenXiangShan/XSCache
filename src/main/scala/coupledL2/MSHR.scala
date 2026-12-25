@@ -359,12 +359,20 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val mp_release_valid = release_valid1
   val mp_cbwrdata_valid = !state.s_cbwrdata.getOrElse(true.B) && state.w_releaseack
   val mp_probeack_valid = !state.s_probeack && state.w_pprobeacklast
-  val pending_grant_valid = (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
+  val pending_grant_valid = !req.atomic.hasOperand && candidateReady &&
+    (!state.s_refill || (!state.s_cmoresp && state.w_releaseack && state.s_cbwrdata.get)) &&
     state.w_grantlast && state.w_grant && state.w_rprobeacklast
   val mp_grant_valid = pending_grant_valid && (retryTimes < backoffThreshold.U || backoffTimer === backoffCycles.U)
   val mp_dct_valid = !state.s_dct.getOrElse(true.B) && state.s_probeack
   val mp_cmometaw_valid = !state.s_cmometaw
+  val canUpdate = req_valid && req.atomic.hasOperand && !state.s_refill && !internalInFlight &&
+    state.w_rprobeacklast && candidateReady
+  val readLocal = localUpdate && req.atomic.isAmo && !localReadDone
+  val sendOperand = remoteAtomic && dbidValid && !dataQueued
+  val returnRemote = remoteAtomic && dataSent && compSeen
+  val mp_atomic_valid = canUpdate && (cleanup || localUpdate || sendOperand || returnRemote)
   io.tasks.mainpipe.valid :=
+    mp_atomic_valid   ||
     mp_release_valid  ||
     mp_probeack_valid ||
     mp_grant_valid    ||
