@@ -31,6 +31,7 @@ class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val snpMask = Output(Vec(numRNs, Bool()))
     val msStatus = topDownOpt.map(_ => Vec(mshrs.response, ValidIO(new ResponseInfo())))
     val l3Miss = Output(Bool())
+    val criticalError = Output(Bool())
   })
 
   val txUp = io.in.rx
@@ -65,6 +66,11 @@ class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val memUnit = Module(new MemUnit())
   val responseUnit = Module(new ResponseUnit())
   val snpUnit = Module(new SnoopUnit())
+  val quarantine = Module(new LineQuarantine)
+  quarantine.io.response <> responseUnit.io.fault
+  quarantine.io.memory <> memUnit.io.fault
+  reqArb.io.faults <> quarantine.io.records
+  io.criticalError := quarantine.io.records.map(_.valid).reduce(_ || _)
   
   /* Connect upwards channels */
   rxreqUp.io.req <> rxUp.req
