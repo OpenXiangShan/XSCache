@@ -199,6 +199,7 @@ class PipeStatus(implicit p: Parameters) extends LLCBundle {
   val reqIDs = Vec(5, UInt(TXNID_WIDTH.W))
   val opcodes = Vec(5, UInt(OPCODE_WIDTH.W))
   val refillTasks = Vec(5, Bool())
+  val lookups = Vec(3, Bool())
   val valids = Vec(5, Bool())
 
   def s2_tag = tags(0)
