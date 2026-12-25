@@ -438,7 +438,14 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     Seq(SC, UC, UD_PD, I)
   )
 
-  comp_s4.valid := task_s4.valid && (
+  when(lookup_s4) {
+    comp_task_s4.snpVec := VecInit(atomicTargets.asBools)
+    comp_task_s4.resp := I
+    comp_task_s4.wayValid := self_hit_s4
+    comp_task_s4.way := selfDirResp_s4.way
+    comp_task_s4.amoDirty := self_hit_s4 && selfDirty_s4
+  }
+  comp_s4.valid := task_s4.valid && (lookup_s4 ||
     releaseReq_s4 || invalidReq_s4 || cleanReq_s4 || makeUnique_s4 || writeCleanFull_s4 ||
     (readNotSharedDirty_s4 || readUnique_s4) && !self_hit_s4 ||
     stashOnceShared_s4
