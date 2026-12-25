@@ -514,6 +514,17 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   } else {
     (0.U(128.W), false.B)
   }
+  val committing = mshr_req_s3 && req_s3.atomic.isCommit
+  val writeTarget = committing && req_s3.metaWen && !req_s3.denied && !req_s3.corrupt &&
+    Mux(req_s3.atomic.isSC, req_s3.atomic.scSuccess && rsMatch, comparePassed)
+  val installAtomic = committing && (writeTarget || req_s3.dsWen)
+  when (committing) {
+    source_req_s3.atomic.scSuccess := req_s3.atomic.isSC && writeTarget
+  }
+  when (task_s3.valid && committing && req_s3.metaWen) {
+    assert(Mux(req_s3.useProbeData, io.releaseBufResp_s3.valid, io.refillBufResp_s3.valid))
+    assert(!writeTarget || req_s3.meta.state === TIP && !req_s3.meta.clients.orR)
+  }
   when (compute) {
     assert(io.releaseBufResp_s3.valid && req_s3.atomic.isAmo)
   }
@@ -540,7 +551,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3 ||
     mshr_refill_s3 && !need_repl && !retry
   )
-  val wen = wen_c || wen_mshr
+  val wen = wen_c || wen_mshr || installAtomic
 
   io.toDS.en_s3 := task_s3.valid && (ren || wen)
   io.toDS.req_s3.valid := io.toDS.en_s3
@@ -560,6 +571,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       io.refillBufResp_s3.bits.data
     )
   )
+
+  when (installAtomic) {
+    val update = Mux(req_s3.atomic.isSC, io.operands.data, computed)
+    val merged = AtomicBytes.merge(data_s3, update, req_s3.off, req_s3.size)
+    io.toDS.wdata_s3.data := Mux(writeTarget, merged, data_s3)
+  }
 
   /* ======== Read DS and store data in Buffer ======== */
   // A: need_write_releaseBuf indicates that DS should be read and the data will be written into ReleaseBuffer
