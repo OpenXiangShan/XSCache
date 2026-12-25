@@ -68,6 +68,7 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   // from L1 load miss require 
   val isKeyword = isKeywordBitsOpt.map(_ => Bool())
   val opcode = UInt(4.W)                  // type of the task operation
+  val atomic = new AtomicTask(cacheParams.enableAtomicOffload, cacheParams.enableExclusive)
   val param = UInt(3.W)
   val size = UInt(msgSizeBits.W)
   val sourceId = UInt(sourceIdBits.W)     // tilelink sourceID
