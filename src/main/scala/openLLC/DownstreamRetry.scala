@@ -55,4 +55,19 @@ class DownstreamRetry(implicit p: Parameters) extends LLCModule with HasCHIOpcod
       entry.valid := false.B
     }
   }
+
+  val credits = RegInit(VecInit(Seq.fill(depth)(0.U.asTypeOf(Valid(new Bundle {
+    val source = UInt(SRCID_WIDTH.W)
+    val recipient = UInt(TGTID_WIDTH.W)
+    val kind = UInt(PCRDTYPE_WIDTH.W)
+  })))))
+  val freeCredit = VecInit(credits.map(entry => !entry.valid))
+  when(rsp.fire && grant) {
+    assert(freeCredit.asUInt.orR, "Unexpected excess protocol credit")
+    val credit = credits(PriorityEncoder(freeCredit))
+    credit.valid := true.B
+    credit.bits.source := rsp.bits.srcID
+    credit.bits.recipient := rsp.bits.tgtID
+    credit.bits.kind := rsp.bits.pCrdType
+  }
 }
