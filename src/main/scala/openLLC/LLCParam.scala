@@ -52,8 +52,10 @@ case class OpenLLCParam
   sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
   enableAtomic: Boolean = true,
   casEntries: Int = 2,
+  retryEntries: Int = 0
 ) {
   require(casEntries > 0)
+  require(retryEntries == 0 || retryEntries >= 2)
   require(!enableAtomic || (blockBytes == 64 && beatBytes == 32 && isPow2(banks)))
 
   def toCacheParams: CacheParameters = CacheParameters(
