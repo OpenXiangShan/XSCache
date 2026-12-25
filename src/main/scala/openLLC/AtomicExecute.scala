@@ -65,4 +65,19 @@ trait AtomicExecute { this: ResponseUnit =>
       sink.atomic.phase := AtomicPhase.readyInstall
     }
   }
+
+  def scheduleInstall(): Unit = {
+    val installArb = Module(new RRArbiter(new Task, mshrs.response))
+    buffer.zipWithIndex.foreach { case (entry, index) =>
+      val port = installArb.io.in(index)
+      port.valid := entry.isAtomic && entry.atomic.phase === AtomicPhase.readyInstall && io.installEligible(index)
+      port.bits := entry.task
+      port.bits.amoInstall := true.B
+      when(port.fire) {
+        entry.atomic.phase := AtomicPhase.installing
+      }
+    }
+    io.install <> installArb.io.out
+
+  }
 }
