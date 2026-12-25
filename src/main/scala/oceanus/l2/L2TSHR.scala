@@ -79,7 +79,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     val UpTXDAT_lower   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
     val UpTXDAT_upper   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
     val UpTXDAT_prepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
-    val UpTXDAT_launch  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val UpTXDAT_pair    = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val UpTXDAT_direct  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
 
@@ -724,7 +723,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   fastArb(Seq(vPipeEVT.io.UpTXRSP, vPipeREQ.io.UpTXRSP), io.UpTXRSP, Some("UpTXRSP"))
 
   io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
-  io.UpTXDAT_launch.foreach(_ := false.B)
   io.UpTXDAT_pair.foreach(_ := vPipeREQ.io.UpTXDAT_pair)
   io.UpTXDAT_direct.foreach(_ := false.B)
   io.UpTXDAT <> vPipeREQ.io.UpTXDAT
@@ -959,7 +957,6 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
       txdat_granted && txdat_confirmed
     } else vPipeREQ.io.UpTXDAT_pair
     io.UpTXDAT_direct.get := txdat_direct && txdat_ready
-    io.UpTXDAT_launch.get := RegNext(txdat_grant, false.B)
     when (txdat_direct) {
       assert(!tshr_dealloc && !vPipeREQ.io.ds_rd_cancel)
       assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
