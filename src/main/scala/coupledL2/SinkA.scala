@@ -34,9 +34,16 @@ class SinkA(implicit p: Parameters) extends L2Module {
     val task = DecoupledIO(new TaskBundle)
     val cmoAll = Option.when(cacheParams.enableL2Flush) (new IOCMOAll)
   })
-  assert(!(io.a.valid && (io.a.bits.opcode === PutFullData ||
-                          io.a.bits.opcode === PutPartialData)),
-    "no Put");
+  val request = io.a.bits
+  val scResponse = Seq(ScSuccessKey, ScHwErrorKey).forall { key =>
+    edgeIn.bundle.responseFields.exists(_.key == key)
+  }
+  val exclusive = request.user.lift(ExclusiveKey).getOrElse(false.B)
+  val decoded = L2Atomic.decode(request.opcode, request.param, exclusive)
+  val kind = if (cacheParams.hasOffload) decoded else L2Atomic.none
+  val lane = request.address(4, 0)
+  val isExclusive = kind === L2Atomic.lr || kind === L2Atomic.sc
+  val isCas = kind === L2Atomic.cas
 
   // flush L2 all control defines
   val set = Option.when(cacheParams.enableL2Flush)(RegInit(0.U(setBits.W))) 
@@ -61,6 +68,7 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.off := parseAddress(a.address)._3 // offset
     task.alias.foreach(_ := a.user.lift(AliasKey).getOrElse(0.U))
     task.opcode := Mux(cmoAllValid, CBOFlush, a.opcode)
+    task.atomic.kind := Mux(cmoAllValid, L2Atomic.none, kind)
     task.param := a.param
     task.size := a.size
     task.sourceId := a.source
