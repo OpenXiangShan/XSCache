@@ -359,6 +359,7 @@ class SourceAReq(implicit p: Parameters) extends L2Bundle {
 }
 
 class SourceBReq(implicit p: Parameters) extends L2Bundle {
+  val externalInvalidate = Bool()
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val off = UInt(offsetBits.W)
