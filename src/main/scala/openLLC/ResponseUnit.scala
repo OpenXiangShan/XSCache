@@ -443,8 +443,11 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   urgentRead.bits := urgentTask
 
   /* Dealloc */
-  val will_free_vec = buffer.map(e => e.valid && e.state.w_datRsp && e.state.s_comp && e.state.w_compack &&
-    e.state.w_snpRsp && e.state.w_comp && e.state.s_urgentRead)
+  val will_free_vec = buffer.map { entry =>
+    val state = entry.state
+    val regular = state.w_datRsp && state.w_compack && state.w_snpRsp && state.w_comp && state.s_urgentRead
+    entry.valid && state.s_comp && Mux(entry.isAtomic, entry.atomic.phase === AtomicPhase.complete, regular)
+  }
   buffer.zip(will_free_vec).foreach { case (e, v) =>
     when(v) {
       when(e.isAtomic && Atomic.isCompare(e.task.chiOpcode)) {
