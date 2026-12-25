@@ -807,11 +807,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
         )
       )
     )
-    mp_grant.size := 0.U(msgSizeBits.W)
+    mp_grant.size := req.size
+    mp_grant.atomic := req.atomic
     mp_grant.bufIdx := 0.U(bufIdxBits.W)
     mp_grant.needProbeAckData := false.B
     mp_grant.denied := denied
-    mp_grant.corrupt := corrupt
+    val getUnique = dirResult.hit && isT(meta.state) || gotT
+    mp_grant.corrupt := corrupt || req.atomic.isLR && (badCandidate || tagErr || req.corrupt || !getUnique)
     mp_grant.mshrTask := true.B
     mp_grant.mshrId := io.id
     mp_grant.way := dirResult.way
@@ -824,7 +826,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     // Exception case when multi-core: if aliasTask is AcquireBlock NtoT and self_state is Branch, 
     // and there is a nested Probe toN from L3 (means the data Granted from L3 in the future may be a new data),
     // useProbeData will be set false to use data in RefillBuffer
-    mp_grant.useProbeData := (dirResult.hit && req_get) || 
+    mp_grant.useProbeData := (dirResult.hit && req_get && !lrUpgrade) ||
       (req.aliasTask.getOrElse(false.B) && 
         !(dirResult.meta.state === BRANCH && req_needT) 
       )
@@ -835,11 +837,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       dirty = gotDirty || dirResult.hit && meta.dirty,
       state = Mux(
         req_get,
-        Mux( // Get
-          dirResult.hit,
-          Mux(isT(meta.state), TIP, BRANCH),
-          Mux(req_promoteT, TIP, BRANCH)
-        ),
+        Mux(getUnique, TIP, BRANCH),
         Mux( // Acquire
           req_promoteT || req_needT,
           Mux(req_prefetch, TIP, TRUNK),
