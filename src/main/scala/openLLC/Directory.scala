@@ -75,6 +75,7 @@ class SubDirRead(tagBits: Int, setBits: Int, ways: Int)(implicit p: Parameters) 
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val replacerInfo = new ReplacerInfo()
+  val eligible = UInt(ways.W)
 }
 
 class DirRead(implicit p: Parameters) extends LLCBundle with HasClientInfo {
@@ -85,6 +86,7 @@ class DirRead(implicit p: Parameters) extends LLCBundle with HasClientInfo {
 class SubDirResult[T <: Data](tagBits: Int, setBits: Int, wayBits: Int, gen: T)
   (implicit p: Parameters) extends LLCBundle {
   val hit = Bool()
+  val canAllocate = Bool()
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val way = UInt(wayBits.W)
@@ -209,7 +211,11 @@ class SubDirectory[T <: Data](
   val hitWay = OHToUInt(hitVec)
   val replaceWay = Wire(UInt(wayBits.W))
   val (inv, invalidWay) = invalid_way_sel(metaAll_s3, replaceWay)
-  val chosenWay = Mux(inv, invalidWay, replaceWay)
+  val eligible = req_s3.eligible
+  val invalid = eligible & ~VecInit(metaValidVec).asUInt
+  val pool = Mux(invalid.orR, invalid, eligible)
+  val maskedWay = Mux(pool(replaceWay), replaceWay, PriorityEncoder(pool))
+  val chosenWay = Mux(eligible.andR, Mux(inv, invalidWay, replaceWay), maskedWay)
 
   val hit_s3 = Cat(hitVec).orR
   val way_s3 = Mux(hit_s3, hitWay, chosenWay)
@@ -253,6 +259,7 @@ class SubDirectory[T <: Data](
 
   io.resp.valid      := reqValid_s3
   io.resp.bits.hit   := hit_s3
+  io.resp.bits.canAllocate := eligible.orR
   io.resp.bits.way   := way_s3
   io.resp.bits.meta  := meta_s3
   io.resp.bits.tag   := tag_s3
