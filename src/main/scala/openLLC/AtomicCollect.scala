@@ -81,5 +81,26 @@ trait AtomicCollect { this: ResponseUnit =>
       val doneRsp = Mux(rspAccepted, fromRsp, 0.U)
       task.snpVec := VecInit((pending & ~(doneData | doneRsp)).asBools)
     }
+    val local = io.feedback.lookup
+    val localHit = active && local.valid && local.bits.owner.asUInt === task.owner.asUInt
+    val memory = memData.bits
+    val memoryMatch = active && memData.valid && memory.txnID === task.reqID
+    val memoryHit = memoryMatch && state.readIssued && memory.opcode === CompData &&
+      memory.tgtID === task.homeNID && memory.srcID === slaveNodeID &&
+      !memory.dataID(0) && !entry.beatValids(memory.dataID(1))
+    when(memoryMatch) {
+      assert(memoryHit, "Unexpected atomic child response")
+    }
+    val bypassHit = active && state.readIssued && bypassData.head.valid &&
+      bypassData.head.bits.txnID === task.reqID
+    when(localHit) {
+      assert(state.localPending && !entry.is_miss)
+      state.localPending := false.B
+    }
+    when(memoryHit && memory.corrupt) { state.lineError := true.B }
+    when(bypassHit) {
+      assert(bypassData.map(_.valid).reduce(_ && _))
+      task.amoDirty := true.B
+    }
   }
 }
