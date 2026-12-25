@@ -27,6 +27,8 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
   val io = IO(new Bundle() {
     val in = Flipped(DecoupledIO(new Task()))
     val out = DecoupledIO(new Task())
+    val candidates = Output(Vec(entries, new BlockInfo))
+    val eligible = Input(Vec(entries, Bool()))
   })
 
   /* Data Structure */
@@ -59,11 +61,16 @@ class RequestBuffer(entries: Int = 8)(implicit p: Parameters) extends LLCModule 
   }
 
   /* Issue */
-  issueArb.io.in.zip(buffer).foreach { case (in, e) =>
-    in.valid := e.valid
+  issueArb.io.in.zip(buffer).zipWithIndex.foreach { case ((in, e), index) =>
+    val candidate = io.candidates(index)
+    candidate.tag := e.bits.tag
+    candidate.set := e.bits.set
+    candidate.reqID := e.bits.reqID
+    candidate.opcode := e.bits.chiOpcode
+    in.valid := e.valid && !predecessors(index).orR && io.eligible(index)
     in.bits  := e.bits
   }
-  issueArb.io.out.ready := true.B
+  issueArb.io.out.ready := out.ready
 
   out.valid := issueArb.io.out.valid
   out.bits := issueArb.io.out.bits
