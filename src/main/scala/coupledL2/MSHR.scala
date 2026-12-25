@@ -220,8 +220,8 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val meta_pft = meta.prefetch.getOrElse(false.B)
   val meta_no_client = !meta.clients.orR
 
-  val req_needT = needT(req.opcode, req.param)
-  val req_needB = needB(req.opcode, req.param)
+  val req_needT = needT(req.opcode, req.param) || req.atomic.isLR
+  val req_needB = needB(req.opcode, req.param) && !req.atomic.isLR
   val req_acquire = req.opcode === AcquireBlock && req.fromA || req.opcode === AcquirePerm // AcquireBlock and Probe share the same opcode
   val req_acquirePerm = req.opcode === AcquirePerm
   val req_get = req.opcode === Get
