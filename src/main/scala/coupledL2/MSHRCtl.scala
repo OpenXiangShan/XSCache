@@ -48,6 +48,8 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
     /* to request arbiter */
     // val mshrFull = Output(Bool())
     val mshrTask = DecoupledIO(new TaskBundle())
+    val reservation = Flipped(Valid(UInt((tagBits + setBits).W)))
+    val atomic = Input(new AtomicFeedback)
 
     /* status of s2 and s3 */
     val pipeStatusVec = Flipped(Vec(2, ValidIO(new PipeStatus)))
@@ -134,6 +136,8 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   mshrs.zipWithIndex.foreach {
     case (m, i) =>
       m.io.id := i.U
+      m.io.reservation := io.reservation
+      m.io.atomic := io.atomic
       m.io.alloc.valid := selectedMSHROH(i) && io.fromMainPipe.mshr_alloc_s3.valid
       m.io.alloc.bits := io.fromMainPipe.mshr_alloc_s3.bits
       m.io.alloc.bits.task.isKeyword.foreach(_:= io.fromMainPipe.mshr_alloc_s3.bits.task.isKeyword.getOrElse(false.B))
