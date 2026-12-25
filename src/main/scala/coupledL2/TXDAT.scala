@@ -35,6 +35,7 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val in = Flipped(DecoupledIO(new TaskWithData()))
     val out = DecoupledIO(new CHIDAT())
+    val operandSent = Valid(UInt(mshrBits.W))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXDATBlockBundle)
@@ -102,6 +103,8 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val (beat, next_beatsOH) = getBeat(data, beatsOH)
 
   io.out.valid := taskValid
+  io.operandSent.valid := io.out.fire && taskR.task.atomic.isSend
+  io.operandSent.bits := taskR.task.mshrId
   io.out.bits := toCHIDATBundle(taskR.task, beat, beatsOH)
   // for TXDAT, WriteBack & SnpX will not allow CompData with NDERR
   io.out.bits.respErr := Mux(taskR.task.corrupt, RespErrEncodings.DERR, RespErrEncodings.OK)
