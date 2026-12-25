@@ -24,11 +24,18 @@ import scala.math.min
 import utility.XSPerfAccumulate
 import xscache.chi.HasCHIOpcodes
 
-class RequestArb(implicit p: Parameters) extends LLCModule with HasClientInfo with HasCHIOpcodes {
+class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule with HasClientInfo with HasCHIOpcodes {
   val io = IO(new Bundle() {
     /* receive incoming tasks from s1 */
     val busTask_s1 = Flipped(DecoupledIO(new Task()))
     val refillTask_s1 = Flipped(DecoupledIO(new Task()))
+    val installTask_s1 = Flipped(DecoupledIO(new Task()))
+    val candidates = Input(Vec(entries, new BlockInfo))
+    val faults = Flipped(Vec(2, Valid(new LineFault)))
+    val busEligible = Output(Vec(entries, Bool()))
+    val refillEligible = Output(Vec(mshrs.refill, Bool()))
+    val installEligible = Output(Vec(mshrs.response, Bool()))
+    val installRead_s2 = Valid(new AtomicOwner)
 
     /* read local/client directory */
     val dirRead_s1 = DecoupledIO(new DirRead())
