@@ -89,6 +89,11 @@ class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   reqBuf.io.in <> rxreqUp.io.task
 
+  reqArb.io.candidates := reqBuf.io.candidates
+  reqBuf.io.eligible := reqArb.io.busEligible
+  refillUnit.io.eligible := reqArb.io.refillEligible
+  responseUnit.io.installEligible := reqArb.io.installEligible
+  reqArb.io.installTask_s1 <> responseUnit.io.install
   reqArb.io.busTask_s1 <> reqBuf.io.out
   reqArb.io.refillTask_s1 <> refillUnit.io.task
   reqArb.io.pipeInfo <> mainPipe.io.pipeInfo
