@@ -75,8 +75,9 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
   val rxState = RegInit(LinkStates.STOP)
 
   // Record the upstream request node's ID
-  val rnID = RegEnable(rxOut.req.flit.asTypeOf(new CHIREQ()).elements.filter(_._1 == "srcID").head._2,
-    0.U(NODEID_WIDTH.W), rxOut.req.flitv)
+  val request = Wire(Decoupled(new CHIREQ))
+  val savedRN = RegEnable(request.bits.srcID, 0.U(NODEID_WIDTH.W), request.fire)
+  val rnID = Mux(request.valid, request.bits.srcID, savedRN)
 
   Seq(txState, rxState).zip(MixedVecInit(Seq(txOut, rxOut))).foreach { case (state, link) =>
     state := MuxLookup(Cat(link.linkactivereq, link.linkactiveack), LinkStates.STOP)(Seq(
@@ -93,12 +94,12 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
   Decoupled2LCredit(setSrcID(txIn.snp, io.nodeID), txOut.snp, LinkState(txState), Some("txsnp"))
   Decoupled2LCredit(setTgtID(setSrcID(txIn.rsp, io.nodeID), rnID.asUInt), txOut.rsp, LinkState(txState), Some("txrsp"))
   Decoupled2LCredit(setTgtID(setSrcID(txIn.dat, io.nodeID), rnID.asUInt), txOut.dat, LinkState(txState), Some("txdat"))
-  LCredit2Decoupled(setSrcID(setTgtID(rxOut.req, new CHIREQ(), rxOut.req.flit.asTypeOf(new CHIREQ()).srcID),
-      new CHIREQ(), io.entranceID), rxIn.req, LinkState(rxState), rxreqDeact, Some("rxreq"), maxLCreditNum)
-  LCredit2Decoupled(setSrcID(rxOut.rsp, new CHIRSP(), io.entranceID), rxIn.rsp,
-    LinkState(rxState), rxrspDeact, Some("rxrsp"), maxLCreditNum)
-  LCredit2Decoupled(setSrcID(rxOut.dat, new CHIRSP(), io.entranceID), rxIn.dat,
-    LinkState(rxState), rxdatDeact, Some("rxdat"), maxLCreditNum)
+  LCredit2Decoupled(rxOut.req, request, LinkState(rxState), rxreqDeact, Some("rxreq"), maxLCreditNum)
+  rxIn.req <> setSrcID(request, io.entranceID)
+  LCredit2Decoupled(rxOut.rsp, rxIn.rsp, LinkState(rxState), rxrspDeact, Some("rxrsp"), maxLCreditNum)
+  LCredit2Decoupled(rxOut.dat, rxIn.dat, LinkState(rxState), rxdatDeact, Some("rxdat"), maxLCreditNum)
+  rxIn.rsp.bits.srcID := io.entranceID
+  rxIn.dat.bits.srcID := io.entranceID
 
   txsactive := true.B
   txOut.linkactivereq := !reset.asBool
@@ -115,14 +116,6 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
     out
   }
 
-  def setSrcID[T <: Bundle](in: ChannelIO[T], gen: T, srcID: UInt): ChannelIO[T] = {
-    val out = Wire(in.cloneType)
-    out <> in
-    // FIXME: this line has no effect
-    // out.flit.asTypeOf(gen).elements.filter(_._1 == "srcID").head._2 := srcID
-    out
-  }
-
   def setTgtID[T <: Bundle](in: DecoupledIO[T], tgtID: UInt): DecoupledIO[T] = {
     val out = Wire(in.cloneType)
     out <> in
@@ -130,13 +123,6 @@ class RNLinkMonitor(implicit p: Parameters) extends LLCModule {
     out
   }
 
-  def setTgtID[T <: Bundle](in: ChannelIO[T], gen: T, tgtID: UInt): ChannelIO[T] = {
-    val out = Wire(in.cloneType)
-    out <> in
-    // FIXME: this line has no effect
-    // out.flit.asTypeOf(gen).elements.filter(_._1 == "tgtID").head._2 := tgtID
-    out
-  }
 }
 
 class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
