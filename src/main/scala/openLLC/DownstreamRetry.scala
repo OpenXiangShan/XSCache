@@ -70,4 +70,15 @@ class DownstreamRetry(implicit p: Parameters) extends LLCModule with HasCHIOpcod
     credit.bits.recipient := rsp.bits.tgtID
     credit.bits.kind := rsp.bits.pCrdType
   }
+  val replay = Module(new RRArbiter(UInt(log2Ceil(depth).W), depth))
+  requests.zip(replay.io.in).foreach { case (entry, port) =>
+    val candidates = credits.map(credit => credit.valid && credit.bits.source === entry.request.tgtID &&
+      credit.bits.recipient === entry.recipient && credit.bits.kind === entry.request.pCrdType)
+    port.valid := entry.valid && entry.waiting && VecInit(candidates).asUInt.orR
+    port.bits := PriorityEncoder(candidates)
+  }
+  when(replay.io.out.fire) {
+    credits(replay.io.out.bits).valid := false.B
+    requests(replay.io.chosen).valid := false.B
+  }
 }
