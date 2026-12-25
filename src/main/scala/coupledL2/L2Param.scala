@@ -33,6 +33,11 @@ case object EnableL2DecoupledDownstreamCHI extends Field[Boolean](false)
 case object ExclusiveKey extends ControlKey[Bool]("exclusive")
 case class ExclusiveField() extends BundleField[Bool](ExclusiveKey, Output(Bool()), _ := false.B)
 
+case object ScSuccessKey extends ControlKey[Bool]("scSuccess")
+case class ScSuccessField() extends BundleField[Bool](ScSuccessKey, Output(Bool()), _ := false.B)
+case object ScHwErrorKey extends ControlKey[Bool]("scHwError")
+case class ScHwErrorField() extends BundleField[Bool](ScHwErrorKey, Output(Bool()), _ := false.B)
+
 // L1 Cache Params, used for TestTop generation
 case class L1Param
 (
