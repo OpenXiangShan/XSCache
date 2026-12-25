@@ -9,6 +9,14 @@ class AtomicOperands extends Bundle {
 }
 
 object AtomicBytes {
+
+  def merge(line: UInt, value: UInt, off: UInt, size: UInt): UInt = {
+    val bits = line.getWidth
+    val select = FillInterleaved(8, (mask(size) << off).pad(bits / 8)(bits / 8 - 1, 0))
+    val aligned = (value << Cat(off, 0.U(3.W))).pad(bits)(bits - 1, 0)
+    (line & ~select) | (aligned & select)
+  }
+
   def mask(size: UInt): UInt = MuxLookup(size, 0.U(16.W))(
     (0 to 4).map(index => index.U -> ((BigInt(1) << (1 << index)) - 1).U(16.W))
   )
