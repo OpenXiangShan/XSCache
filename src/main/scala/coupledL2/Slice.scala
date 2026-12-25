@@ -159,6 +159,13 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mshrCtl.io.resps.sinkC := sinkC.io.resp
   mshrCtl.io.resps.rxrsp := rxrsp.io.in
   mshrCtl.io.resps.rxdat := rxdat.io.in
+  mshrCtl.io.atomic.candidate := mainPipe.io.candidate
+  mshrCtl.io.atomic.candidateError := mainPipe.io.candidateError
+  mshrCtl.io.atomic.internal := mainPipe.io.internal
+  mshrCtl.io.atomic.sent := txdat.io.operandSent
+  val replyTask = grantBuf.io.d_task.bits.task
+  mshrCtl.io.atomic.reply.valid := grantBuf.io.d_task.fire && replyTask.mshrTask && replyTask.atomic.valid
+  mshrCtl.io.atomic.reply.bits := replyTask.mshrId
   mshrCtl.io.nestedwb := mainPipe.io.nestedwb
   mshrCtl.io.replResp := directory.io.replResp
   mshrCtl.io.aMergeTask := reqBuf.io.aMergeTask
