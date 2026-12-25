@@ -87,12 +87,12 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     val d = Wire(new TLBundleD(edgeIn.bundle))
     d.opcode := task.opcode
     d.param := task.param
-    d.size := offsetBits.U
+    d.size := Mux(task.atomic.valid, task.size, offsetBits.U)
     d.source := task.sourceId
     d.sink := grant_id
     d.denied := task.denied
-    d.data := data
-    d.corrupt := task.corrupt || task.denied
+    val laneMask = Mux(task.atomic.isSC, 0.U, (AtomicBytes.mask(task.size) << task.off(4, 0))(31, 0))
+    d.data := Mux(task.atomic.valid, data & FillInterleaved(8, laneMask), data)
     d.echo.lift(IsKeywordKey).foreach(_ := false.B)
     d
   }
@@ -196,7 +196,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   grantQueueData1.io.deq.ready := grantQueue.io.deq.ready
 
   // if deqTask has data, send the first beat directly and save the remaining beat in grantBuf
-  when(deqValid && io.d.ready && !grantBufValid && deqTask.opcode(0)) {
+  when(deqValid && io.d.ready && !grantBufValid && deqTask.opcode(0) && !deqTask.atomic.valid) {
     grantBufValid := true.B
     grantBuf.task := deqTask
     grantBuf.task.isKeyword.foreach(_ := deqTask.isKeyword.getOrElse(false.B))
@@ -208,12 +208,12 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     grantBufValid := false.B
   }
 
+  val upperFirst = Mux(deqTask.atomic.valid, deqTask.off(5), deqTask.isKeyword.getOrElse(false.B))
   io.d.valid := grantBufValid || deqValid
   io.d.bits := Mux(
     grantBufValid,
     toTLBundleD(grantBuf.task, grantBuf.data.data, grantBuf.grantid),
-   // toTLBundleD(deqTask, deqData(0).data, deqId)
-    toTLBundleD(deqTask, Mux(deqTask.isKeyword.getOrElse(false.B),deqData(1).data,deqData(0).data), deqId)
+    toTLBundleD(deqTask, Mux(upperFirst, deqData(1).data, deqData(0).data), deqId)
   )
 
 
