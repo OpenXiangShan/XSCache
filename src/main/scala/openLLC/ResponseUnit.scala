@@ -366,9 +366,24 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def drained(entry: ResponseEntry): Bool = !entry.atomic.localPending && !entry.task.snpVec.asUInt.orR &&
     (!entry.atomic.readIssued || entry.beatValids.asUInt.andR)
 
+  val urgentArb = Module(new RRArbiter(UInt(respBits.W), mshrs.response))
+  buffer.zipWithIndex.foreach { case (entry, index) =>
+    val state = entry.atomic
+    val needBase = state.phase === AtomicPhase.collect && drained(entry) && !state.readIssued &&
+      !state.validMask.andR && !state.lineError
+    urgentArb.io.in(index).valid := entry.valid && Mux(entry.isAtomic, needBase, !entry.state.s_urgentRead)
+    urgentArb.io.in(index).bits := index.U
+  }
+  urgentArb.io.out.ready := urgentRead.ready
+  val urgentIdx = urgentArb.io.out.bits
+  val readUrgently = urgentArb.io.out.valid
   val urgentTask = Wire(new Task())
   when(urgentRead.fire) {
-    buffer(urgentIdx).state.s_urgentRead := true.B
+    val entry = buffer(urgentIdx)
+    entry.state.s_urgentRead := true.B
+    when(entry.isAtomic) {
+      entry.atomic.readIssued := true.B
+    }
   }
   urgentTask := buffer(urgentIdx).task
   urgentTask.chiOpcode := ReadNoSnp
