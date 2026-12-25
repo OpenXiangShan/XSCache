@@ -159,8 +159,17 @@ case class L2Param(
   hasSramCtl: Boolean = false,
 
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
-  PrivateClintRange: Option[AddressSet] = None
+  PrivateClintRange: Option[AddressSet] = None,
+  enableAtomicOffload: Boolean = false,
+  enableExclusive: Boolean = false,
+  lrSnoopCycles: Int = 55
 ) {
+  require(lrSnoopCycles >= 0)
+  def hasOffload: Boolean = enableAtomicOffload || enableExclusive
+  if (hasOffload) {
+    require(blockBytes == 64 && channelBytes.a.contains(32) && channelBytes.d.contains(32))
+  }
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
