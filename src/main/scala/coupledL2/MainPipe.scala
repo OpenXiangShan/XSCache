@@ -724,13 +724,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   )
   val isTXDAT_s3 = Mux(
     mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
+    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3 || req_s3.atomic.isSend,
     req_s3.fromB && !need_mshr_s3_b && 
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
   val isTXDAT_s3_ready = Mux(
     mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
+    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3 || req_s3.atomic.isSend,
     req_s3.fromB && !need_mshr_s3_b && !txdat_s3_latch.B &&
       (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
   )
@@ -744,10 +744,14 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   txreq_s3.bits := source_req_s3.toCHIREQBundle()
   txrsp_s3.bits := source_req_s3
   txdat_s3.bits.task := source_req_s3
-  txdat_s3.bits.data.data := data_s3
+  val sendBeat = AtomicBytes.chiData(io.operands, req_s3.off(4, 0), req_s3.size, req_s3.atomic.kind)
+  val oldBeat = AtomicBytes.merge(0.U(256.W), computed, req_s3.off(4, 0), req_s3.size)
+  val channelData = Mux(req_s3.atomic.isSend, Fill(2, sendBeat),
+    Mux(req_s3.atomic.isResult, Fill(2, oldBeat), data_s3))
+  txdat_s3.bits.data.data := channelData
   d_s3.bits.task := source_req_s3
   d_s3.bits.task.opcode := Mux(mshr_req_s3, req_s3.opcode, sink_resp_s3.bits.opcode)
-  d_s3.bits.data.data := data_s3
+  d_s3.bits.data.data := channelData
 
   when (task_s3.valid) {
     OneHot.checkOneHot(Seq(isTXREQ_s3, isTXRSP_s3, isTXDAT_s3, isD_s3))
@@ -881,7 +885,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     }
 
     data_unready_s4 := data_unready_s3
-    data_s4 := data_s3
+    data_s4 := channelData
     ren_s4 := ren
     need_write_releaseBuf_s4 := need_write_releaseBuf
     isD_s4 := isD_s3
