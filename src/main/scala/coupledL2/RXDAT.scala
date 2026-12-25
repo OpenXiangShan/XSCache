@@ -29,6 +29,7 @@ class RXDAT(implicit p: Parameters) extends CoupledL2Module {
     val out = Flipped(DecoupledIO(new CHIDAT()))
     val in = Output(new RespBundle())
     val refillBufWrite = ValidIO(new MSHRBufWrite())
+    val atomicMask = Flipped(Valid(UInt(beatBytes.W)))
   })
 
   /* RXDAT for Transactions: CompData */
@@ -53,10 +54,13 @@ class RXDAT(implicit p: Parameters) extends CoupledL2Module {
     false.B
   }
   val poison = io.out.bits.poison.getOrElse(false.B).orR
-  assert(!(dataCheck && io.out.valid), "RXDAT(cached) should not have DataCheck error")
+  val remote = io.atomicMask.valid
+  val missingBytes = remote && (io.out.bits.be & io.atomicMask.bits) =/= io.atomicMask.bits
+  assert(!(dataCheck && io.out.valid && !remote), "RXDAT(cached) should not have DataCheck error")
+  assert(!io.out.valid || !remote || first || last)
 
   /* Write Refill Buffer*/
-  io.refillBufWrite.valid := io.out.valid
+  io.refillBufWrite.valid := io.out.valid && !remote
   io.refillBufWrite.bits.id := io.out.bits.txnID
   io.refillBufWrite.bits.data.data := Fill(beatSize, io.out.bits.data)
   io.refillBufWrite.bits.beatMask := Cat(last, first)
@@ -82,7 +86,8 @@ class RXDAT(implicit p: Parameters) extends CoupledL2Module {
   io.in.respInfo.respErr.get      := io.out.bits.respErr
   io.in.respInfo.traceTag.get     := io.out.bits.traceTag
   io.in.respInfo.denied           := io.out.bits.respErr === RespErrEncodings.NDERR
-  io.in.respInfo.corrupt          := io.out.bits.respErr === RespErrEncodings.DERR || io.out.bits.respErr === RespErrEncodings.NDERR || dataCheck || poison
+  io.in.respInfo.corrupt          := io.out.bits.respErr === RespErrEncodings.DERR ||
+    io.out.bits.respErr === RespErrEncodings.NDERR || dataCheck || poison || missingBytes
 
   io.out.ready := true.B
 
