@@ -363,9 +363,9 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
 
   // if none of the snoops return the required data,
   // then a ReadNoSnp needs to be sent to memory
-  val urgent_vec = buffer.map(e => e.valid && !e.state.s_urgentRead)
-  val urgentIdx = PriorityEncoder(urgent_vec)
-  val readUrgently = Cat(urgent_vec).orR
+  def drained(entry: ResponseEntry): Bool = !entry.atomic.localPending && !entry.task.snpVec.asUInt.orR &&
+    (!entry.atomic.readIssued || entry.beatValids.asUInt.andR)
+
   val urgentTask = Wire(new Task())
   when(urgentRead.fire) {
     buffer(urgentIdx).state.s_urgentRead := true.B
