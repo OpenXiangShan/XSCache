@@ -11,3 +11,25 @@ class LineFault(implicit p: Parameters) extends LLCBundle {
   val dirtyBytes = UInt(blockBytes.W)
   val writeback = Bool()
 }
+
+class LineQuarantine(implicit p: Parameters) extends LLCModule {
+  val io = IO(new Bundle {
+    val response = Flipped(Decoupled(new LineFault))
+    val memory = Flipped(Decoupled(new LineFault))
+    val records = Vec(2, Valid(new LineFault))
+  })
+
+  val records = RegInit(VecInit(Seq.fill(2)(0.U.asTypeOf(Valid(new LineFault)))))
+  val free = VecInit(records.map(record => !record.valid))
+  val select = Module(new RRArbiter(new LineFault, 2))
+  select.io.in(0) <> io.response
+  select.io.in(1) <> io.memory
+  select.io.out.ready := free.asUInt.orR
+  when(select.io.out.fire) {
+    val record = records(PriorityEncoder(free))
+    record.valid := true.B
+    record.bits := select.io.out.bits
+  }
+  io.records := records
+  dontTouch(records)
+}
