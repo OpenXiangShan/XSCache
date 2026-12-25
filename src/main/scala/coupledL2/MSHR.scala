@@ -85,6 +85,13 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   initState.elements.foreach(_._2 := true.B)
   val state     = RegInit(new FSMState(), initState)
 
+  val allocDir = io.alloc.bits.dirResult
+  val allocOp = io.alloc.bits.task.atomic
+  val allocLocal = allocDir.hit && isT(allocDir.meta.state)
+  val allocRemote = allocOp.isAmo && !allocLocal
+  val lrUpgrade = RegEnable(allocOp.isLR && allocDir.hit && allocDir.meta.state === BRANCH, false.B, io.alloc.valid)
+  val localUpdate = RegEnable(allocOp.hasOperand && allocLocal, false.B, io.alloc.valid)
+  val remoteAtomic = RegEnable(allocRemote, false.B, io.alloc.valid)
   val req_released_chiOpcode = RegInit(0.U.asTypeOf(UInt(OPCODE_WIDTH.W)))
   val req_released_likelyShared = RegInit(false.B)
 
