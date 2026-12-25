@@ -92,6 +92,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val lrUpgrade = RegEnable(allocOp.isLR && allocDir.hit && allocDir.meta.state === BRANCH, false.B, io.alloc.valid)
   val localUpdate = RegEnable(allocOp.hasOperand && allocLocal, false.B, io.alloc.valid)
   val remoteAtomic = RegEnable(allocRemote, false.B, io.alloc.valid)
+  val scKilled = RegInit(false.B)
+  val rsMatch = io.reservation.valid && io.reservation.bits === Cat(req.tag, req.set)
+  when (io.alloc.valid) {
+    assert(!allocOp.isSC || allocLocal)
+    scKilled := false.B
+  }
+  when (req_valid && req.atomic.isSC && !rsMatch) {
+    scKilled := true.B
+  }
   val req_released_chiOpcode = RegInit(0.U.asTypeOf(UInt(OPCODE_WIDTH.W)))
   val req_released_likelyShared = RegInit(false.B)
 
