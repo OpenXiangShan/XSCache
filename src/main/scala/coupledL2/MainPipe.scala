@@ -653,8 +653,13 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   // use merge_meta if mergeA
   val metaW_s3_mshr = WireInit(Mux(req_s3.mergeA, req_s3.aMergeTask.meta, req_s3.meta))
-  metaW_s3_mshr.tagErr := req_s3.denied
-  metaW_s3_mshr.dataErr := req_s3.corrupt
+  when (!req_s3.atomic.isCleanup) {
+    metaW_s3_mshr.tagErr := req_s3.denied
+    metaW_s3_mshr.dataErr := req_s3.corrupt
+  }
+  when (committing) {
+    metaW_s3_mshr.dirty := req_s3.meta.dirty || writeTarget
+  }
   val metaW_s3_cmo  = MetaEntry()   // invalid the block
 
   val metaW_wayOH = Mux(
@@ -677,7 +682,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     MetaEntry()
   )
 
-  io.tagWReq.valid := task_s3.valid && req_s3.tagWen && mshr_refill_s3 && !retry
+  io.tagWReq.valid := task_s3.valid && req_s3.tagWen && (mshr_refill_s3 && !retry || committing)
   io.tagWReq.bits.set := req_s3.set
   io.tagWReq.bits.wayOH := Mux(mshr_refill_s3 && req_s3.replTask, io.dirReplWayOH_s3, reqWayOH_s3)
   io.tagWReq.bits.wtag := req_s3.tag
