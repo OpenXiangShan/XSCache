@@ -581,6 +581,8 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   mem_s6.bits.state.w_comp := false.B
   mem_s6.bits.task := req_s6
   mem_s6.bits.data.get := rdata_s6
+  io.feedback.evicted.valid := mem_s6.valid && req_s6.amoInstall
+  io.feedback.evicted.bits := req_s6.owner
 
   pipeInfo.s6_valid := task_s6.valid
   pipeInfo.s6_tag := task_s6.bits.tag
