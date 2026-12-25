@@ -37,6 +37,14 @@ object AtomicArithmetic {
     }
     val oldValue = convert(req.oldValue)
     val operand = convert(req.operand)
+    val signBit = mask ^ (mask >> 1)
+    val signedLess = (oldValue ^ signBit) < (operand ^ signBit)
+    val unsignedLess = oldValue < operand
+    val result = VecInit(Seq(
+      oldValue + operand, oldValue & ~operand, oldValue ^ operand, oldValue | operand,
+      Mux(signedLess, operand, oldValue), Mux(signedLess, oldValue, operand),
+      Mux(unsignedLess, operand, oldValue), Mux(unsignedLess, oldValue, operand)
+    ))(req.opcode(2, 0))
     convert(result)
   }
 }
