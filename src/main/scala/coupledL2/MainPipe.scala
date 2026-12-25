@@ -217,7 +217,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   val meta_has_clients_s3       = meta_s3.clients.orR
   val metaOnHit_has_clients_s3    = metaOnHit_s3.clients.orR
-  val req_needT_s3              = needT(req_s3.opcode, req_s3.param)
+  val req_needT_s3              = needT(req_s3.opcode, req_s3.param) || req_s3.atomic.isLR
 
   val cmo_cbo_retention_s3      = req_cbo_clean_s3 || req_cbo_flush_s3
   val cmo_cbo_s3                = req_cbo_clean_s3 || req_cbo_flush_s3 || req_cbo_inval_s3
@@ -254,7 +254,16 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // *NOTICE: A Channel requests should be blocked by RequestBuffer when MSHR nestable,
   //          'nestable_*' must not be used here.
   val acquire_on_miss_s3 = req_acquire_s3 || req_prefetch_s3 || req_get_s3
-  val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3
+  val rsMatch = io.reservation.valid && io.reservation.bits === Cat(req_s3.tag, req_s3.set)
+  val operandFault = sinkA_req_s3 && req_s3.atomic.hasOperand &&
+    (req_s3.corrupt || dirResult_s3.error || dirResult_s3.hit && metaOnHit_s3.tagErr)
+  val scFastFail = sinkA_req_s3 && req_s3.atomic.isSC &&
+    (!rsMatch || !dirResult_s3.hit || !isT(metaOnHit_s3.state))
+  val atomicWrite = sinkA_req_s3 && req_s3.atomic.hasOperand && !scFastFail && !operandFault
+  val localWrite = atomicWrite && dirResult_s3.hit && isT(metaOnHit_s3.state)
+  val remoteAmo = atomicWrite && req_s3.atomic.isAmo && !localWrite
+  val acquire_on_hit_s3 = metaOnHit_s3.state === BRANCH && req_needT_s3 && !req_prefetch_s3 &&
+    !req_s3.atomic.isAmo && !scFastFail && !operandFault
   val need_acquire_s3_a = req_s3.fromA && (Mux(
     dirResult_s3.hit,
     acquire_on_hit_s3,
@@ -274,7 +283,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val need_cmoresp_s3_a = cmo_cbo_s3
   val need_compack_s3_a = !cmo_cbo_s3
 
-  val need_mshr_s3_a = need_acquire_s3_a || need_probe_s3_a || cache_alias
+  val need_mshr_s3_a = need_acquire_s3_a || need_probe_s3_a || cache_alias || atomicWrite
   
   /**
     * 1. For SnpOnce/SnpOnceFwd, SnpQuery, and SnpStash, only the latest copy of the cacheline is needed without changing
