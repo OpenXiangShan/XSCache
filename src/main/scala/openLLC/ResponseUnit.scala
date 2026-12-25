@@ -311,6 +311,13 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     }
   }
 
+  receiveOperand()
+  buffer.foreach(collectLine)
+  when(io.feedback.lookup.valid) {
+    val owner = io.feedback.lookup.bits.owner
+    val entry = buffer(owner.index)
+    assert(entry.isAtomic && entry.task.owner.asUInt === owner.asUInt && entry.atomic.localPending)
+  }
   handleMemResp(memData, isBypass = false)
   handleMemResp(memResp)
   handleSnpResp(io.rnRxrsp, snpData)
