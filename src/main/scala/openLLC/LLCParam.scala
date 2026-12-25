@@ -51,7 +51,9 @@ case class OpenLLCParam
   // Network layer SAM
   sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
   enableAtomic: Boolean = true,
+  casEntries: Int = 2,
 ) {
+  require(casEntries > 0)
   require(!enableAtomic || (blockBytes == 64 && beatBytes == 32 && isPow2(banks)))
 
   def toCacheParams: CacheParameters = CacheParameters(
@@ -88,6 +90,9 @@ trait HasOpenLLCParameters {
   def tagBits = fullAddressBits - setBits - bankBits - offsetBits
 
   def mshrs = cacheParams.mshrs
+  def casEntries = cacheParams.casEntries
+  def casBits = log2Ceil(casEntries)
+  def respBits = log2Ceil(mshrs.response).max(1)
 
   def numRNs = cacheParams.clientCaches.size
   def inclusion = if (numRNs == 1) "Exclusive" else "Non-inclusive"
