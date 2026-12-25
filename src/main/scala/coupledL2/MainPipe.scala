@@ -506,7 +506,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
   val hasData_s3 = hasData_s3_tl || hasData_s3_chi
 
-  val need_data_a = dirResult_s3.hit && (req_get_s3 || req_acquireBlock_s3)
+  val need_data_a = dirResult_s3.hit && (req_get_s3 && !acquire_on_hit_s3 || req_acquireBlock_s3) || localWrite
   val need_data_b = sinkB_req_s3 && (doRespData || doFwd || nestable_dirResult_s3.hit && nestable_meta_s3.state === TRUNK)
   val need_data_mshr_repl = mshr_refill_s3 && need_repl && !retry
   val need_data_cmo = cmo_cbo_s3 && nestable_dirResult_s3.hit && nestable_meta_s3.dirty
@@ -544,7 +544,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   // A: need_write_releaseBuf indicates that DS should be read and the data will be written into ReleaseBuffer
   //    need_write_releaseBuf is assigned true when:
   //    inner clients' data is needed, but whether the client will ack data is uncertain, so DS data is also needed
-  val need_write_releaseBuf = need_probe_s3_a ||
+  val need_write_releaseBuf = localWrite || need_probe_s3_a ||
     cache_alias ||
     need_data_b && need_mshr_s3_b ||
     need_data_mshr_repl ||
@@ -1059,7 +1059,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     }
     // need Probe for alias
     // need Probe when Get hits on a TRUNK block
-    when (cache_alias || need_probe_s3_a) {
+    when (cache_alias || need_probe_s3_a || atomicWrite && dirResult_s3.hit && metaOnHit_has_clients_s3) {
       alloc_state.s_rprobe := false.B
       alloc_state.w_rprobeackfirst := false.B
       alloc_state.w_rprobeacklast := false.B
