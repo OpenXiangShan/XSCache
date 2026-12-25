@@ -65,4 +65,15 @@ class AtomicALU(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   when(io.in.ready) {
     valid := io.in.valid
   }
+  when(io.in.fire) {
+    val mask = Atomic.valueMask(req.logBytes)
+    val compare = req.opcode === AtomicCompare
+    val equal = ((req.oldValue ^ req.operand) & mask) === 0.U
+    val updated = Mux(compare, Mux(equal, req.swap, req.oldValue),
+      Mux(req.opcode === AtomicSwap, req.operand, AtomicArithmetic(req)))
+    result.owner := req.owner
+    result.oldValue := req.oldValue & mask
+    result.next := updated & mask
+    result.didWrite := !compare || equal
+  }
 }
