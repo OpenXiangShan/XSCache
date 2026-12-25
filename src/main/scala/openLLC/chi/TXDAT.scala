@@ -26,6 +26,7 @@ class TXDAT (implicit p: Parameters) extends LLCModule {
   val io = IO(new Bundle() {
     val dat = DecoupledIO(new CHIDAT())
     val task = Flipped(DecoupledIO(new TaskWithData()))
+    val sent = Valid(UInt(TXNID_WIDTH.W))
 
   })
 
@@ -33,8 +34,7 @@ class TXDAT (implicit p: Parameters) extends LLCModule {
   val buffer = RegEnable(io.task.bits, 0.U.asTypeOf(new TaskWithData()), io.task.fire)
   val bufferValid = Cat(beatValids).orR
   val beat_id = PriorityEncoder(beatValids)
-  val last_beat = if(beatSize == 1) beatValids.toSeq.last else
-    !Cat(beatValids.toSeq.init).orR && beatValids.toSeq.last
+  val last_beat = PopCount(beatValids) === 1.U
 
   when(io.task.fire) {
     val task = io.task.bits.task
@@ -52,5 +52,7 @@ class TXDAT (implicit p: Parameters) extends LLCModule {
     }
   }
   io.task.ready := !bufferValid || last_beat && io.dat.fire
+  io.sent.valid := io.dat.fire && last_beat
+  io.sent.bits := buffer.task.reqID
 
 }
