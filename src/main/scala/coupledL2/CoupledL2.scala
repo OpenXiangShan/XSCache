@@ -684,8 +684,12 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
 
           releaseSourceD(i) := sliceCanFire && !slice.io.in.d.valid
 
-          in.d.valid := slice.io.in.d.valid && (sliceCanFire || allCanFire)
-          slice.io.in.d.ready := in.d.ready && (sliceCanFire || allCanFire)
+          val reply = slice.io.in.d.bits
+          val narrowAck = cacheParams.hasOffload.B && reply.size < offsetBits.U &&
+            (reply.opcode === AccessAck || reply.opcode === AccessAckData)
+          val allowReply = sliceCanFire || allCanFire || narrowAck
+          in.d.valid := slice.io.in.d.valid && allowReply
+          slice.io.in.d.ready := in.d.ready && allowReply
         }
         in.b.bits.address := restoreAddress(slice.io.in.b.bits.address, i)
         slice.io.sliceId := i.U
