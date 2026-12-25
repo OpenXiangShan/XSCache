@@ -93,6 +93,9 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     d.denied := task.denied
     val laneMask = Mux(task.atomic.isSC, 0.U, (AtomicBytes.mask(task.size) << task.off(4, 0))(31, 0))
     d.data := Mux(task.atomic.valid, data & FillInterleaved(8, laneMask), data)
+    d.corrupt := !task.atomic.isSC && (task.corrupt || task.denied)
+    d.user.lift(ScSuccessKey).foreach(_ := task.atomic.isSC && task.atomic.scSuccess && !task.denied && !task.corrupt)
+    d.user.lift(ScHwErrorKey).foreach(_ := task.atomic.isSC && task.corrupt && !task.denied)
     d.echo.lift(IsKeywordKey).foreach(_ := false.B)
     d
   }
