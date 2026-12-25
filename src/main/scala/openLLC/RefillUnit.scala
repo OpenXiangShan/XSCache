@@ -56,6 +56,7 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   
     /* send refill task to request arbiter */
     val task = DecoupledIO(new Task())
+    val eligible = Input(Vec(mshrs.refill, Bool()))
 
     /* response from upstream RXDAT/RXRSP channel */ 
     val respData = Flipped(ValidIO(new RespWithData()))
@@ -219,12 +220,12 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   }
 
   /* Issue */
-  issueArb.io.in.zip(buffer).foreach { case (in, e) =>
+  issueArb.io.in.zip(buffer).zipWithIndex.foreach { case ((in, e), index) =>
     val waitSnpRsp = !e.task.replSnp || e.task.replSnp && e.state.w_snpRsp
-    in.valid := e.valid && e.state.w_datRsp && !e.state.s_refill && waitSnpRsp
+    in.valid := e.valid && e.state.w_datRsp && !e.state.s_refill && waitSnpRsp && io.eligible(index)
     in.bits := e.task
   }
-  issueArb.io.out.ready := true.B
+  issueArb.io.out.ready := io.task.ready
   when(io.task.fire) {
     val entry = buffer(issueArb.io.chosen)
     entry.state.s_refill := true.B
