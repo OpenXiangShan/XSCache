@@ -57,7 +57,13 @@ class SourceB(implicit p: Parameters) extends L2Module {
     b.source  := dcacheSourceIdStart
     b.address := Cat(task.tag, task.set, 0.U(offsetBits.W))
     b.mask    := Fill(beatBytes, 1.U(1.W))
-    b.data    := Cat(task.alias.getOrElse(0.U), 0.U(1.W))
+    val probeInfo = Cat(task.alias.getOrElse(0.U), false.B)
+    if (cacheParams.hasOffload) {
+      require(probeInfo.getWidth <= 3)
+      b.data := Cat(task.externalInvalidate, probeInfo.pad(3))
+    } else {
+      b.data := probeInfo
+    }
     b.corrupt := false.B
     b
   }
