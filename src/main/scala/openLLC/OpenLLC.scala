@@ -43,6 +43,7 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
       val addrMatch = Vec(cacheParams.hartIds.length, Output(Bool()))
     }
     val l3Miss = Output(Bool())
+    val criticalError = Output(Bool())
   })
 
   println(s"CHI Issue Version: ${p(CHIIssue)}")
@@ -92,5 +93,6 @@ class OpenLLC(implicit p: Parameters) extends LLCModule with HasClientInfo {
     case None => io.debugTopDown.addrMatch.foreach(_ := false.B)
   }
 
+  io.criticalError := slices.map(_.io.criticalError).reduce(_ || _)
   io.l3Miss := RegNext(Cat(slices.map(_.io.l3Miss)).orR)
 }
