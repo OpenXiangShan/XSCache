@@ -101,6 +101,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   when (req_valid && req.atomic.isSC && !rsMatch) {
     scKilled := true.B
   }
+  val cleanup = RegInit(false.B)
+  val internalInFlight = RegInit(false.B)
+  val localReadDone = RegInit(false.B)
   val replyPending = RegInit(false.B)
   when (io.alloc.valid) {
     replyPending := allocOp.valid
@@ -121,6 +124,25 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     candidateReady := true.B
     candidateError := io.atomic.candidateError
   }
+  val internalDone = io.atomic.internal.valid && io.atomic.internal.bits === io.id
+  when (io.alloc.valid) {
+    cleanup := allocRemote && allocDir.hit
+    internalInFlight := false.B
+    localReadDone := false.B
+  }
+  when (internalDone) {
+    assert(req_valid && internalInFlight)
+    internalInFlight := false.B
+    when (cleanup) {
+      cleanup := false.B
+      meta.clients := 0.U
+      dirResult.hit := false.B
+      meta.state := INVALID
+    }.otherwise {
+      localReadDone := true.B
+    }
+  }
+
   val req_released_chiOpcode = RegInit(0.U.asTypeOf(UInt(OPCODE_WIDTH.W)))
   val req_released_likelyShared = RegInit(false.B)
 
