@@ -1088,6 +1088,11 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   mpAtomic.meta := meta
   mpAtomic.meta.clients := 0.U
   mpAtomic.metaWen := cleanup
+  when (returnRemote) {
+    mpAtomic.atomic.action := AtomicAction.result
+    mpAtomic.denied := denied
+    mpAtomic.corrupt := corrupt
+  }
   when (sendOperand) {
     mpAtomic.atomic.action := AtomicAction.send
     mpAtomic.txChannel := CHIChannel.TXDAT
