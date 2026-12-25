@@ -42,3 +42,31 @@ object L2Atomic {
     ))
   }
 }
+
+object AtomicAction {
+  def idle       = 0.U(3.W)
+  def read       = 1.U(3.W)
+  def commit     = 2.U(3.W)
+  def invalidate = 3.U(3.W)
+  def send       = 5.U(3.W)
+  def result     = 6.U(3.W)
+}
+
+class AtomicTask(amo: Boolean = true, exclusive: Boolean = true) extends Bundle {
+  val kind = UInt(4.W)
+  val action = UInt(3.W)
+  val scSuccess = Bool()
+
+  def isRead = amo.B && action === AtomicAction.read
+  def isCommit = (amo || exclusive).B && action === AtomicAction.commit
+  def isCleanup = amo.B && action === AtomicAction.invalidate
+  def isSend = amo.B && action === AtomicAction.send
+  def isResult = amo.B && action === AtomicAction.result
+  def isInternal = isRead || isCleanup
+
+  def valid = (amo || exclusive).B && kind =/= L2Atomic.none
+  def isLR = exclusive.B && kind === L2Atomic.lr
+  def isSC = exclusive.B && kind === L2Atomic.sc
+  def isAmo = amo.B && kind >= L2Atomic.add
+  def hasOperand = isAmo || isSC
+}
