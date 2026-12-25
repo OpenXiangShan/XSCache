@@ -173,6 +173,21 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     slots(slotIdx).owner := io.allocOwner
     buffer(insertIdx_s4).atomic.casIdx := slotIdx
   }
+  slots.zipWithIndex.foreach { case (slot, index) =>
+    val entry = buffer(slot.owner.index)
+    when(slot.valid) {
+      assert(entry.isAtomic && Atomic.isCompare(entry.task.chiOpcode) &&
+        entry.task.owner.asUInt === slot.owner.asUInt && entry.atomic.casIdx === index.U, "Stale CAS slot")
+    }
+  }
+
+  buffer.foreach { entry =>
+    when(entry.isAtomic && Atomic.isCompare(entry.task.chiOpcode)) {
+      val slot = slots(entry.atomic.casIdx)
+      assert(slot.valid && slot.owner.asUInt === entry.task.owner.asUInt, "CAS owner lost its slot")
+    }
+  }
+
   /* Update state */
   def handleMemResp(response: Valid[RespWithData], isBypass: Boolean): Unit = {
     when(response.valid) {
