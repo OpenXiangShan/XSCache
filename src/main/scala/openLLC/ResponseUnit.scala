@@ -377,9 +377,20 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     CompDBIDResp,
     Comp
   )
+  val rspEntry = buffer(txrspArb.io.chosen)
+  val granting = rspEntry.isAtomic && !rspEntry.atomic.granted
+  when(rspEntry.isAtomic) {
+    txrsp.bits.chiOpcode := Mux(granting, DBIDResp, Comp)
+    txrsp.bits.srcID := rspEntry.task.homeNID
+    txrsp.bits.resp := I
+    txrsp.bits.respErr := Mux(granting, RespErrEncodings.OK, rspEntry.task.respErr)
+  }
   when(txrsp.fire) {
-    val entry = buffer(txrspArb.io.chosen)
-    entry.state.s_comp := true.B
+    when(granting) {
+      rspEntry.atomic.granted := true.B
+    }.otherwise {
+      rspEntry.state.s_comp := true.B
+    }
   }
 
   // if none of the snoops return the required data,
