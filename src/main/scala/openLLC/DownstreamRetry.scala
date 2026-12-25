@@ -33,4 +33,26 @@ class DownstreamRetry(implicit p: Parameters) extends LLCModule with HasCHIOpcod
   io.up.rx.rsp.valid := rsp.valid && !local
   io.up.rx.rsp.bits := rsp.bits
   rsp.ready := local || io.up.rx.rsp.ready
+
+  def matches(entry: RetryRequest, id: UInt, target: UInt): Bool =
+    entry.valid && !entry.waiting && entry.request.txnID === id &&
+      (!id(TXNID_WIDTH - 1) || entry.request.srcID === target)
+
+  val rejected = requests.map(entry => matches(entry, rsp.bits.txnID, rsp.bits.tgtID))
+  when(rsp.fire && reject) {
+    assert(PopCount(rejected) === 1.U, "Unmatched SN RetryAck")
+  }
+  requests.zip(rejected).foreach { case (entry, matchRsp) =>
+    val matchData = dat.fire && matches(entry, dat.bits.txnID, dat.bits.tgtID)
+    when(rsp.fire && matchRsp && reject) {
+      assert(!matchData, "Rejected request already returned data")
+      entry.waiting := true.B
+      entry.recipient := rsp.bits.tgtID
+      entry.request.allowRetry := false.B
+      entry.request.pCrdType := rsp.bits.pCrdType
+      entry.request.tgtID := rsp.bits.srcID
+    }.elsewhen(matchData || (rsp.fire && !local && matchRsp)) {
+      entry.valid := false.B
+    }
+  }
 }
