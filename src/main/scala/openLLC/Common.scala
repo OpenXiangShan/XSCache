@@ -96,6 +96,7 @@ class Task(implicit p: Parameters) extends LLCBundle {
     req.opcode := chiOpcode
     req.size := size
     req.addr := Cat(tag, set, bank, 0.U(offsetBits.W))
+    req.ns := enableNS.B
     req.allowRetry := allowRetry //TODO: consider retry
     req.pCrdType := pCrdType
     req.expCompAck := expCompAck
@@ -112,6 +113,7 @@ class Task(implicit p: Parameters) extends LLCBundle {
     snp.fwdNID := fwdNID
     snp.fwdTxnID := fwdTxnID
     snp.opcode := chiOpcode
+    snp.ns := enableNS.B
     snp.addr := Cat(tag, set, bank, 0.U(offsetBits.W)) >> 3 // SNP channel: Addr[(MPA-1):3]
     snp.doNotGoToSD := doNotGoToSD
     snp.retToSrc := retToSrc
