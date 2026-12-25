@@ -149,6 +149,14 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     ~(busy | isolatedWays)
   }
 
+  refillInfo.zip(io.refillEligible).foreach { case (item, eligible) =>
+    val candidate = item.bits
+    val atomicConflict = respInfo.map { owner =>
+      owner.valid && Atomic.isRequest(owner.bits.opcode) && sameLine(owner.bits, candidate)
+    }.reduce(_ || _)
+    eligible := !isolated(candidate) && !pipeConflict(candidate) && !atomicConflict &&
+      !busyWrite(candidate, refill = true) && roomForWrite && eligibleWays(candidate.set).orR
+  }
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
