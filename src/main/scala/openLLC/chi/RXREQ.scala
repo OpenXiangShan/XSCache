@@ -47,8 +47,10 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     id_pool := id_pool + 1.U // maybe fail if in-flight transactions exceed (256/banks) ?
   }
 
-  io.task.valid := io.req.valid
-  io.req.ready := io.task.ready
+  val supported = cacheParams.enableAtomic.B || !Atomic.isRequest(io.req.bits.opcode)
+  io.task.valid := io.req.valid && supported
+  io.req.ready := io.task.ready && supported
+  assert(!io.req.valid || supported, "LLC atomic execution disabled")
 
   def fromCHIREQtoTaskBundle(r: CHIREQ): Task = {
     val task = Wire(new Task)
