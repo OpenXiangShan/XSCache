@@ -950,6 +950,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   }
   io.reserve.valid := lrHit || lrFinish
   io.reserve.bits := Mux(lrHit, Cat(task_s5.bits.tag, task_s5.bits.set), Cat(req_s3.tag, req_s3.set))
+  io.consume := task_s3.valid && req_s3.atomic.isSC &&
+    (sinkA_req_s3 && !need_mshr_s3_a || req_s3.atomic.isCommit)
   assert(!(lrHit && lrFinish))
   txreq_s5.bits := task_s5.bits.toCHIREQBundle()
   txrsp_s5.bits := task_s5.bits
