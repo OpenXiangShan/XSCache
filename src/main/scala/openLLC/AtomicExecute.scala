@@ -25,5 +25,23 @@ trait AtomicExecute { this: ResponseUnit =>
         }
       }
     }
+    val selected = buffer(issue.io.out.bits)
+    val request = alu.io.in.bits
+    val task = selected.task
+    val operands = slots(selected.atomic.casIdx).data
+    val width = Atomic.width(task.chiOpcode, task.size)
+    request.owner := task.owner
+    request.opcode := task.chiOpcode
+    request.logBytes := width
+    request.endian := task.endian
+    request.old := Atomic.extract(selected.data.asUInt, task.off, width)
+    request.operand := Mux(Atomic.isCompare(task.chiOpcode), operands(127, 0), selected.atomic.amoData)
+    request.swap := operands(255, 128)
+    alu.io.in.valid := issue.io.out.valid
+    issue.io.out.ready := alu.io.in.ready
+    when(alu.io.in.fire) {
+      selected.atomic.phase := AtomicPhase.executing
+    }
+
   }
 }
