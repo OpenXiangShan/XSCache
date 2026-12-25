@@ -37,7 +37,9 @@ class TXDAT (implicit p: Parameters) extends LLCModule {
     !Cat(beatValids.toSeq.init).orR && beatValids.toSeq.last
 
   when(io.task.fire) {
-    beatValids := VecInit(Seq.fill(beatSize)(true.B))
+    val task = io.task.bits.task
+    val selected = UIntToOH(task.off >> log2Ceil(beatBytes), beatSize)
+    beatValids := VecInit(Mux(task.narrow, selected, Fill(beatSize, true.B)).asBools)
   }.elsewhen(io.dat.fire) {
     beatValids(beat_id) := false.B
   }
