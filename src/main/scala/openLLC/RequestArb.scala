@@ -187,6 +187,10 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     p.replacerInfo.refill := task_s1.bits.refillTask
   }
 
+  io.dirRead_s1.bits.self.eligible := eligibleWays(set_s1)
+  io.dirRead_s1.bits.clients.eligible := Fill(clientWays, true.B)
+  io.dirRead_s1.bits.self.replacerInfo.refill := task_s1.bits.refillTask || task_s1.bits.amoInstall
+
   /* Stage 2 */
   task_s2.valid := RegNext(task_s1.valid, false.B)
   task_s2.bits := RegEnable(task_s1.bits, task_s1.valid)
