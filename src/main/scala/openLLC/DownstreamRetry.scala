@@ -81,4 +81,20 @@ class DownstreamRetry(implicit p: Parameters) extends LLCModule with HasCHIOpcod
     credits(replay.io.out.bits).valid := false.B
     requests(replay.io.chosen).valid := false.B
   }
+
+  val incoming = io.up.tx.req
+  val selected = Module(new Queue(new CHIREQ, 1, pipe = true, flow = true))
+  val outgoing = selected.io.enq
+  io.down.tx.req <> selected.io.deq
+  val room = !incoming.bits.allowRetry || available.asUInt.orR
+  replay.io.out.ready := outgoing.ready
+  incoming.ready := outgoing.ready && room && !replay.io.out.valid
+  outgoing.valid := replay.io.out.valid || (incoming.valid && room)
+  outgoing.bits := Mux(replay.io.out.valid, requests(replay.io.chosen).request, incoming.bits)
+  when(incoming.fire && incoming.bits.allowRetry) {
+    val entry = requests(PriorityEncoder(available))
+    entry.valid := true.B
+    entry.waiting := false.B
+    entry.request := incoming.bits
+  }
 }
