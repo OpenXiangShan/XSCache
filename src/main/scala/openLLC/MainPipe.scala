@@ -481,13 +481,15 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /**  Read/Write request to MemUnit **/
   val mem_task_s4 = WireInit(req_s4)
-  mem_task_s4.tag := Mux(refill_task_s4, selfDirResp_s4.tag, req_s4.tag)
-  mem_task_s4.set := Mux(refill_task_s4, selfDirResp_s4.set, req_s4.set)
+  val writesLine = refill_task_s4 || install_s4
+  mem_task_s4.tag := Mux(writesLine, selfDirResp_s4.tag, req_s4.tag)
+  mem_task_s4.set := Mux(writesLine, selfDirResp_s4.set, req_s4.set)
   mem_task_s4.txnID := req_s4.reqID
   mem_task_s4.homeNID := req_s4.tgtID
-  mem_task_s4.chiOpcode := Mux(refill_task_s4 || cleanReq_s4 || writeCleanFull_s4, WriteNoSnpFull, ReadNoSnp)
+  mem_task_s4.chiOpcode := Mux(writesLine || cleanReq_s4 || writeCleanFull_s4, WriteNoSnpFull, ReadNoSnp)
   mem_task_s4.size := log2Ceil(64).U
   mem_task_s4.allowRetry := true.B
+  mem_task_s4.pCrdType := 0.U
   mem_task_s4.order := OrderEncodings.None // TODO: order requirement?
   mem_task_s4.memAttr := MemAttr()
   mem_task_s4.snpAttr := false.B
@@ -507,6 +509,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /** DS read/write **/
   val dataUnready_s4 = (readNotSharedDirty_s4 || readUnique_s4 || lookup_s4) && self_hit_s4
+  val cleanSelfDirty_s4 = writesLine && !self_hit_s4 && self_meta_s4.valid && selfDirty_s4 ||
     cleanReq_s4 && self_hit_s4 && selfDirty_s4
 
   io.toDS_s4.read.valid := task_s4.valid && (dataUnready_s4 || cleanSelfDirty_s4)
