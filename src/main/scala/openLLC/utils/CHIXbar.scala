@@ -92,7 +92,7 @@ class RNXbar(implicit p: Parameters) extends LLCModule {
     io.in(j).rx.snp.bits      := rxsnpArbs(j).io.out.bits
 
     rxrspArbs(j).io.in.zip(io.out.map(_.rx.rsp)).foreach { case (in, e) =>
-      in.valid := e.valid && e.bits.srcID === j.U
+      in.valid := e.valid && e.bits.tgtID === j.U
       in.bits  := e.bits
     }
     rxrspArbs(j).io.out.ready := io.in(j).rx.rsp.ready
@@ -100,7 +100,7 @@ class RNXbar(implicit p: Parameters) extends LLCModule {
     io.in(j).rx.rsp.bits      := rxrspArbs(j).io.out.bits
 
     rxdatArbs(j).io.in.zip(io.out.map(_.rx.dat)).foreach { case (in, e) =>
-      in.valid := e.valid && e.bits.srcID === j.U
+      in.valid := e.valid && e.bits.tgtID === j.U
       in.bits  := e.bits
     }
     rxdatArbs(j).io.out.ready := io.in(j).rx.dat.ready
