@@ -98,5 +98,12 @@ trait AtomicExecute { this: ResponseUnit =>
         checked.task.way := check.bits.way
       }
     }
+    Seq(io.feedback.installed, io.feedback.evicted).foreach { done =>
+      val entry = installing(done.bits, done.valid)
+      when(done.valid) {
+        assert(entry.task.wayValid)
+        entry.atomic.phase := AtomicPhase.complete
+      }
+    }
   }
 }
