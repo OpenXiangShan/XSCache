@@ -114,6 +114,11 @@ class MMIODiverger(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   io.out.uncache.tx.req.bits.order := OrderEncodings.None
   io.out.uncache.tx.dat.valid := mmioDatArb.io.out.valid
   io.out.uncache.tx.dat.bits := mmioDatArb.io.out.bits
+  if (cacheParams.enableAtomic) {
+    io.out.uncache.tx.req.bits.tgtID := slaveNodeID
+    io.out.uncache.tx.dat.bits.tgtID := slaveNodeID
+    io.out.uncache.tx.dat.bits.txnID := mmioDatArb.io.out.bits.txnID(TXNID_WIDTH - 2, 0)
+  }
 
   io.out.uncache.rx.rsp.ready := Cat(io.in.zipWithIndex.map { case (in, i) =>
     in.rx.rsp.ready && io.out.uncache.rx.rsp.bits.tgtID === i.U &&
