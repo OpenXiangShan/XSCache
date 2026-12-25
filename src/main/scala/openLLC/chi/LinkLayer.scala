@@ -131,11 +131,11 @@ class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes
   val io = IO(new Bundle() {
     val in = Flipped(new DecoupledNoSnpPortIO())
     val out = new NoSnpPortIO()
+    val mmioData = Input(Bool())
     val nodeID = Input(UInt(NODEID_WIDTH.W))
   })
 
   def reqFromMMIO(req: CHIREQ): Bool = req.txnID(TXNID_WIDTH - 1)
-  def datFromMMIO(dat: CHIDAT): Bool = dat.opcode === NonCopyBackWrData
 
   val txState = RegInit(LinkStates.STOP)
   val rxState = RegInit(LinkStates.STOP)
@@ -154,7 +154,7 @@ class SNLinkMonitor(implicit p: Parameters) extends LLCModule with HasCHIOpcodes
   val rxDeact = rxrspDeact && rxdatDeact
   Decoupled2LCredit(setSrcID(io.in.tx.req, Mux(reqFromMMIO(io.in.tx.req.bits), io.in.tx.req.bits.srcID, io.nodeID)),
     io.out.tx.req, LinkState(txState), Some("txreq"))
-  Decoupled2LCredit(setSrcID(io.in.tx.dat, Mux(datFromMMIO(io.in.tx.dat.bits), io.in.tx.dat.bits.srcID, io.nodeID)),
+  Decoupled2LCredit(setSrcID(io.in.tx.dat, Mux(io.mmioData, io.in.tx.dat.bits.srcID, io.nodeID)),
     io.out.tx.dat, LinkState(txState), Some("txdat"))
   LCredit2Decoupled(io.out.rx.rsp, io.in.rx.rsp, LinkState(rxState), rxrspDeact, Some("rxrsp"), maxLCreditNum)
   LCredit2Decoupled(io.out.rx.dat, io.in.rx.dat, LinkState(rxState), rxdatDeact, Some("rxdat"), maxLCreditNum)
