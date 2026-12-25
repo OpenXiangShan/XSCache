@@ -163,6 +163,13 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
       (candidate.wayValid || (roomForWrite && eligibleWays(candidate.set).orR))
   }
 
+  val select = Module(new RRArbiter(new Task, 3))
+  select.io.in(0) <> io.busTask_s1
+  select.io.in(1) <> io.refillTask_s1
+  select.io.in(2) <> io.installTask_s1
+  select.io.out.ready := io.dirRead_s1.ready
+  task_s1.valid := select.io.out.fire
+  task_s1.bits := select.io.out.bits
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
