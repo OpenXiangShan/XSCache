@@ -58,5 +58,28 @@ trait AtomicCollect { this: ResponseUnit =>
     val rspAccepted = ack && rsp.srcID < numRNs.U && (pending & fromRsp).orR &&
       !Mux1H(fromRsp, state.received).orR && rsp.tgtID === task.homeNID
 
+    when(snoop) {
+      assert(dataAccepted, "Unexpected atomic snoop beat")
+      assert(!passDirty || !dirtyConflict, "Multiple dirty snoop owners")
+      assert(dat.resp(1, 0) === 0.U && Mux(dat.opcode === SnpRespDataPtl, passDirty, dat.be.andR))
+    }
+    when(ack) {
+      assert(rspAccepted && rsp.resp === 0.U, "Unexpected atomic SnpResp")
+      assert(!snoop || dat.srcID =/= rsp.srcID, "Duplicate snoop completion")
+    }
+    when(dataAccepted) {
+      state.received(OHToUInt(fromData)) := received
+      when(passDirty) {
+        state.dirtySource := fromData
+        task.amoDirty := true.B
+      }.elsewhen(useClean) {
+        state.baseSource := fromData
+      }
+    }
+    when(dataAccepted || rspAccepted) {
+      val doneData = Mux(dataAccepted && received.andR, fromData, 0.U)
+      val doneRsp = Mux(rspAccepted, fromRsp, 0.U)
+      task.snpVec := VecInit((pending & ~(doneData | doneRsp)).asBools)
+    }
   }
 }
