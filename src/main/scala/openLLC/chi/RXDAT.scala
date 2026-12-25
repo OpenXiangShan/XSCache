@@ -40,6 +40,11 @@ class RXDAT (implicit p: Parameters) extends LLCModule {
     rsp.srcID := r.srcID
     rsp.data.data := r.data
     rsp.dataID := r.dataID
+    rsp.ccID := r.ccID
+    rsp.be := r.be
+    rsp.tgtID := r.tgtID
+    rsp.respErr := r.respErr
+    rsp.pCrdType := 0.U
     rsp
   }
   io.out.bits := fromCHIRSPtoRespWithData(io.in.bits)
