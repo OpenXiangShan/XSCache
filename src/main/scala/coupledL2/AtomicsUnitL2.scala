@@ -18,7 +18,16 @@ class AtomicsUnitL2 extends Module {
   val mask = FillInterleaved(8, AtomicBytes.mask(io.size))
   val left = io.oldValue(63, 0) & mask(63, 0)
   val right = io.operands.data(63, 0) & mask(63, 0)
+  val signed = io.kind === L2Atomic.min || io.kind === L2Atomic.max
+  val sign = Mux(signed, mask(63, 0) ^ (mask(63, 0) >> 1), 0.U)
+  val less = (left ^ sign) < (right ^ sign)
+  val minimum = Mux(less, left, right)
+  val maximum = Mux(less, right, left)
   val value = MuxLookup(io.kind, right)(Seq(
+    L2Atomic.min  -> minimum,
+    L2Atomic.minu -> minimum,
+    L2Atomic.max  -> maximum,
+    L2Atomic.maxu -> maximum,
     L2Atomic.add -> (left + right),
     L2Atomic.and -> (left & right),
     L2Atomic.or  -> (left | right),
