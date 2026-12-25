@@ -515,10 +515,13 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   io.toDS_s4.read.valid := task_s4.valid && (dataUnready_s4 || cleanSelfDirty_s4)
   io.toDS_s4.read.bits.way := selfDirResp_s4.way
   io.toDS_s4.read.bits.set := selfDirResp_s4.set
-  io.toDS_s4.write.valid := task_s4.valid && refill_task_s4
+  io.toDS_s4.write.valid := task_s4.valid && writesLine
   io.toDS_s4.write.bits.way := selfDirResp_s4.way
   io.toDS_s4.write.bits.set := selfDirResp_s4.set
-  io.toDS_s4.wdata := refillData_s4
+  io.toDS_s4.wdata := Mux(install_s4, io.installData_s4, refillData_s4)
+
+  io.feedback.installed.valid := task_s4.valid && install_s4 && !cleanSelfDirty_s4
+  io.feedback.installed.bits := req_s4.owner
 
   val req_drop_s4 = !dataUnready_s4 && !cleanSelfDirty_s4
 
