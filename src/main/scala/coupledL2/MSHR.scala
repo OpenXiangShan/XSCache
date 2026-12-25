@@ -1193,7 +1193,15 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     state.s_rprobe := true.B
   }
   when (io.tasks.mainpipe.ready) {
-    when (mp_grant_valid) {
+    when (mp_atomic_valid) {
+      when (mpAtomic.atomic.isInternal) {
+        internalInFlight := true.B
+      }.elsewhen (mpAtomic.atomic.isSend) {
+        dataQueued := true.B
+      }.otherwise {
+        state.s_refill := true.B
+      }
+    }.elsewhen (mp_grant_valid) {
       state.s_refill := true.B
       state.s_retry := true.B
       when (mp_grant.opcode === CBOAck) {
@@ -1471,9 +1479,10 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     state.s_dct.getOrElse(true.B) &&
     state.s_cmoresp &&
     state.s_cmometaw
-  val no_wait = state.w_rprobeacklast && state.w_pprobeacklast && state.w_grantlast && state.w_grant &&
+  val responseDone = Mux(remoteAtomic, dbidValid && compSeen, state.w_grantlast && state.w_grant)
+  val no_wait = state.w_rprobeacklast && state.w_pprobeacklast && responseDone &&
     state.w_releaseack && state.w_replResp
-  val will_free = no_schedule && no_wait
+  val will_free = no_schedule && no_wait && !replyPending
   when (will_free && req_valid) {
     req_valid := false.B
     timer := 0.U
@@ -1490,7 +1499,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.status.bits.needsRepl := releaseNotSent
   // wait for resps, high as valid
   io.status.bits.w_c_resp := !state.w_rprobeacklast || !state.w_pprobeacklast
-  io.status.bits.w_d_resp := !state.w_grantlast || !state.w_grant || !state.w_releaseack
+  io.status.bits.w_d_resp := !responseDone || !state.w_releaseack
   io.status.bits.will_free := will_free
   io.status.bits.is_miss := !dirResult.hit
   io.status.bits.is_prefetch := req_prefetch
