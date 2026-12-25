@@ -1070,8 +1070,32 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_cmometaw
   }
 
+  val mpAtomic = WireInit(0.U.asTypeOf(new TaskBundle))
+  mpAtomic.mshrTask := true.B
+  mpAtomic.mshrId := io.id
+  mpAtomic.channel := req.channel
+  mpAtomic.sourceId := req.sourceId
+  mpAtomic.tag := req.tag
+  mpAtomic.set := req.set
+  mpAtomic.off := req.off
+  mpAtomic.size := req.size
+  mpAtomic.way := dirResult.way
+  mpAtomic.atomic.kind := req.atomic.kind
+  mpAtomic.atomic.action := Mux(cleanup, AtomicAction.invalidate,
+    Mux(readLocal, AtomicAction.read, AtomicAction.commit))
+  mpAtomic.opcode := Mux((mpAtomic.atomic.isCommit || returnRemote) && req.atomic.isAmo, AccessAckData, AccessAck)
+  mpAtomic.useProbeData := localUpdate
+  mpAtomic.meta := meta
+  mpAtomic.meta.clients := 0.U
+  mpAtomic.metaWen := cleanup
+  when (cleanup) {
+    assert(!mp_atomic_valid || meta.state === BRANCH && !meta.dirty)
+    mpAtomic.meta := MetaEntry()
+  }
+
   io.tasks.mainpipe.bits := ParallelPriorityMux(
     Seq(
+      mp_atomic_valid        -> mpAtomic,
       mp_grant_valid         -> mp_grant,
       mp_release_valid       -> mp_release,
       mp_cbwrdata_valid      -> mp_cbwrdata,
