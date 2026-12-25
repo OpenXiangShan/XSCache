@@ -48,3 +48,21 @@ object AtomicArithmetic {
     convert(result)
   }
 }
+
+class AtomicALU(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
+  val io = IO(new Bundle {
+    val in = Flipped(Decoupled(new AtomicInput))
+    val out = Decoupled(new AtomicResult)
+  })
+
+  val req = io.in.bits
+  val result = Reg(new AtomicResult)
+  val valid = RegInit(false.B)
+  io.in.ready := !valid || io.out.ready
+  io.out.valid := valid
+  io.out.bits := result
+
+  when(io.in.ready) {
+    valid := io.in.valid
+  }
+}
