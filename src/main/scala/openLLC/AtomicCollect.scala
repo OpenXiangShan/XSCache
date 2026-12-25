@@ -131,5 +131,8 @@ trait AtomicCollect { this: ResponseUnit =>
       state.validMask := (state.validMask & ~written.asUInt) | reliable.asUInt
       state.dirtyMask := state.dirtyMask | dirty.asUInt
     }
+    when((dataAccepted && (dat.corrupt || (passDirty && dirtyConflict))) || (rspAccepted && rsp.respErr(1))) {
+      state.lineError := true.B
+    }
   }
 }
