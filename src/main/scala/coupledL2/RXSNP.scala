@@ -32,6 +32,8 @@ class RXSNP(
   val io = IO(new Bundle() {
     val rxsnp = Flipped(DecoupledIO(new CHISNP()))
     val task = DecoupledIO(new TaskBundle())
+    val reservation = Flipped(Valid(UInt((tagBits + setBits).W)))
+    val reserve = Input(Bool())
     val msInfo = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo())))
   })
 
@@ -110,7 +112,28 @@ class RXSNP(
 
   task := fromSnpToTaskBundle(rxsnp.bits)
 
-  val stall = reqBlockSnp || replaceBlockSnp || cmoBlockSnp // addrConflict || replaceConflict
+  val lrBlockSnp = if (cacheParams.enableExclusive && cacheParams.lrSnoopCycles > 0) {
+    val remaining = RegInit(0.U(log2Ceil(cacheParams.lrSnoopCycles + 1).W))
+    val heldHead = RegInit(false.B)
+    val hold = rxsnp.valid && io.reservation.valid && remaining.orR &&
+      io.reservation.bits === Cat(task.tag, task.set)
+    when (rxsnp.fire) {
+      heldHead := false.B
+    }.elsewhen (hold) {
+      heldHead := true.B
+    }
+    when (io.reserve && !heldHead && !hold) {
+      remaining := cacheParams.lrSnoopCycles.U
+    }.elsewhen (!io.reservation.valid) {
+      remaining := 0.U
+    }.elsewhen (remaining.orR) {
+      remaining := remaining - 1.U
+    }
+    hold
+  } else {
+    false.B
+  }
+  val stall = reqBlockSnp || replaceBlockSnp || cmoBlockSnp || lrBlockSnp
   io.task.valid := rxsnp.valid && !stall
   io.task.bits := task
   rxsnp.ready := io.task.ready && !stall
