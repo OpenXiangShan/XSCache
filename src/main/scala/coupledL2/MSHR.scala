@@ -101,6 +101,14 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   when (req_valid && req.atomic.isSC && !rsMatch) {
     scKilled := true.B
   }
+  val replyPending = RegInit(false.B)
+  when (io.alloc.valid) {
+    replyPending := allocOp.valid
+  }
+  when (io.atomic.reply.valid && io.atomic.reply.bits === io.id) {
+    assert(req_valid && replyPending)
+    replyPending := false.B
+  }
   val req_released_chiOpcode = RegInit(0.U.asTypeOf(UInt(OPCODE_WIDTH.W)))
   val req_released_likelyShared = RegInit(false.B)
 
