@@ -110,7 +110,7 @@ case class L2Params(
     // Disable hints if any upstream data sink can apply backpressure.
     enableL1Hint: Boolean = true,
     // Probe the Directory on any upstream REQ entering an empty REQ SKID.
-    enableSpeculativeDirRead: Boolean = false,
+    enableSpeculativeDirRead: Boolean = true,
 ) {
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
       "Speculative Directory reads require a REQ SKID and early Directory admission")

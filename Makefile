@@ -105,10 +105,11 @@ $(error Oceanus L2 supports only drrip)
 endif
 endif
 ifneq ($(origin L2_EARLY_DIR_READ),command line)
-override L2_EARLY_DIR_READ := 1 # Default on; pass L2_EARLY_DIR_READ=0 to disable
+override L2_EARLY_DIR_READ := 1
 endif
+# Disable speculative reads as well when disabling early Directory admission.
 ifneq ($(origin L2_SPECULATIVE_DIR_READ),command line)
-override L2_SPECULATIVE_DIR_READ := 0
+override L2_SPECULATIVE_DIR_READ := $(L2_EARLY_DIR_READ)
 endif
 ifneq ($(origin L2_EARLY_DS_READ),command line)
 override L2_EARLY_DS_READ := 1 # Default on; pass L2_EARLY_DS_READ=0 to disable
