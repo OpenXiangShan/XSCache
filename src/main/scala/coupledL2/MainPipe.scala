@@ -501,6 +501,22 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Interact with DS ======== */
   val data_s3 = Mux(io.releaseBufResp_s3.valid, io.releaseBufResp_s3.bits.data, io.refillBufResp_s3.bits.data)
+  val compute = task_s3.valid && req_s3.atomic.isRead
+  val (computed, comparePassed) = if (cacheParams.enableAtomicOffload) {
+    val atomics = Module(new AtomicsUnitL2)
+    atomics.io.kind := req_s3.atomic.kind
+    atomics.io.size := req_s3.size
+    atomics.io.old := AtomicBytes.extract(data_s3, req_s3.off, req_s3.size)
+    atomics.io.operands := io.operands
+    assert(!(compute && io.remoteValue.valid))
+    val value = RegEnable(Mux(compute, atomics.io.result, io.remoteValue.bits), compute || io.remoteValue.valid)
+    (value, RegEnable(atomics.io.write, compute))
+  } else {
+    (0.U(128.W), false.B)
+  }
+  when (compute) {
+    assert(io.releaseBufResp_s3.valid && req_s3.atomic.isAmo)
+  }
   val c_releaseData_s3 = io.bufResp.data.asUInt
   val hasData_s3_tl = source_req_s3.opcode(0) // whether to respond data to TileLink-side
   val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
