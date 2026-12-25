@@ -143,7 +143,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   //
   val slices = Seq.tabulate(config.sliceNum) { i =>
     withReset(managedReset) {
-      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId, t1NIDs))
+      Module(new L2TSHRCtrl(config.sliceNum, i, config.slices(i), config.nodeId))
     }
   }
 
