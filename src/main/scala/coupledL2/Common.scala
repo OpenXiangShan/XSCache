@@ -251,6 +251,9 @@ class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
   // MSHR needs to send ReleaseTask but has not in mainpipe s3, RefillTask in MP need to block
   // PS: ReleaseTask is also responsible for writing refillData to DS when A miss
   val blockRefill = Bool()
+  val holdWay = Bool()
+  val atomicBlockSnp = Bool()
+  val remoteAtomic = Bool()
 
   val meta = new MetaEntry
   val metaTag = UInt(tagBits.W)
