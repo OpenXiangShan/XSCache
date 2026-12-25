@@ -82,8 +82,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
     val tshr_tag_write_en = Output(Bool())
     val tshr_meta_write_en = Output(new L2Directory.MetaWriteMask)
-    // A local REQ metadata write blocks hit-lock release. Active snoops block it separately.
-    val release_meta_when_quiet = Output(Bool())
     val tshr_meta_write_meta = Output(new L2Directory.Meta)
     val tshr_meta_modified = Input(Bool())
     val tshr_tag_modified = Input(Bool())
@@ -1610,9 +1608,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.tshr_meta_write_en.prefetch := tshr_meta_wr_prefetch
   io.tshr_meta_write_meta.prefetch := Mux(p_prefill_any, prefill_meta_next.prefetch, false.B)
 
-  // Use the actual write mask so new metadata writers are covered automatically.
-  // During prefill only the replacement handoff writes the local metadata.
-  io.release_meta_when_quiet := io.tshr_meta_write_en.any
   // ----------------------------------------------------------------
 
   // -- Interactions with TSHR local data and Data Storage Read

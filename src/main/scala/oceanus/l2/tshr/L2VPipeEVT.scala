@@ -39,10 +39,6 @@ class L2VPipeEVT(
     val peer_meta_write_state = Input(Bool())
 
     val tshr_meta_write_en = Output(new L2Directory.MetaWriteMask)
-    // These write intents qualify REQ replacement lock release only.
-    // The separate release port below supplies the way for policy updates.
-    val repl_lock_meta_write_fixed = Output(Bool())
-    val repl_lock_meta_write_on_grant = Output(Bool())
     val tshr_meta_write_meta = Output(new L2Directory.Meta)
 
     val EVT_active = Output(Bool())
@@ -82,7 +78,7 @@ class L2VPipeEVT(
   val seenData2 = RegInit(false.B)
   val dirHit = RegInit(false.B)
   val inflightEvict = RegInit(false.B)
-  val commitPending = RegInit(false.B) // WriteBackFull meta commit deferred past a peer meta.state write
+  val w_wb_meta = RegInit(false.B) // Validated WriteBackFull awaiting its metadata write
 
   io.EVT_active := inflightEvict
   io.EVT_data_pending := pIsWbFull && (state === sValidateWay || state === sSendCompDBIDResp || state === sWaitData)
@@ -138,11 +134,12 @@ class L2VPipeEVT(
   // arrival / snoop commit); the EVT commit is upstream-tolerant and yields.
   val commitStall = io.peer_meta_write_state
 
-  val wbCommitFire = state === sSendCompDBIDResp && io.UpTXRSP.fire
-  // WriteBackFull meta commit point: the CompDBIDResp handshake — the
-  // writeback's acceptance point — or the first peer-free cycle after it when a
-  // peer meta.state write owned the handshake cycle.
-  val wbCommitNow = pIsWbFull && (wbCommitFire || commitPending) && !commitStall
+  // Once accepted and validated, WriteBackFull owes exactly one dirty/client
+  // update. Use the next free metadata slot even if the DBID response stalls.
+  // The updated dirty bit does not imply data availability: EVT_data_pending
+  // protects the buffer until both copyback beats have arrived.
+  val wbMetaWrite = w_wb_meta && !commitStall
+  val dbidFire = state === sSendCompDBIDResp && io.UpTXRSP.fire
 
   when (evtAccept) {
     pIsWbFull := isWbFull
@@ -155,7 +152,7 @@ class L2VPipeEVT(
     dataArmed := false.B
     seenData0 := false.B
     seenData2 := false.B
-    commitPending := false.B
+    w_wb_meta := isWbFull && io.dir_read_done
     inflightEvict := true.B
     state := Mux(
       isWbFull,
@@ -172,27 +169,27 @@ class L2VPipeEVT(
     assert(dirResult.way === pWay, "EVT: WriteBackFull validation way mismatch")
     dirHit := dirResult.hit
     pEntState := dirResult.state
+    w_wb_meta := true.B
     state := sSendCompDBIDResp
   }
 
-  when (wbCommitFire) {
+  when (wbMetaWrite) {
+    w_wb_meta := false.B
+  }
+
+  // Only the DBID handshake permits the upstream to start sending data.
+  when (dbidFire) {
     dataArmed := true.B
     state := sWaitData
-    commitPending := commitStall
   }
 
   when (state === sWaitData && evtDataReady) {
     state := sWaitCommit
   }
 
-  // Deferred commit lands on the first peer-free cycle after the handshake.
-  when (commitPending && !commitStall) {
-    commitPending := false.B
-  }
-
   when (state === sWaitCommit) {
     when (pIsWbFull) {
-      when (!commitPending) {
+      when (!w_wb_meta) {
         state := sIdle
         dataArmed := false.B
         inflightEvict := false.B
@@ -232,55 +229,35 @@ class L2VPipeEVT(
 
   val metaMask = Wire(new L2Directory.MetaWriteMask)
   metaMask.state := false.B
-  metaMask.dirty := false.B
   metaMask.alias := false.B
   metaMask.clients.foreach(_ := false.B)
   metaMask.prefetch := evtRelease
   newMeta.prefetch := false.B
-  // Commit points: WriteBackFull at the CompDBIDResp handshake (wbCommitNow);
-  // clean Evict at sWaitCommit as before. A WriteBackFull directory miss still
-  // drives the mask (the assertion below forbids that case).
-  when ((wbCommitNow || (state === sWaitCommit && !pIsWbFull && !commitStall)) &&
-    (pIsWbFull || dirHit)) {
-    metaMask.clients(0) := true.B
-    when (pIsWbFull) {
-      metaMask.dirty := true.B
-    }
-  }
 
-  // Prefetch clearing, deferred WriteBackFull commit and clean Evict client
-  // removal do not depend on the current UpTXRSP grant. A peer that stalls
-  // the EVT commit already writes metadata, so it also blocks lock release.
-  // Include future EVT metadata writes here if they do not need a grant.
-  io.repl_lock_meta_write_fixed := evtRelease || (pIsWbFull && commitPending) ||
-    (!pIsWbFull && state === sWaitCommit && dirHit)
+  val cleanEvictWrite = state === sWaitCommit && !pIsWbFull && dirHit && !commitStall
+  metaMask.clients(0) := wbMetaWrite || cleanEvictWrite
+  metaMask.dirty := wbMetaWrite
 
-  // WriteBackFull sets dirty and clears the client bit on the CompDBIDResp
-  // handshake unless a peer defers the commit. L2TSHR checks EVT selection
-  // and the Directory proxy checks UpTXRSP readiness before blocking release.
-  // Include future EVT metadata writes triggered by this handshake here.
-  io.repl_lock_meta_write_on_grant := pIsWbFull && state === sSendCompDBIDResp
-
-  assert(metaMask.asUInt.orR === (evtRelease || (!commitStall &&
-    (io.repl_lock_meta_write_fixed || (io.repl_lock_meta_write_on_grant && io.UpTXRSP.ready)))))
   io.tshr_meta_write_en := metaMask
   io.tshr_meta_write_meta := newMeta
 
   assert(!(isBeat0 && seenData0), "EVT: duplicated CopyBackWrData DataID 0")
   assert(!(isBeat2 && seenData2), "EVT: duplicated CopyBackWrData DataID 2")
   assert(!(state === sWaitData && !dataArmed), "EVT: data arrived before CompDBIDResp armed reception")
-  assert(!(wbCommitNow && pEntState === L2Directory.MetaState.S),
+  assert(!w_wb_meta || (pIsWbFull && inflightEvict && state =/= sValidateWay),
+    "EVT: pending metadata write without a validated WriteBackFull")
+  assert(!(wbMetaWrite && pEntState === L2Directory.MetaState.S),
     "EVT: WriteBackFull must not originate from shared-clean directory state")
   // A WriteBackFull must always hit a tracked line in this inclusive L2: on a miss the
   // copyback data would be absorbed into a dead Data Storage entry while the meta write
   // would clobber whatever line occupies 'dirResult.way' (hardcoded to 0 on a miss).
-  assert(!(wbCommitNow && !dirHit),
+  assert(!(wbMetaWrite && !dirHit),
     "EVT: WriteBackFull missed the directory - L1 copyback data would be silently dropped (inclusion broken)")
 
   // Starvation tripwire: peer meta.state writes are single-cycle pulses, so the
   // commit stall must be short; an unbounded stall here is a new livelock.
   val stallCycles = RegInit(0.U(8.W))
-  when (((state === sWaitCommit && !pIsWbFull) || commitPending) && commitStall) {
+  when (((state === sWaitCommit && !pIsWbFull) || w_wb_meta) && commitStall) {
     stallCycles := stallCycles + 1.U
   } .otherwise {
     stallCycles := 0.U
