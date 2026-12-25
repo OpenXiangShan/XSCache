@@ -80,6 +80,8 @@ Usage: Top_L2Top [<--option> <values>]
                                 external SAM supports 1 to 4 slices
       --tshr <tshr_num>         specify the number of TSHRs (mshrSize), 32 by
                                 default; must be >= 4, power of two recommended
+      --exchange-e1             select two PA[6] DCache channels (default for 4 slices)
+      --no-exchange-e1          use the original single DCache channel
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
       --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
@@ -106,9 +108,12 @@ Usage: Top_L2Top [<--option> <values>]
     System.exit(0)
   }
 
-  // --perf is a bare flag; drop it before the sliding two-arg option parse
+  // These are bare flags; drop them before the sliding two-arg option parse.
   val genPerf = args.contains("--perf")
-  val optArgs = if (genPerf) args.filterNot(_ == "--perf") else args
+  val forceExchange = args.contains("--exchange-e1")
+  val disableExchange = args.contains("--no-exchange-e1")
+  require(!(forceExchange && disableExchange), "Conflicting Exchange E1 options")
+  val optArgs = args.filterNot(Set("--perf", "--exchange-e1", "--no-exchange-e1"))
 
   var varArgs = ArrayBuffer(optArgs.toIndexedSeq:_*)
   var varArgsDropped = 0
@@ -171,11 +176,20 @@ Usage: Top_L2Top [<--option> <values>]
 
   require(numSlices >= 1 && numSlices <= 4, s"Unsupported slice count $numSlices under eSAM")
   require(numTshr >= 4, s"TSHR count $numTshr too small (reservation table needs >= 4)")
+  require(!forceExchange || numSlices == 4, "Exchange E1 requires four L2 slices")
+
+  val upstream = if (numSlices == 4 && !disableExchange) {
+    new L2UpstreamTable(
+      Seq(0, 1).map(i => L2UpstreamTableEntry(L2UpstreamPortType.Type1, i)) ++
+        L2UpstreamTable.defaults.type4
+    )
+  } else L2UpstreamTable.defaults
 
   val l2cfg = new L2Configuration(
     nodeId = 0,
     eSAM = true,
-    slices = 0 until numSlices
+    slices = 0 until numSlices,
+    upstream = upstream
   )
 
   // Kunminghu V2 DefaultConfig alignment, see the class comment above

@@ -32,7 +32,7 @@ class L2TSHRConsts(sliceNum: Int)(implicit p: Parameters) extends L2SliceConsts(
   val tshrId = UInt(mshrIndexWidth.W)
 }
 
-class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) extends Module 
+class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params
     with HasCCHIParameters {
 
@@ -43,6 +43,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     val snp_reset = Input(Reset())
     val evt_reset = Input(Reset())
 
+    val allocationSetBit = Option.when(affinity)(Input(Bool()))
     val replacement = new L2ReplacementPort(L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width))
     val toDir = Output(new L2Directory.PathToDirectory)
     val fromDir = Input(new L2Directory.PathFromDirectory)
@@ -149,6 +150,17 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   io.toAlloc.paddr := tshr_paddr
 
+  // Only the arrays see the exchanged set. Coherence and protocol paths
+  // retain the original PA for this TSHR lifetime.
+  val arrayAddress = if (affinity) {
+    val setLow = RegEnable(io.allocationSetBit.get, tshr_alloc)
+    when (tshr_alloc) {
+      assert(io.allocationSetBit.get === VecInit((6 until 48 by 2).map(i => io.fromAlloc.paddr(i))).asUInt.xorR)
+      assert(io.fromAlloc.paddr(6) === io.consts.sliceIdx(0))
+    }
+    Cat(tshr_paddr(47, 7), setLow, tshr_paddr(5, 0))
+  } else tshr_paddr
+
   val tshr_inactive_rbe = Wire(Bool())
   val tshr_inactive_vpipe = Wire(Bool())
   val tshr_inactive = tshr_inactive_rbe && tshr_inactive_vpipe
@@ -187,6 +199,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   // meta
   val dirResult = Reg(new L2Directory.MetaReadResult)
   io.replacement.req <> vPipeREQ.io.replacement
+  if (affinity) io.replacement.req.rd.bits.paddr := arrayAddress
 
   /* NOTICE: For current design, any partial write to meta would never assert 'meta_valid'.
              Any later read request on full meta line would result in a Directory Read if no any read done yet.
@@ -708,12 +721,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
 
   io.UpTXSNP <> snoopAgent.io.txSnp
 
-  // Same FastArbiter and ordering as fastArb. Expose the local choice so
-  // release eligibility can be prepared before slice-wide response ready.
-  val UpTXRSP_arb = Module(new FastArbiter(chiselTypeOf(io.UpTXRSP.bits), 2))
-  UpTXRSP_arb.io.in(0) <> vPipeEVT.io.UpTXRSP
-  UpTXRSP_arb.io.in(1) <> vPipeREQ.io.UpTXRSP
-  io.UpTXRSP <> UpTXRSP_arb.io.out
+  fastArb(Seq(vPipeEVT.io.UpTXRSP, vPipeREQ.io.UpTXRSP), io.UpTXRSP, Some("UpTXRSP"))
 
   io.UpTXDAT_prepare.foreach(_ := vPipeREQ.io.UpTXDAT_prepare && !txdat_protect)
   io.UpTXDAT_launch.foreach(_ := false.B)
@@ -750,7 +758,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.fromDir := io.fromDir
 
   proxyDir.io.tshr_valid := tshr_valid
-  proxyDir.io.tshr_paddr := tshr_paddr
+  proxyDir.io.tshr_paddr := arrayAddress
 
   proxyDir.io.tshr_alloc := tshr_alloc
   proxyDir.io.tshr_reuse := tshr_reuse
@@ -766,24 +774,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDir.io.meta := meta
   proxyDir.io.meta_way := meta.way
   proxyDir.io.meta_modify := meta_modify
-  // Split early write intent by whether the write depends on UpTXRSP grant.
-  // REQ intent and fixed EVT/SNP writes block release without waiting for the
-  // response arbiter; only EVT's grant-dependent intent uses the chosen port
-  // and response readiness. A new transaction must use the matching intent
-  // class, or lock release can precede its metadata update.
-  val fixed_change = !meta_drop && ((local_peer_writes &&
-    (vPipeEVT.io.repl_lock_meta_write_fixed || meta_write_SNP_mask.asUInt.orR)) || vPipeREQ.io.release_meta_when_quiet)
-  val response_change = !meta_drop && local_peer_writes &&
-    vPipeEVT.io.repl_lock_meta_write_on_grant && UpTXRSP_arb.io.chosenOH(0)
-  proxyDir.io.release_meta_fixed := fixed_change
-  proxyDir.io.release_meta_on_ready := response_change
-  proxyDir.io.response_ready := io.UpTXRSP.ready
   when (!snoopAgent.io.snoop_active) {
     assert(!meta_write_SA_mask.asUInt.orR)
-    assert(vPipeREQ.io.release_meta_when_quiet === (local_req_writes && meta_write_REQ_mask.asUInt.orR))
   }
-  assert((snoopAgent.io.snoop_active || meta_modify) ===
-    (snoopAgent.io.snoop_active || fixed_change || (response_change && io.UpTXRSP.ready)))
   proxyDir.io.meta_modified := meta_modified
   proxyDir.io.tag_modify := tag_modify
   proxyDir.io.tag_modified := tag_modified
@@ -824,7 +817,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     repl_hit_update_pending := true.B
     repl_hit_update_payload := 0.U.asTypeOf(repl_hit_update_payload)
     repl_hit_update_payload.DirRd := true.B
-    repl_hit_update_payload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    repl_hit_update_payload.set := arrayAddress(offsetBits + setBits - 1, offsetBits)
     repl_hit_update_payload.wayOH := UIntToOH(io.fromDir.META.way, paramL2.ways)
   }
   repl_hit_update.valid := repl_hit_update_pending
@@ -850,7 +843,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
     repl_release_update_pending := true.B
     repl_release_update_payload := 0.U.asTypeOf(repl_release_update_payload)
     repl_release_update_payload.DirRel := true.B
-    repl_release_update_payload.set := tshr_paddr(offsetBits + setBits - 1, offsetBits)
+    repl_release_update_payload.set := arrayAddress(offsetBits + setBits - 1, offsetBits)
     repl_release_update_payload.wayOH := UIntToOH(evtRelease.bits, paramL2.ways)
     repl_release_update_payload.localValid := meta_valid || meta_modified.prefetch
     repl_release_update_payload.prefetch := meta.prefetch
@@ -889,7 +882,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int)(implicit val p: Parameters) ext
   proxyDS.io.fromDS := io.fromDS
 
   proxyDS.io.tshr_valid := tshr_valid
-  proxyDS.io.tshr_paddr := tshr_paddr
+  proxyDS.io.tshr_paddr := arrayAddress
 
   proxyDS.io.meta_valid := meta_valid
   proxyDS.io.meta_way := meta.way

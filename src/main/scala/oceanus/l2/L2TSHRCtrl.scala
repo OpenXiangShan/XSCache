@@ -7,6 +7,7 @@ import oceanus.chi.bundle._
 import oceanus.compactchi._
 import oceanus.l2._
 import oceanus.l2.L2Common._
+import oceanus.l2.L2AddressMapping.{indexed, localBit}
 import oceanus.l2.L2Directory._
 import oceanus.l2.L2DataStorage._
 import oceanus.l2.tshr._
@@ -24,8 +25,6 @@ trait L2SliceLocatable {
 
   def getTSHRIdFromDnTxnID(txnId: UInt) = txnId >> log2Ceil(sliceNum)
 
-  def getTSHRIdFromUpTxnID(txnId: UInt) = txnId
-
   def getSliceIdxFromTxnID(txnId: UInt) = if (sliceNum > 1) txnId(log2Ceil(sliceNum) - 1, 0) else 0.U
 
   def routeSliceFromTxnID(txnId: UInt) = getSliceIdxFromTxnID(txnId) === sliceIdx.U
@@ -33,28 +32,24 @@ trait L2SliceLocatable {
   def getTxnIDFromTSHRId(tshrId: Int) = (tshrId.U << log2Ceil(sliceNum)) | sliceIdx.U(log2Ceil(sliceNum).W)
 }
 
-class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int)(implicit val p: Parameters) extends Module
+class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int,
+                 upstreamLayout: Option[L2UpstreamLayout] = None)(implicit val p: Parameters) extends Module
     with HasL2Params 
     with L2SliceLocatable
     with HasCCHIParameters {
 
+  // Standalone slice generators use the original shared upstream interface.
+  private val layout = upstreamLayout.getOrElse(new L2UpstreamLayout(
+    new L2Configuration(nodeId, eSAM = true, slices = 0 until sliceNum), paramL2))
+  private val affinity = layout.affinity
+
   val io = IO(new Bundle {
     val consts = Input(new L2SliceConsts(sliceNum))
 
-    val UpRXEVT = Flipped(Decoupled(new FlitEVT))
+    val upstream = new L2SliceUpstreamPort(layout)
+
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
-    val UpRXREQ = Flipped(Decoupled(new FlitREQ))
-
-    val UpTXSNP = Decoupled(new FlitSNP)
-
     val DnTXREQ = Decoupled(new CHIBundleREQ)
-
-    val UpRXRSP = Flipped(Valid(new FlitUpRSP))
-    val UpRXDAT = Flipped(Valid(new FlitUpDAT))
-    val UpTXRSP = Decoupled(new FlitDnRSP)
-    val UpTXDAT = Decoupled(new FlitDnDAT)
-    val UpTXDAT_schedule = Option.when(paramL2.enablePairedUpTXDAT)(new L2DataSchedule)
-
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
     val DnTXRSP = Decoupled(new CHIBundleRSP)
@@ -122,28 +117,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     resetTree.branch(s"tshr_${i}_evt_reset", resetBranchDepth, Seq(s"L2TSHR_$i.vPipeEVT"))
   }
 
-  private def entryPipeline[T <: Bundle](
-    input: DecoupledIO[T], mode: String, name: String
-  ): DecoupledIO[T] = {
-    if (mode == "direct") {
-      input
-    } else if (mode == "pipe") {
-      val queue = withReset(controlReset) {
-        Module(new Queue(chiselTypeOf(input.bits), entries = 1, pipe = true, flow = false))
-      }
-      queue.suggestName(name)
-      queue.io.enq <> input
-      queue.io.deq
-    } else {
-      val queue = withReset(controlReset) {
-        Module(new CompressingQueue(chiselTypeOf(input.bits)))
-      }
-      queue.suggestName(name)
-      queue.io.enq <> input
-      queue.io.deq
-    }
-  }
-
   private def outputPipeline[T <: Bundle](
     input: DecoupledIO[T], output: DecoupledIO[T], mode: String, name: String
   ): Unit = {
@@ -158,12 +131,16 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     }
   }
 
-  val dnRxSnpEntry = entryPipeline(
-    io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
-  val upRxReqEntry = entryPipeline(
-    io.UpRXREQ, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
-  val upRxEvtEntry = entryPipeline(
-    io.UpRXEVT, paramL2.upRxEvtInputMode, "up_rxevt_entry_queue")
+  // -- Slice entry pipelines -------------------------------------------
+  val dnRxSnpEntry = withReset(controlReset) {
+    entryPipeline(io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
+  }
+  val upstreamFabric = withReset(controlReset) {
+    Module(new L2SliceUpstreamFabric(layout, sliceIdx))
+  }
+  upstreamFabric.io.upstream <> io.upstream
+  val upRxReqEntry = upstreamFabric.io.req
+  val upRxEvtEntry = upstreamFabric.io.evt
 
   // The compressing FIFO cuts both flow-through and downstream-ready backpressure.
   val arbEVB = Wire(Decoupled(new L2VPipeREQ.FlitEVB))
@@ -186,7 +163,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // -- RX channel connections
   val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
     withReset(tshrResetBranches(i / resetTshrGroupSize)) {
-      Module(new L2TSHR(sliceNum, i))
+      Module(new L2TSHR(sliceNum, i, affinity))
     }
   }
 
@@ -226,42 +203,22 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     io.DnRXDAT.bits
   }
 
-  val upRxRspValid = if (paramL2.enableUpRxInputPipeline) {
-    withReset(controlReset) {
-      RegNext(io.UpRXRSP.valid, false.B)
-    }
-  } else {
-    io.UpRXRSP.valid
-  }
-  val upRxRspBits = if (paramL2.enableUpRxInputPipeline) {
-    RegEnable(io.UpRXRSP.bits, io.UpRXRSP.valid)
-  } else {
-    io.UpRXRSP.bits
-  }
-  val upRxDatValid = if (paramL2.enableUpRxInputPipeline) {
-    withReset(controlReset) {
-      RegNext(io.UpRXDAT.valid, false.B)
-    }
-  } else {
-    io.UpRXDAT.valid
-  }
-  val upRxDatBits = if (paramL2.enableUpRxInputPipeline) {
-    RegEnable(io.UpRXDAT.bits, io.UpRXDAT.valid)
-  } else {
-    io.UpRXDAT.bits
-  }
-
-  tshrs.foreach { case t =>
+  // The allocator chooses ownership of REQ/EVT. Existing transactions
+  // receive RSP/DAT through a one-hot selection and shared payload bus.
+  tshrs.zipWithIndex.foreach { case (t, i) =>
     t.io.UpRXEVT := upRxEvtEntry.bits
     t.io.DnRXSNP := dnRxSnpEntry.bits
     t.io.UpRXEVB := EVB.bits
     t.io.UpRXREQ := upRxReqEntry.bits
 
-    t.io.UpRXRSP.valid := upRxRspValid && getTSHRIdFromUpTxnID(upRxRspBits.TxnID) === t.tshrId.U
-    t.io.UpRXRSP.bits := upRxRspBits
+    t.io.UpRXRSP.valid := upstreamFabric.io.rsp.valid(i)
+    t.io.UpRXRSP.bits := upstreamFabric.io.rsp.bits
+    t.io.UpRXDAT.valid := upstreamFabric.io.dat.valid(i)
+    t.io.UpRXDAT.bits := upstreamFabric.io.dat.bits
 
-    t.io.UpRXDAT.valid := upRxDatValid && getTSHRIdFromUpTxnID(upRxDatBits.TxnID) === t.tshrId.U
-    t.io.UpRXDAT.bits := upRxDatBits
+    upstreamFabric.io.UpTXSNP(i) <> t.io.UpTXSNP
+    upstreamFabric.io.UpTXRSP(i) <> t.io.UpTXRSP
+    upstreamFabric.io.UpTXDAT(i).connect(t)
 
     t.io.DnRXRSP.valid := dnRxRspValid && getTSHRIdFromDnTxnID(dnRxRspBits.TxnID.get) === t.tshrId.U
     t.io.DnRXRSP.bits := dnRxRspBits
@@ -270,8 +227,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.DnRXDAT.bits := dnRxDatBits
   }
 
-  assert(!upRxRspValid || (PopCount(tshrs.map(_.io.UpRXRSP.valid)) =/= 0.U), "UpRXRSP valid but no TSHR selected, flit lost")
-  assert(!upRxDatValid || (PopCount(tshrs.map(_.io.UpRXDAT.valid)) =/= 0.U), "UpRXDAT valid but no TSHR selected, flit lost")
   assert(!dnRxRspValid || (PopCount(tshrs.map(_.io.DnRXRSP.valid)) =/= 0.U), "DnRXRSP valid but no TSHR selected, flit lost")
   assert(!dnRxDatValid || (PopCount(tshrs.map(_.io.DnRXDAT.valid)) =/= 0.U), "DnRXDAT valid but no TSHR selected, flit lost")
   // ----------------------------------------------------------------
@@ -292,7 +247,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
 
+  // Compute set parity once per incoming line, in parallel with allocation.
+  // The allocator still compares true physical addresses, including EVB.
+  private val setBitsBySource = Option.when(affinity)(Seq(
+    localBit(upRxReqEntry.bits.Addr), localBit(upRxEvtEntry.bits.Addr),
+    localBit(dnRxSnpEntry.bits.Addr.get << 3), localBit(EVB.bits.Addr)))
+
   tshrs.foreach { case t =>
+    t.io.allocationSetBit.foreach { bit =>
+      val a = tshrAlloc.io.toTSHR(t.tshrId).alloc
+      bit := Mux1H(Seq(a.REQ, a.EVT, a.SNP, a.EVB), setBitsBySource.get)
+    }
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
     tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
     t.io.fromAlloc := tshrAlloc.io.toTSHR(t.tshrId)
@@ -323,32 +288,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   XSPerfHistogram("TSHRsToUpTXEVB_blocked_len", evbBlockedLen, EVB.fire, 0, 40, 2, right_strict = true)
   XSPerfHistogram("TSHRsToUpTXEVB_blocked_len", evbBlockedLen, EVB.fire, 40, 800, 40, left_strict = true)
 
-  withReset(resetBranch("up_txsnp_reset")) {
-    fastArb(tshrs.map(_.io.UpTXSNP), io.UpTXSNP, Some("TSHRsToUpTXSNP"))
-  }
-  withReset(resetBranch("up_txrsp_reset")) {
-    fastArb(tshrs.map(_.io.UpTXRSP), io.UpTXRSP, Some("TSHRsToUpTXRSP"))
-  }
-  withReset(resetBranch("up_txdat_reset")) {
-    if (paramL2.enablePairedUpTXDAT) {
-      val upTXDATLocal = Module(new L2UpTXDATLocal(tshrs.size))
-      upTXDATLocal.io.tshr.zip(tshrs).foreach { case (lane, tshr) =>
-        lane.valid   := tshr.io.UpTXDAT.valid
-        lane.header  := tshr.io.UpTXDAT.bits
-        lane.lower   := tshr.io.UpTXDAT_lower.get
-        lane.upper   := tshr.io.UpTXDAT_upper.get
-        lane.prepare := tshr.io.UpTXDAT_prepare.get
-        lane.pair    := tshr.io.UpTXDAT_pair.get
-        lane.launch  := tshr.io.UpTXDAT_launch.get
-        lane.direct  := tshr.io.UpTXDAT_direct.get
-        tshr.io.UpTXDAT.ready := lane.ready
-      }
-      io.UpTXDAT <> upTXDATLocal.io.UpTXDAT
-      io.UpTXDAT_schedule.get <> upTXDATLocal.io.schedule
-    } else {
-      fastArb(tshrs.map(_.io.UpTXDAT), io.UpTXDAT, Some("TSHRsToUpTXDAT"))
-    }
-  }
+  // Keep these leaves in the original trunk allocation order.
+  upstreamFabric.io.snpReset := resetBranch("up_txsnp_reset")
+  upstreamFabric.io.rspReset := resetBranch("up_txrsp_reset")
+  upstreamFabric.io.datReset := resetBranch("up_txdat_reset")
+
   withReset(resetBranch("dn_txreq_reset")) {
     val arbOutput = Wire(Decoupled(new CHIBundleREQ))
     fastArb(tshrs.map(_.io.DnTXREQ), arbOutput, Some("TSHRsToDnTXREQ"))
@@ -391,6 +335,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     replacement.io.replRd(i) <> port.req.rd
     port.req.retry := replacement.io.replRdRetry(i)
     port.req.resp <> replacement.io.replResp(i)
+    if (affinity) {
+      // The victim response holds a local set, not the physical channel bit.
+      // Restore PA[6] before self-alias checks, snooping or EVB allocation.
+      port.req.resp.bits.paddr := indexed(replacement.io.replResp(i).bits.paddr, (sliceIdx % 2 == 1).B)
+    }
     replacement.io.dirRd(i) <> port.repl_hit_update
     replacement.io.dirRel(i) <> port.repl_release_update
     port.repl_release_update_done := replacement.io.dirRelUpdateDone(i)
@@ -416,9 +365,12 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // Do not probe a tail, even when the old head is leaving this cycle.
   // Directory availability never feeds back into the enqueue handshake.
   directory.io.speculativeDirRead.foreach { probe =>
-    val req = io.UpRXREQ
+    val req = io.upstream.UpRXREQ
+    val addr = req.bits.Addr
     probe.empty := !upRxReqEntry.valid
-    probe.paddr := req.bits.Addr
+    // Exchange uses the same local set bit as the next cycle's early read.
+    // The SKID and allocator keep the physical address.
+    probe.paddr := (if (affinity) indexed(addr, localBit(addr)) else addr)
     probe.valid := !upRxReqEntry.valid && req.fire
 
     withReset(controlReset) {
@@ -439,13 +391,15 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       a.REQ && !a.EVT && !a.EVB && !a.SNP
     }).asUInt
     early.valid := ownerOH.orR
-    early.bits.paddr := upRxReqEntry.bits.Addr
+    early.bits.paddr := (if (affinity) indexed(upRxReqEntry.bits.Addr, setBitsBySource.get.head)
+                         else upRxReqEntry.bits.Addr)
     early.bits.ownerOH := ownerOH
     for ((t, i) <- tshrs.zipWithIndex) {
       t.io.earlyDirReadAccepted.get := early.ready && ownerOH(i)
       when (early.ready && ownerOH(i)) {
         assert(upRxReqEntry.fire && !t.io.valid)
-        assert(tshrAlloc.io.toTSHR(i).paddr === early.bits.paddr)
+        assert(tshrAlloc.io.toTSHR(i).paddr === upRxReqEntry.bits.Addr)
+        if (affinity) assert(early.bits.paddr(6) === tshrs(i).io.allocationSetBit.get)
       }
     }
   }
