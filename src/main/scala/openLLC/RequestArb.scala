@@ -120,37 +120,11 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
   val potential_refill, potential_snoop = PopCount(Seq(pipeInfo.s2_valid, pipeInfo.s3_valid, pipeInfo.s4_valid))
   val potential_response, potential_memAccess = PopCount(pipeInfo.valids)
 
-  val blockByMainPipe = sameSet_s2 || sameSet_s3 || sameSet_s4 || sameAddr_s5 || sameAddr_s6 ||
-    sameReqID_s2 || sameReqID_s3 || sameReqID_s4 || sameReqID_s5 || sameReqID_s6
-  val blockByRefill = !task_s1.bits.refillTask && (
-    Cat(refillInfo.map(e => e.valid && Cat(e.bits.tag, e.bits.set) === Cat(tag_s1, set_s1))).orR ||
-    Cat(refillInfo.map(e => e.valid && e.bits.reqID === reqID_s1)).orR ||
-    (inflight_refill +& potential_refill) >= mshrs.refill.U
-  )
-  val blockByResp = !task_s1.bits.refillTask && (
-    Cat(respInfo.map(e => e.valid && Cat(e.bits.tag, e.bits.set) === Cat(tag_s1, set_s1))).orR ||
-    Cat(respInfo.map(e => e.valid && e.bits.reqID === reqID_s1)).orR ||
-    (inflight_response +& potential_response) >= mshrs.response.U
-  )
-  val blockBySnp = !task_s1.bits.refillTask && (
-    Cat(snpInfo.map(e => e.valid && e.bits.reqID === reqID_s1)).orR ||
-    (inflight_snoop +& potential_snoop) >= mshrs.snoop.U
-  )
-  val blockByMem = Cat(memInfo.map(e =>
-    e.valid && Cat(e.bits.tag, e.bits.set) === Cat(tag_s1, set_s1) &&
-      e.bits.opcode === WriteNoSnpFull &&
-      (task_s1.bits.refillTask || isClean_s1 || !e.bits.w_datRsp && isRead_s1)
-  )).orR ||
-    Cat(memInfo.map(e => e.valid && e.bits.reqID === reqID_s1 && !task_s1.bits.refillTask)).orR ||
-    (inflight_memAccess +& potential_memAccess) >= mshrs.memory.U
+  val roomForRefill = (inflight_refill +& potential_refill) < mshrs.refill.U
+  val roomForRequest = (inflight_response +& potential_response) < mshrs.response.U &&
+    (inflight_snoop +& potential_snoop) < mshrs.snoop.U
+  val roomForWrite = (inflight_memAccess +& potential_memAccess) < mshrs.memory.U
 
-  val blockEntrance = blockByMainPipe || blockByRefill || blockByResp || blockByMem
-
-  task_s1.valid := io.dirRead_s1.ready && (io.busTask_s1.valid || io.refillTask_s1.valid) && !blockEntrance
-  task_s1.bits := Mux(io.refillTask_s1.valid, io.refillTask_s1.bits, io.busTask_s1.bits)
-
-  io.busTask_s1.ready := io.dirRead_s1.ready && !io.refillTask_s1.valid && !blockEntrance
-  io.refillTask_s1.ready := io.dirRead_s1.ready && !blockEntrance
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
