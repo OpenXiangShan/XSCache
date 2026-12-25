@@ -164,6 +164,15 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
 
   assert(!(full_s6 && alloc_s6.valid || full_s4 && alloc_s4.valid) , "ResponseBuf overflow")
 
+  val slots = RegInit(VecInit(Seq.fill(casEntries)(0.U.asTypeOf(new CompareSlot))))
+  val freeSlots = VecInit(slots.map(slot => !slot.valid))
+  val slotIdx = if (casEntries == 1) 0.U else PriorityEncoder(freeSlots)
+  when(atomicAlloc && Atomic.isCompare(alloc_s4.bits.task.chiOpcode)) {
+    assert(freeSlots.asUInt.orR, "Unreserved AtomicCompare")
+    slots(slotIdx).valid := true.B
+    slots(slotIdx).owner := io.allocOwner
+    buffer(insertIdx_s4).atomic.casIdx := slotIdx
+  }
   /* Update state */
   def handleMemResp(response: Valid[RespWithData], isBypass: Boolean): Unit = {
     when(response.valid) {
@@ -354,6 +363,11 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     e.state.w_snpRsp && e.state.w_comp && e.state.s_urgentRead)
   buffer.zip(will_free_vec).foreach { case (e, v) =>
     when(v) {
+      when(e.isAtomic && Atomic.isCompare(e.task.chiOpcode)) {
+        val slot = slots(e.atomic.casIdx)
+        assert(slot.valid && slot.owner.asUInt === e.task.owner.asUInt)
+        slot.valid := false.B
+      }
       e.valid := false.B
       e.state.w_datRsp := false.B
     }
