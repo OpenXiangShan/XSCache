@@ -618,6 +618,12 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val stashOnceSharedPeerRNHit_s3 = stashOnceSharedReq_s3 && peerRNs_hit_s3
   val stashOnceSharedDirMiss_s3 = stashOnceSharedReq_s3 && !self_hit_s3 && !clients_hit_s3
 
+  if (cacheParams.enableAtomic) {
+    XSPerfAccumulate("l3AtomicLookup", task_s3.valid && lookup_s3)
+    XSPerfAccumulate("l3AtomicSelfHit", task_s3.valid && lookup_s3 && self_hit_s3)
+    XSPerfAccumulate("l3AtomicSnoopTargets", Mux(task_s4.valid, PopCount(atomicTargets), 0.U))
+  }
+
   XSPerfAccumulate("l3demandRead", l3DemandRead_s3)
   XSPerfAccumulate("l3demandReadSelfDirHit", l3DemandReadSelfDirHit_s3)
   XSPerfAccumulate("l3demandReadClientDirHit", l3DemandReadClientDirHit_s3)
