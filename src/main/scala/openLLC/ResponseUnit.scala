@@ -342,6 +342,17 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   txdat.valid := txdatArb.io.out.valid
   txdat.bits := txdatArb.io.out.bits
   txdat.bits.task.chiOpcode := CompData
+  val datEntry = buffer(txdatArb.io.chosen)
+  when(datEntry.isAtomic) {
+    val task = datEntry.task
+    val oldValue = Mux(Atomic.isCompare(task.chiOpcode), slots(datEntry.atomic.casIdx).data(127, 0),
+      datEntry.atomic.amoData)
+    txdat.bits.task.srcID := task.homeNID
+    txdat.bits.task.resp := I
+    txdat.bits.task.narrow := true.B
+    txdat.bits.task.size := Atomic.width(task.chiOpcode, task.size)
+    txdat.bits.data := Atomic.place(Mux(task.respErr(1), 0.U, oldValue), task.off, blockBytes * 8).asTypeOf(new DSBlock)
+  }
   when(txdat.fire) {
     val entry = buffer(txdatArb.io.chosen)
     entry.state.s_comp := true.B
