@@ -373,6 +373,9 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
   val mmioBridge = LazyModule(new MMIOBridge)
   val mmioNode = mmioBridge.mmioNode
 
+  private val offloadKeys = Option.when(cacheParams.hasOffload)(ExclusiveKey).toSeq
+  private val scFields = if (cacheParams.enableExclusive) Seq(ScSuccessField(), ScHwErrorField()) else Nil
+
   val managerPortParams = (m: TLSlavePortParameters) => TLSlavePortParameters.v1(
     m.managers.map { m =>
       m.v2copy(
@@ -392,8 +395,8 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
     },
     beatBytes = 32,
     minLatency = 2,
-    responseFields = cacheParams.respField,
-    requestKeys = cacheParams.reqKey,
+    responseFields = cacheParams.respField ++ scFields,
+    requestKeys = cacheParams.reqKey ++ offloadKeys,
     endSinkId = idsAll
   )
 
