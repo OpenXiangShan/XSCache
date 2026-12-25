@@ -374,6 +374,10 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
   val mmioNode = mmioBridge.mmioNode
 
   private val offloadKeys = Option.when(cacheParams.hasOffload)(ExclusiveKey).toSeq
+  private def atomicSizes(bytes: Int): TransferSizes =
+    if (cacheParams.enableAtomicOffload) TransferSizes(1, bytes)
+    else if (cacheParams.hasOffload) TransferSizes.none
+    else atom
   private val scFields = if (cacheParams.enableExclusive) Seq(ScSuccessField(), ScHwErrorField()) else Nil
 
   val managerPortParams = (m: TLSlavePortParameters) => TLSlavePortParameters.v1(
@@ -383,13 +387,15 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         supports = TLMasterToSlaveTransferSizes(
           acquireB = xfer,
           acquireT = if (m.supportsAcquireT) xfer else TransferSizes.none,
-          arithmetic = if (m.supportsAcquireT) atom else TransferSizes.none,
-          logical = if (m.supportsAcquireT) atom else TransferSizes.none,
+          arithmetic = if (m.supportsAcquireT) atomicSizes(8) else TransferSizes.none,
+          logical = if (m.supportsAcquireT) atomicSizes(16) else TransferSizes.none,
           get = access,
           putFull = if (m.supportsAcquireT) access else TransferSizes.none,
           putPartial = if (m.supportsAcquireT) access else TransferSizes.none,
           hint = access
         ),
+        mayDenyGet = m.mayDenyGet || cacheParams.hasOffload,
+        mayDenyPut = m.mayDenyPut || cacheParams.enableExclusive,
         fifoId = None
       )
     },
