@@ -34,6 +34,11 @@ class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
   val refill = Bool()
 }
 
+class AtomicOwner(implicit p: Parameters) extends LLCBundle {
+  val index = UInt(respBits.W)
+  val generation = Bool()
+}
+
 class Task(implicit p: Parameters) extends LLCBundle {
   val set = UInt(setBits.W)
   val bank = UInt(bankBits.W)
