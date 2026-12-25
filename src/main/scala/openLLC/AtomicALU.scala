@@ -25,3 +25,18 @@ class AtomicResult(implicit p: Parameters) extends LLCBundle {
 
   def old: UInt = oldValue
 }
+
+object AtomicArithmetic {
+  def apply(req: AtomicInput): UInt = {
+    val mask = Atomic.valueMask(req.logBytes)(63, 0)
+    def convert(value: UInt): UInt = {
+      val reversed = VecInit(Seq(1, 2, 4, 8).map { bytes =>
+        Cat((0 until bytes).map(index => value(8 * index + 7, 8 * index))).pad(64)
+      })
+      Mux(req.endian, reversed(req.logBytes(1, 0)), value(63, 0)) & mask
+    }
+    val oldValue = convert(req.oldValue)
+    val operand = convert(req.operand)
+    convert(result)
+  }
+}
