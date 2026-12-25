@@ -24,7 +24,7 @@ import freechips.rocketchip.diplomacy._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi._
 
-class Slice()(implicit p: Parameters) extends LLCModule {
+class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val in = Flipped(new DecoupledPortIO)
     val out = new DecoupledNoSnpPortIO
@@ -114,7 +114,9 @@ class Slice()(implicit p: Parameters) extends LLCModule {
   dataStorage.io.wdata <> mainPipe.io.toDS_s4.wdata
 
   refillUnit.io.read <> reqArb.io.refillBufRead_s2
-  refillUnit.io.respData <> rxdatUp.io.out
+  val lineData = WireInit(rxdatUp.io.out)
+  lineData.valid := rxdatUp.io.out.valid && rxdatUp.io.out.bits.opcode =/= NonCopyBackWrData
+  refillUnit.io.respData <> lineData
   refillUnit.io.snRespData <> rxdatDown.io.out
   refillUnit.io.bypassData <> memUnit.io.bypassData
   refillUnit.io.resp <> rxrspUp.io.out
@@ -122,7 +124,7 @@ class Slice()(implicit p: Parameters) extends LLCModule {
 
   memUnit.io.fromMainPipe <> mainPipe.io.toMemUnit
   memUnit.io.urgentRead <> responseUnit.io.urgentRead
-  memUnit.io.rnRxdat <> rxdatUp.io.out
+  memUnit.io.rnRxdat <> lineData
   memUnit.io.rnRxrsp <> rxrspUp.io.out
   memUnit.io.snRxrsp <> rxrspDown.io.out
   memUnit.io.respInfo <> responseUnit.io.respInfo
