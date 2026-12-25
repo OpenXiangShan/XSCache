@@ -938,6 +938,19 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     d_s5.bits.task.corrupt := task_s5.bits.corrupt
     d_s5.bits.data.data := 0.U
   }
+  val lrHit = d_s5.valid && !task_s5.bits.mshrTask && task_s5.bits.atomic.isLR &&
+    !d_s5.bits.task.denied && !d_s5.bits.task.corrupt
+  val lrFinish = task_s3.valid && mshr_refill_s3 && req_s3.atomic.isLR &&
+    !retry && !req_s3.denied && !req_s3.corrupt && req_s3.meta.state === TIP
+  when (task_s3.valid && sinkA_req_s3 && req_s3.atomic.isLR && !need_mshr_s3_a) {
+    assert(dirResult_s3.hit && metaOnHit_s3.state === TIP)
+  }
+  when (lrFinish) {
+    assert(req_s3.metaWen && Mux(req_s3.useProbeData, io.releaseBufResp_s3.valid, io.refillBufResp_s3.valid))
+  }
+  io.reserve.valid := lrHit || lrFinish
+  io.reserve.bits := Mux(lrHit, Cat(task_s5.bits.tag, task_s5.bits.set), Cat(req_s3.tag, req_s3.set))
+  assert(!(lrHit && lrFinish))
   txreq_s5.bits := task_s5.bits.toCHIREQBundle()
   txrsp_s5.bits := task_s5.bits
   txrsp_s5.bits.denied := tagError_s5
