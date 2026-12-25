@@ -14,7 +14,6 @@ import oceanus.l2.tshr._
 import org.chipsalliance.cde.config.Parameters
 import freechips.rocketchip.util.SeqBoolBitwiseOps
 import freechips.rocketchip.util.SeqToAugmentedSeq
-import oceanus.compactchi.CCHIOpcode._
 import xscache.oceanus.compactchi.HasCCHIParameters
 
 
@@ -359,6 +358,29 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }}
 
   directory.io.tshrIdle := tshrs.map(!_.io.valid)
+
+  // Every fresh REQ needs a Directory lookup. Probe only the address;
+  // allocation decides ownership and the REQ vPipe checks permissions.
+  // An enqueue into an empty SKID is guaranteed to be next cycle's head.
+  // Do not probe a tail, even when the old head is leaving this cycle.
+  // Directory availability never feeds back into the enqueue handshake.
+  directory.io.speculativeDirRead.foreach { probe =>
+    val req = io.upstream.UpRXREQ
+    val addr = req.bits.Addr
+    probe.empty := !upRxReqEntry.valid
+    // Exchange uses the same local set bit as the next cycle's early read.
+    // The SKID and allocator keep the physical address.
+    probe.paddr := (if (affinity) indexed(addr, localBit(addr)) else addr)
+    probe.valid := !upRxReqEntry.valid && req.fire
+
+    withReset(controlReset) {
+      val previous = RegNext(req.bits)
+      when (RegNext(probe.valid, false.B)) {
+        assert(upRxReqEntry.valid && upRxReqEntry.bits.asUInt === previous.asUInt,
+          "Speculative Directory request did not become the next SKID head")
+      }
+    }
+  }
 
   // Only a fresh REQ owns an early read. A same-cycle merge also asserts
   // alloc.REQ, but shares its slot with another allocation. Leave merged

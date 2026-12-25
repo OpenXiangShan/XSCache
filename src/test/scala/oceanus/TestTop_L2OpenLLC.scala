@@ -270,6 +270,9 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
       --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
+      --l2-speculative-dir-read <0|1>
+                                probe idle Directory slots on REQ SKID enqueue
+                                (defaults to --l2-early-dir-read, normally 1)
       --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 1)
       --l2-update-direct-fire <0|1>
                                 finish selected hit/release hints at handshake;
@@ -304,6 +307,7 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
   var l2Ways = 4
   var l2Replacement = "drrip"
   var l2DRRIPReleaseUpdate = true
+  var speculativeDirRead = Option.empty[Boolean]
   var earlyDirRead = true
   var earlyDSRead = true
   var l2ReplUpdateDirectFire = false
@@ -334,6 +338,10 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
         require(i + 1 < args.length && Set("0", "1")(args(i + 1)),
           "--l2-early-ds-read expects 0 or 1")
         earlyDSRead = args(i + 1) == "1"; i += 2
+      case "--l2-speculative-dir-read" =>
+        require(i + 1 < args.length && Set("0", "1")(args(i + 1)),
+          "--l2-speculative-dir-read expects 0 or 1")
+        speculativeDirRead = Some(args(i + 1) == "1"); i += 2
       case "--l2-early-dir-read" =>
         require(i + 1 < args.length && Set("0", "1")(args(i + 1)),
           "--l2-early-dir-read expects 0 or 1")
@@ -381,6 +389,7 @@ Usage: TestTop_L2OpenLLC [<--option> <values>]
       sets = l2Sets,
       replacement = l2Replacement,
       enableDRRIPReleaseUpdate = l2DRRIPReleaseUpdate,
+      enableSpeculativeDirRead = speculativeDirRead.getOrElse(earlyDirRead),
       enableEarlyDirRead = earlyDirRead,
       enableEarlyDSRead = earlyDSRead,
       enableReplUpdateDirectFire = l2ReplUpdateDirectFire,

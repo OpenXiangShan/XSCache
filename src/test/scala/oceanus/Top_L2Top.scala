@@ -85,6 +85,9 @@ Usage: Top_L2Top [<--option> <values>]
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
       --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
+      --l2-speculative-dir-read <0|1>
+                                probe idle Directory slots on REQ SKID enqueue
+                                (defaults to --l2-early-dir-read, normally 1)
       --l2-early-dir-read <0|1> admit fresh REQ reads on idle Directory slots (default 1)
       --l2-update-direct-fire <0|1>
                                 finish selected hit/release hints at handshake;
@@ -118,6 +121,7 @@ Usage: Top_L2Top [<--option> <values>]
   var numSlices = 4
   var numTshr = 32
   var enableDRRIPReleaseUpdate = true
+  var speculativeDirRead = Option.empty[Boolean]
   var earlyDirRead = true
   var earlyDSRead = true
   var enableReplUpdateDirectFire = false
@@ -139,6 +143,8 @@ Usage: Top_L2Top [<--option> <values>]
       (enableDRRIPReleaseUpdate = parseBoolean("--l2-drrip-release-update", value), i)
     case (Array("--l2-early-ds-read", value), i) =>
       (earlyDSRead = parseBoolean("--l2-early-ds-read", value), i)
+    case (Array("--l2-speculative-dir-read", value), i) =>
+      (speculativeDirRead = Some(parseBoolean("--l2-speculative-dir-read", value)), i)
     case (Array("--l2-early-dir-read", value), i) =>
       (earlyDirRead = parseBoolean("--l2-early-dir-read", value), i)
     case (Array("--l2-update-direct-fire", value), i) =>
@@ -201,6 +207,7 @@ Usage: Top_L2Top [<--option> <values>]
       hasSramCtl = false,
       dataECC = Some("secded"),
       enableDRRIPReleaseUpdate = enableDRRIPReleaseUpdate,
+      enableSpeculativeDirRead = speculativeDirRead.getOrElse(earlyDirRead),
       enableEarlyDirRead = earlyDirRead,
       enableEarlyDSRead = earlyDSRead,
       enableReplUpdateDirectFire = enableReplUpdateDirectFire,
