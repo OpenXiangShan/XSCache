@@ -137,6 +137,18 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     eligible := roomForRequest && resources && !independentConflict(candidate) && (!needsCAS || usedCAS < casEntries.U)
   }
 
+  def eligibleWays(set: UInt): UInt = {
+    val busy = respInfo.map { item =>
+      Mux(item.valid && item.bits.wayValid && item.bits.set === set,
+        UIntToOH(item.bits.way, cacheParams.ways), 0.U(cacheParams.ways.W))
+    }.reduce(_ | _)
+    val isolatedWays = io.faults.map { record =>
+      val task = record.bits.task
+      Mux(record.valid && task.wayValid && task.set === set, UIntToOH(task.way, cacheParams.ways), 0.U)
+    }.reduce(_ | _)
+    ~(busy | isolatedWays)
+  }
+
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
