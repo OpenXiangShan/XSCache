@@ -104,6 +104,9 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   io.reservation.reserve := mainPipe.io.reserve
   io.reservation.consume := mainPipe.io.consume
   mainPipe.io.reservation := io.reservation.current
+  val snoopKills = io.reservation.snoop.valid && io.reservation.snoop.bits === io.reservation.current.bits
+  mshrCtl.io.reservation.bits := io.reservation.current.bits
+  mshrCtl.io.reservation.valid := io.reservation.current.valid && !snoopKills
   reqArb.io.sinkC <> sinkC.io.task
   reqArb.io.mshrTask <> mshrCtl.io.mshrTask
   reqArb.io.fromMSHRCtl := mshrCtl.io.toReqArb
