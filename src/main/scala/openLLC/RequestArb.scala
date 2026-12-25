@@ -199,6 +199,8 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
 
   io.refillBufRead_s2.valid := task_s2.valid && task_s2.bits.refillTask
   io.refillBufRead_s2.bits.id := task_s2.bits.bufID
+  io.installRead_s2.valid := task_s2.valid && task_s2.bits.amoInstall
+  io.installRead_s2.bits := task_s2.bits.owner
 
   /* Performance counters */
   val busTaskBlockAddr_s1 = Cat(io.busTask_s1.bits.tag, io.busTask_s1.bits.set)
