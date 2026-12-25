@@ -51,6 +51,8 @@ class MSHRResps(implicit p: Parameters) extends CoupledL2Bundle {
 class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val id = Input(UInt(mshrBits.W))
+    val reservation = Flipped(Valid(UInt((tagBits + setBits).W)))
+    val atomic = Input(new AtomicFeedback)
     val status = ValidIO(new MSHRStatus)
     val statAlloc = ValidIO(new MSHRAllocStatus)
     val dataRefill = ValidIO(new DemandRefillBundle)
