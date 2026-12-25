@@ -33,4 +33,8 @@ class AtomicsUnitL2 extends Module {
     L2Atomic.or  -> (left | right),
     L2Atomic.xor -> (left ^ right)
   ))
+  val compareSwap = io.kind === L2Atomic.cas
+  val equal = ((io.oldValue ^ io.operands.compare) & mask) === 0.U
+  io.result := Mux(compareSwap, io.operands.data & mask, value & mask(63, 0))
+  io.write := !compareSwap || equal
 }
