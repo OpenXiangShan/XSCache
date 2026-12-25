@@ -218,7 +218,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
   val mshr_wouldHint_s1 = mshr_task_s1.valid && mshr_task_s1.bits.fromA && (
     mshr_task_s1.bits.opcode === Grant ||
     mshr_task_s1.bits.opcode === GrantData ||
-    mshr_task_s1.bits.opcode === AccessAckData ||
+    mshr_task_s1.bits.opcode === AccessAckData && !mshr_task_s1.bits.atomic.valid ||
     mshr_task_s1.bits.opcode === CBOAck ||
     mshr_task_s1.bits.mergeA && (
       mshr_task_s1.bits.aMergeTask.opcode === Grant ||
