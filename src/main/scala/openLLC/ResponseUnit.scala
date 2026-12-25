@@ -189,10 +189,13 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   }
 
   /* Update state */
+  def regularMatch(entry: ResponseEntry, txnID: UInt): Bool =
+    entry.valid && !entry.isAtomic && entry.task.reqID === txnID
+
   def handleMemResp(response: Valid[RespWithData], isBypass: Boolean): Unit = {
     when(response.valid) {
       val update_vec = buffer.map(e =>
-        e.task.reqID === response.bits.txnID && e.valid && response.bits.opcode === CompData
+        regularMatch(e, response.bits.txnID) && response.bits.opcode === CompData
       )
       assert(PopCount(update_vec) < 2.U, "Response task repeated")
       val canUpdate = Cat(update_vec).orR
@@ -210,7 +213,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def handleMemResp(response: Valid[Resp]): Unit = {
     when(response.valid) {
       val update_vec = buffer.map(e =>
-        e.task.reqID === response.bits.txnID && e.valid && (response.bits.opcode === CompDBIDResp ||
+        regularMatch(e, response.bits.txnID) && (response.bits.opcode === CompDBIDResp ||
         response.bits.opcode === Comp)
       )
       assert(PopCount(update_vec) < 2.U, "Response task repeated")
@@ -226,7 +229,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def handleSnpResp(snpRsp: Valid[Resp], snpData: Valid[RespWithData]): Unit = {
     when(snpData.valid) {
       val update_vec = buffer.map(e =>
-        e.task.reqID === snpData.bits.txnID && e.valid && !e.task.replSnp && snpData.bits.opcode === SnpRespData
+        regularMatch(e, snpData.bits.txnID) && !e.task.replSnp && snpData.bits.opcode === SnpRespData
       )
       assert(PopCount(update_vec) < 2.U, "Response task repeated")
       val canUpdate = Cat(update_vec).orR
@@ -257,7 +260,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
 
     when(snpRsp.valid) {
       val update_vec = buffer.map(e =>
-        e.task.reqID === snpRsp.bits.txnID && e.valid && !e.state.w_snpRsp && snpRsp.bits.opcode === SnpResp
+        regularMatch(e, snpRsp.bits.txnID) && !e.state.w_snpRsp && snpRsp.bits.opcode === SnpResp
       )
       assert(PopCount(update_vec) < 2.U, "Response task repeated")
       val canUpdate = Cat(update_vec).orR
@@ -275,7 +278,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     when(snpData.valid && snpRsp.valid) {
       when(snpData.bits.opcode === SnpRespData && snpRsp.bits.opcode === SnpResp) {
         when(snpData.bits.txnID === snpRsp.bits.txnID) {
-          val update_vec = buffer.map(e => e.task.reqID === snpRsp.bits.txnID && e.valid && !e.state.w_snpRsp)
+          val update_vec = buffer.map(e => regularMatch(e, snpRsp.bits.txnID) && !e.state.w_snpRsp)
           assert(PopCount(update_vec) < 2.U, "Response task repeated")
           val update_id = PriorityEncoder(update_vec)
           val entry = buffer(update_id)
@@ -295,7 +298,7 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def handleCompAck(ack: Valid[Resp]): Unit = {
     when(ack.valid) {
       val update_vec = buffer.map(e =>
-        e.task.reqID === ack.bits.txnID && e.valid && e.state.w_datRsp && e.state.s_comp && !e.state.w_compack &&
+        regularMatch(e, ack.bits.txnID) && e.state.w_datRsp && e.state.s_comp && !e.state.w_compack &&
         ack.bits.opcode === CompAck
       )
       assert(PopCount(update_vec) < 2.U, "Response task repeated")
