@@ -73,33 +73,20 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
 
   val tag_s1   = task_s1.bits.tag
   val set_s1   = task_s1.bits.set
-  val reqID_s1 = task_s1.bits.reqID
+  def sameLine(left: BlockInfo, right: BlockInfo): Bool =
+    Cat(left.tag, left.set) === Cat(right.tag, right.set)
 
-  val isReadNotSharedDirty_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === ReadNotSharedDirty
-  val isReadUnique_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === ReadUnique
-  val isStashOnceShared_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === StashOnceShared
-  val isCleanInvalid_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === CleanInvalid
-  val isCleanShared_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === CleanShared
-  val isWriteCleanFull_s1 = !task_s1.bits.refillTask && task_s1.bits.chiOpcode === WriteCleanFull
+  def pipeConflict(candidate: BlockInfo): Bool = {
+    VecInit((0 until 5).map { stage =>
+      val addressConflict = if (stage < 3) {
+        pipeInfo.sets(stage)(minSetBits - 1, 0) === candidate.set(minSetBits - 1, 0)
+      } else {
+        Cat(pipeInfo.tags(stage), pipeInfo.sets(stage)) === Cat(candidate.tag, candidate.set)
+      }
+      pipeInfo.valids(stage) && (addressConflict || pipeInfo.reqIDs(stage) === candidate.reqID)
+    }).asUInt.orR
+  }
 
-  val isRead_s1  = isReadNotSharedDirty_s1 || isReadUnique_s1 || isStashOnceShared_s1
-  val isClean_s1 = isCleanInvalid_s1 || isCleanShared_s1 || isWriteCleanFull_s1
-
-  // To prevent data hazards caused by read-after-write conflicts in the directory,
-  // blocking is required when the set of s1 is the same as that of s2 or s3
-  val sameSet_s2 = pipeInfo.s2_valid && pipeInfo.s2_set(minSetBits - 1, 0) === set_s1(minSetBits - 1, 0)
-  val sameSet_s3 = pipeInfo.s3_valid && pipeInfo.s3_set(minSetBits - 1, 0) === set_s1(minSetBits - 1, 0)
-  // Snoop tasks caused by replacements may be issued at S4 stage,
-  // so blocking is required when the set of S1 matches S4.
-  val sameSet_s4  = pipeInfo.s4_valid && pipeInfo.s4_set(minSetBits - 1, 0) === set_s1(minSetBits - 1, 0)
-  val sameAddr_s5 = pipeInfo.s5_valid && Cat(pipeInfo.s5_tag, pipeInfo.s5_set) === Cat(tag_s1, set_s1)
-  val sameAddr_s6 = pipeInfo.s6_valid && Cat(pipeInfo.s6_tag, pipeInfo.s6_set) === Cat(tag_s1, set_s1)
-
-  val sameReqID_s2 = pipeInfo.s2_valid && pipeInfo.s2_reqID === reqID_s1
-  val sameReqID_s3 = pipeInfo.s3_valid && pipeInfo.s3_reqID === reqID_s1
-  val sameReqID_s4 = pipeInfo.s4_valid && pipeInfo.s4_reqID === reqID_s1
-  val sameReqID_s5 = pipeInfo.s5_valid && pipeInfo.s5_reqID === reqID_s1
-  val sameReqID_s6 = pipeInfo.s6_valid && pipeInfo.s6_reqID === reqID_s1
 
   // Since the stages within the MainPipe are non-blocking, when the sum of the requests being processed
   // in the buffer and the potential requests that might occupy the buffer in the MainPipe exceeds the 
