@@ -89,7 +89,10 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   queueData0.io.deq.ready := dequeueReady
   queueData1.io.deq.ready := dequeueReady
   when (queue.io.deq.fire) {
-    beatValids.foreach(_ := true.B)
+    val incoming = queue.io.deq.bits
+    beatValids.zipWithIndex.foreach { case (valid, index) =>
+      valid := !incoming.atomic.isSend || incoming.off(5) === index.U
+    }
     taskR.task := queue.io.deq.bits
     taskR.data := Cat(queueData1.io.deq.bits.data, queueData0.io.deq.bits.data).asTypeOf(new DSBlock)
   }
@@ -133,7 +136,8 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
 
     val deassertBE = task.chiOpcode.get === CopyBackWrData && task.resp.get === I ||
       task.chiOpcode.get === WriteDataCancel
-    val be = Fill(BE_WIDTH, !deassertBE)
+    val atomicBE = AtomicBytes.chiMask(task.off(4, 0), task.size, task.atomic.kind === L2Atomic.cas)
+    val be = Mux(task.atomic.isSend, atomicBE, Fill(BE_WIDTH, !deassertBE))
 
     val data = deassertData(beat, be)
     val dataCheck = if (enableDataCheck) {
