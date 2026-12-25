@@ -42,12 +42,16 @@ class ResponseRequest(withData: Boolean)(implicit p: Parameters) extends LLCBund
 
 class ResponseEntry(implicit p: Parameters) extends TaskEntry {
   val state = new ResponseState()
+  val atomic = new AtomicState
   val data = new DSBlock()
+  def isAtomic: Bool = valid && task.amoLookup
   val beatValids = Vec(beatSize, Bool())
   val is_miss = Bool()
 }
 
 class ResponseInfo(implicit p: Parameters) extends BlockInfo {
+  val wayValid = Bool()
+  val way = UInt(wayBits.W)
   val w_snpRsp = Bool()
   val w_compdata = Bool()
   val w_compack = Bool()
