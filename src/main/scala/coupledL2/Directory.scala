@@ -303,7 +303,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   // compare is done at Stage2 for better timing
   val occWayMask_s1 = VecInit(io.msInfo.map(s =>
     Mux(
-      s.valid && (s.bits.set === req_s1.set) && (s.bits.blockRefill || s.bits.dirHit),
+      s.valid && s.bits.set === req_s1.set && (s.bits.blockRefill || s.bits.dirHit || s.bits.holdWay),
       UIntToOH(s.bits.way, ways),
       0.U(ways.W)
     )
