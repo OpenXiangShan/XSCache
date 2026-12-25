@@ -160,6 +160,20 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   val l3PrefetchUseless_s3 = task_s3.valid && refill_task_s3 && !self_hit_s3 && self_meta_s3.valid &&
     self_meta_s3.stash
 
+  val sameMapping = Mux(req_s3.wayValid, self_hit_s3 && req_s3.way === selfDirResp_s3.way, !self_hit_s3)
+  val rejectInstall = install_s3 && (!sameMapping || (!self_hit_s3 && !selfDirResp_s3.canAllocate))
+  val commitInstall = install_s3 && !rejectInstall
+  io.feedback.check.valid := task_s3.valid && install_s3
+  io.feedback.check.bits.owner := req_s3.owner
+  io.feedback.check.bits.retry := rejectInstall
+  io.feedback.check.bits.way := selfDirResp_s3.way
+  when(task_s3.valid && install_s3) {
+    assert(sameMapping, "Atomic mapping changed while protected")
+  }
+  when(task_s3.valid && refill_task_s3) {
+    assert(self_hit_s3 || selfDirResp_s3.canAllocate, "Refill lost its last victim")
+  }
+
   /** Directory update logic **/
   val clientsTagW_s3  = io.dirWReq_s3.clientTagWReq
   val clientsMetaW_s3 = io.dirWReq_s3.clientMetaWReq
@@ -268,7 +282,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   /* Stage 4 */
   val task_s4 = RegInit(0.U.asTypeOf(Valid(new Task())))
-  task_s4.valid := task_s3.valid
+  task_s4.valid := task_s3.valid && !rejectInstall
   when(task_s3.valid) {
     task_s4.bits := task_s3.bits
   }
