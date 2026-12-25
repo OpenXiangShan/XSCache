@@ -45,6 +45,10 @@ class RXDAT (implicit p: Parameters) extends LLCModule {
     rsp.tgtID := r.tgtID
     rsp.respErr := r.respErr
     rsp.pCrdType := 0.U
+    val badCheck = r.dataCheck.map { check =>
+      VecInit(r.data.asTypeOf(Vec(BE_WIDTH, UInt(8.W))).map(byte => !byte.xorR)).asUInt =/= check
+    }.getOrElse(false.B)
+    rsp.corrupt := r.respErr(1) || badCheck || r.poison.map(_.orR).getOrElse(false.B)
     rsp
   }
   io.out.bits := fromCHIRSPtoRespWithData(io.in.bits)
