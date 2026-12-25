@@ -42,6 +42,7 @@ class MemInfo(implicit p: Parameters) extends BlockInfo {
 }
 
 class MemEntry(implicit p: Parameters) extends TaskEntry {
+  val failed = Bool()
   val state      = new MemState()
   val data       = new DSBlock()
   val beatValids = Vec(beatSize, Bool())
@@ -162,6 +163,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val entry = buffer(insertIdx_s6)
     entry.valid := true.B
     entry.state := alloc_s6.bits.state
+    entry.failed := false.B
     entry.task := alloc_s6.bits.task
     entry.data := alloc_s6.bits.data.get
     entry.beatValids := VecInit(Seq.fill(beatSize)(true.B))
@@ -171,6 +173,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val entry = buffer(insertIdx_s4)
     entry.valid := true.B
     entry.state := alloc_s4.bits.state
+    entry.failed := false.B
     entry.task := alloc_s4.bits.task
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
   }
@@ -258,6 +261,9 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val bufID = PriorityEncoder(match_vec)
     when(update) {
       val entry = buffer(bufID)
+      when(memResp.bits.respErr(1)) {
+        entry.failed := true.B
+      }
       when(memResp.bits.opcode === CompDBIDResp) {
         entry.state.w_dbid := true.B
         entry.state.w_comp := true.B
