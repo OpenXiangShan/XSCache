@@ -1403,6 +1403,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   // also block refill when the CMO-derived ProbeAckData was not written to DS
   io.msInfo.bits.blockRefill := releaseNotSent || RegNext(releaseNotSent, false.B) || RegNext(RegNext(releaseNotSent, false.B), false.B)
   io.msInfo.bits.dirHit := dirResult.hit
+  io.msInfo.bits.holdWay := lrUpgrade && replyPending
+  io.msInfo.bits.atomicBlockSnp := cleanup || localUpdate && replyPending
+  io.msInfo.bits.remoteAtomic := remoteAtomic
   io.msInfo.bits.metaTag := dirResult.tag
   io.msInfo.bits.meta := meta
   io.msInfo.bits.meta.dirty := meta.dirty
@@ -1473,7 +1476,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       meta.state := INVALID
       dirResult.hit := false.B
       meta.clients := Fill(clientBits, false.B)
-      state.w_replResp := cmo_cbo // never query replacer on CMO
+      state.w_replResp := cmo_cbo || lrUpgrade || remoteAtomic
       req.aliasTask.foreach(_ := false.B)
     }
   }
