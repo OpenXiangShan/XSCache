@@ -63,6 +63,9 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
       val wdata = Output(new DSBlock())
     }
     val rdataFromDS_s6 = Input(new DSBlock())
+    val allocOwner = Input(new AtomicOwner)
+    val feedback = new AtomicFeedback
+    val installData_s4 = Input(new DSBlock)
 
     /* status of each pipeline stage */
     val pipeInfo = Output(new PipeStatus())
