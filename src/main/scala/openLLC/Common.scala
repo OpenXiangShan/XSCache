@@ -52,6 +52,8 @@ class Task(implicit p: Parameters) extends LLCBundle {
   val wayValid = Bool()
   val way = UInt(wayBits.W)
   val amoDirty = Bool()
+  val narrow = Bool()
+  val respErr = UInt(RESPERR_WIDTH.W)
 
   def amoLookup: Bool = !refillTask && !amoInstall && Atomic.isRequest(chiOpcode)
 
@@ -123,6 +125,7 @@ class Task(implicit p: Parameters) extends LLCBundle {
     rsp.txnID := txnID
     rsp.opcode := chiOpcode
     rsp.resp := resp
+    rsp.respErr := respErr
     rsp.dbID := dbID
     rsp.pCrdType := pCrdType
     rsp.fwdState := fwdState
@@ -145,7 +148,9 @@ class TaskWithData(implicit p: Parameters) extends LLCBundle {
     dat.opcode := task.chiOpcode
     dat.resp := task.resp
     dat.dbID := task.dbID
-    dat.be := Fill(BE_WIDTH, true.B)
+    dat.be := Mux(task.narrow, Atomic.byteEn(task.off, task.size), Fill(BE_WIDTH, true.B))
+    dat.ccID := Mux(task.narrow, task.off(5, 4), 0.U)
+    dat.respErr := task.respErr
     dat.data := data.data(beatId).data
     dat.dataID := (beatBytes * beatId * 8).U(log2Ceil(blockBytes * 8) - 1, log2Ceil(blockBytes * 8) - 2)
     dat.dataCheck match {
