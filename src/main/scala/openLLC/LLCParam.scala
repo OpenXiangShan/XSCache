@@ -55,6 +55,7 @@ case class OpenLLCParam
   retryEntries: Int = 0
 ) {
   require(casEntries > 0)
+  require(!enableAtomic || sam.map(_._2).distinct.size == 1)
   require(retryEntries == 0 || retryEntries >= 2)
   require(!enableAtomic || (blockBytes == 64 && beatBytes == 32 && isPow2(banks)))
 
@@ -105,6 +106,7 @@ trait HasOpenLLCParameters {
   def timeoutThreshold = 20000
 
   def sam = cacheParams.sam
+  def slaveNodeID = if (cacheParams.enableAtomic) sam.head._2.U else 0.U
 
   def parseAddress(x: UInt): (UInt, UInt, UInt, UInt) = {
     val offset = x  // TODO: check address mapping
