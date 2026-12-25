@@ -123,6 +123,11 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
   }))
 
   val dtaskOpcode = io.d_task.bits.task.opcode
+  when (io.d_task.valid && io.d_task.bits.task.atomic.valid) {
+    val reply = io.d_task.bits.task
+    assert(dtaskOpcode === Mux(reply.atomic.isSC, AccessAck, AccessAckData))
+    assert(!reply.mergeA && !reply.atomic.isInternal && !reply.atomic.isSend)
+  }
   val mergeAtask = WireInit(0.U.asTypeOf(new TaskBundle()))
   mergeAtask.channel := io.d_task.bits.task.channel
   mergeAtask.txChannel := io.d_task.bits.task.txChannel
