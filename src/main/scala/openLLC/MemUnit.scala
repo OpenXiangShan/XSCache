@@ -181,6 +181,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   txreqArb.io.in.zip(buffer).foreach { case (in, e) =>
     in.valid := e.valid && e.state.w_datRsp && !e.state.s_issueReq
     in.bits := e.task
+    in.bits.tgtID := slaveNodeID
   }
   txreqArb.io.out.ready := true.B
 
