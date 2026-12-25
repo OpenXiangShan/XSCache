@@ -49,8 +49,11 @@ case class OpenLLCParam
   hartIds: Seq[Int] = Seq[Int](),
 
   // Network layer SAM
-  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0)
+  sam: Seq[(AddressSet, Int)] = Seq(AddressSet.everything -> 0),
+  enableAtomic: Boolean = true,
 ) {
+  require(!enableAtomic || (blockBytes == 64 && beatBytes == 32 && isPow2(banks)))
+
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,
