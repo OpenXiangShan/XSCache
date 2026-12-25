@@ -170,6 +170,9 @@ class TaskWithData(implicit p: Parameters) extends LLCBundle {
 }
 
 class Resp(implicit p: Parameters) extends LLCBundle {
+  val tgtID = UInt(TGTID_WIDTH.W)
+  val respErr = UInt(RESPERR_WIDTH.W)
+  val pCrdType = UInt(PCRDTYPE_WIDTH.W)
   val txnID = UInt(TXNID_WIDTH.W)
   val dbID = UInt(DBID_WIDTH.W)
   val opcode = UInt(OPCODE_WIDTH.W)
@@ -179,6 +182,9 @@ class Resp(implicit p: Parameters) extends LLCBundle {
 
 class RespWithData(implicit p: Parameters) extends Resp {
   val dataID = UInt(DATAID_WIDTH.W)
+  val ccID = UInt(CCID_WIDTH.W)
+  val be = UInt(BE_WIDTH.W)
+  val corrupt = Bool()
   val data = new DSBeat()
 }
 
