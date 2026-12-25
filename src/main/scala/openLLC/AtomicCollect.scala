@@ -102,5 +102,34 @@ trait AtomicCollect { this: ResponseUnit =>
       assert(bypassData.map(_.valid).reduce(_ && _))
       task.amoDirty := true.B
     }
+    val written = Wire(Vec(beatSize, UInt(beatBytes.W)))
+    val reliable = Wire(Vec(beatSize, UInt(beatBytes.W)))
+    val dirty = Wire(Vec(beatSize, UInt(beatBytes.W)))
+    for (index <- 0 until beatSize) {
+      val snoopBeat = dataAccepted && beat(index)
+      val memoryBeat = memoryHit && memory.dataID(1) === index.U
+      val hasBase = localHit || memoryBeat || bypassHit
+      val base = Mux(localHit, local.bits.data.data(index).data,
+        Mux(bypassHit, bypassData(index).bits.data.data, memory.data.data))
+      val keep = state.dirtyMask((index + 1) * beatBytes - 1, index * beatBytes)
+      val fromRN = Mux(snoopBeat && (passDirty || useClean), dat.be, 0.U)
+      dirty(index) := Mux(passDirty, fromRN, 0.U)
+      written(index) := (Fill(beatBytes, hasBase) | fromRN) & ~keep
+      val badBase = Mux(memoryBeat && memory.corrupt, ~fromRN, 0.U)
+      val badSnoop = Mux(dat.corrupt, fromRN, 0.U)
+      reliable(index) := written(index) & ~(badBase | badSnoop)
+      when(written(index).orR) {
+        val select = FillInterleaved(8, fromRN)
+        val mask = FillInterleaved(8, written(index))
+        val data = (dat.data.data & select) | (base & ~select)
+        val word = entry.data.data(index)
+        word.data := (data & mask) | (word.data & ~mask)
+      }
+      when(memoryBeat || bypassHit) { entry.beatValids(index) := true.B }
+    }
+    when(dataAccepted || localHit || memoryHit || bypassHit) {
+      state.validMask := (state.validMask & ~written.asUInt) | reliable.asUInt
+      state.dirtyMask := state.dirtyMask | dirty.asUInt
+    }
   }
 }
