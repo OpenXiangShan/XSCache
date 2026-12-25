@@ -43,6 +43,7 @@ class MemInfo(implicit p: Parameters) extends BlockInfo {
 
 class MemEntry(implicit p: Parameters) extends TaskEntry {
   val failed = Bool()
+  val sent = Bool()
   val state      = new MemState()
   val data       = new DSBlock()
   val beatValids = Vec(beatSize, Bool())
@@ -80,6 +81,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     /* generate requests sent to the Slave Node. */
     val txreq = DecoupledIO(new Task())
     val txdat = DecoupledIO(new TaskWithData())
+    val sent = Flipped(Valid(UInt(TXNID_WIDTH.W)))
 
     /* bypass rdata when RAW conflict occurs */
     val bypassData = Vec(beatSize, ValidIO(new RespWithData()))
@@ -164,6 +166,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.valid := true.B
     entry.state := alloc_s6.bits.state
     entry.failed := false.B
+    entry.sent := false.B
     entry.task := alloc_s6.bits.task
     entry.data := alloc_s6.bits.data.get
     entry.beatValids := VecInit(Seq.fill(beatSize)(true.B))
@@ -174,6 +177,7 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.valid := true.B
     entry.state := alloc_s4.bits.state
     entry.failed := false.B
+    entry.sent := false.B
     entry.task := alloc_s4.bits.task
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
   }
@@ -284,11 +288,21 @@ class MemUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     entry.state.s_issueDat := true.B
   }
 
-  buffer.foreach { e =>
-    val will_free = e.valid && e.task.chiOpcode === WriteNoSnpFull && e.state.s_issueReq && e.state.s_issueDat &&
-      e.state.w_dbid && e.state.w_comp && e.state.w_datRsp
-    when(will_free) {
-      e.valid := false.B
+  val sentTargets = buffer.map(entry => entry.valid && entry.state.s_issueDat && !entry.sent &&
+    entry.task.chiOpcode === WriteNoSnpFull && entry.task.reqID === io.sent.bits)
+  when(io.sent.valid) {
+    assert(PopCount(sentTargets) === 1.U, "Unmatched writeback tail")
+    buffer(OHToUInt(sentTargets)).sent := true.B
+  }
+
+  val finishedWrites = buffer.map { entry =>
+    val state = entry.state
+    entry.valid && entry.task.chiOpcode === WriteNoSnpFull && entry.sent &&
+      state.s_issueReq && state.s_issueDat && state.w_dbid && state.w_comp && state.w_datRsp
+  }
+  buffer.zip(finishedWrites).zipWithIndex.foreach { case ((entry, done), index) =>
+    when(done && (!entry.failed || (io.fault.fire && faultIdx === index.U))) {
+      entry.valid := false.B
     }
   }
 
