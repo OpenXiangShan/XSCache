@@ -21,7 +21,7 @@ import chisel3._
 import chisel3.util._
 import utility._
 import org.chipsalliance.cde.config.Parameters
-import xscache.chi.{CHIREQ, SAM}
+import xscache.chi.{CHIREQ, HasCHIOpcodes, SAM}
 
 class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   // val blockSinkBReqEntrance = Bool()
@@ -30,7 +30,7 @@ class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   def apply() = 0.U.asTypeOf(this)
 }
 
-class TXREQ(implicit p: Parameters) extends CoupledL2Module {
+class TXREQ(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val io = IO(new Bundle() {
     val pipeReq = Flipped(DecoupledIO(new CHIREQ()))
     val mshrReq = Flipped(DecoupledIO(new CHIREQ()))
@@ -77,7 +77,9 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
 
   // Decoupled2LCredit(queue.io.deq, io.out)
   io.out <> queue.io.deq
-  io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
-  io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
+  val request = queue.io.deq.bits
+  val atomic = request.opcode >= AtomicLoad_ADD && request.opcode <= AtomicCompare
+  io.out.bits.tgtID := Mux(atomic && !request.allowRetry, request.tgtID, SAM(sam).lookup(io.out.bits.addr))
+  io.out.bits.size := Mux(atomic, request.size, log2Ceil(blockBytes).U(SIZE_WIDTH.W))
   io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)
 }
