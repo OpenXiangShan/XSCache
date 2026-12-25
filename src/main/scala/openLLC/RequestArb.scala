@@ -157,6 +157,12 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     eligible := !isolated(candidate) && !pipeConflict(candidate) && !atomicConflict &&
       !busyWrite(candidate, refill = true) && roomForWrite && eligibleWays(candidate.set).orR
   }
+  respInfo.zip(io.installEligible).foreach { case (item, eligible) =>
+    val candidate = item.bits
+    eligible := !pipeConflict(candidate) &&
+      (candidate.wayValid || (roomForWrite && eligibleWays(candidate.set).orR))
+  }
+
 
   def addrConnect(lset: UInt, ltag: UInt, rset: UInt, rtag: UInt) = {
     assert(lset.getWidth + ltag.getWidth == rset.getWidth + rtag.getWidth)
