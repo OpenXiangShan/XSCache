@@ -132,6 +132,11 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   val canAlloc_s4 = alloc_s4.valid && !full_s4
 
   // Task_s6 can only be CompData
+  val atomicAlloc = canAlloc_s4 && alloc_s4.bits.task.amoLookup
+  val generations = RegInit(VecInit(Seq.fill(mshrs.response)(false.B)))
+  io.allocOwner.index := insertIdx_s4
+  io.allocOwner.generation := !generations(insertIdx_s4)
+
   when(canAlloc_s6) {
     val entry = buffer(insertIdx_s6)
     entry.valid := true.B
@@ -149,6 +154,12 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     entry.task := alloc_s4.bits.task
     entry.beatValids := VecInit(Seq.fill(beatSize)(false.B))
     entry.is_miss := alloc_s4.bits.is_miss
+    when(atomicAlloc) {
+      generations(insertIdx_s4) := io.allocOwner.generation
+      entry.task.owner := io.allocOwner
+      entry.atomic := 0.U.asTypeOf(new AtomicState)
+      entry.atomic.localPending := !alloc_s4.bits.is_miss
+    }
   }
 
   assert(!(full_s6 && alloc_s6.valid || full_s4 && alloc_s4.valid) , "ResponseBuf overflow")
