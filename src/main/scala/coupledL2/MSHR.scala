@@ -330,7 +330,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   val release_valid2 = !state.s_reissue.getOrElse(false.B) && !state.w_releaseack && gotRetryAck && gotPCrdGrant
   // Theoretically, data to be released is saved in ReleaseBuffer, so Acquire can be sent as soon as req enters mshr
   // For cmo_clean/flush, dirty data should be released downward first, then Clean req can be sent
-  io.tasks.txreq.valid := !state.s_acquire && !(cmo_cbo && (!state.w_rprobeacklast || !state.w_releaseack || !state.s_cmometaw || !state.s_cbwrdata.get)) || 
+  val canIssue = !cleanup && (!req.atomic.hasOperand || state.w_rprobeacklast)
+  io.tasks.txreq.valid := !state.s_acquire && canIssue &&
+                          !(cmo_cbo && (!state.w_rprobeacklast || !state.w_releaseack || !state.s_cmometaw || !state.s_cbwrdata.get)) ||
                           !state.s_reissue.getOrElse(false.B) && !state.w_grant && gotRetryAck && gotPCrdGrant ||
                           release_valid2
   val rcompack_valid = !state.s_rcompack.get && state.w_grant &&
@@ -483,6 +485,22 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     oa.lpIDWithPadding := 0.U
     oa.excl := false.B
     oa.snoopMe := false.B
+    when (remoteAtomic) {
+      oa.opcode := MuxLookup(req.atomic.kind, AtomicSwap)(Seq(
+        L2Atomic.add  -> AtomicLoad_ADD,
+        L2Atomic.and  -> AtomicLoad_CLR,
+        L2Atomic.xor  -> AtomicLoad_EOR,
+        L2Atomic.or   -> AtomicLoad_SET,
+        L2Atomic.max  -> AtomicLoad_SMAX,
+        L2Atomic.min  -> AtomicLoad_SMIN,
+        L2Atomic.maxu -> AtomicLoad_UMAX,
+        L2Atomic.minu -> AtomicLoad_UMIN,
+        L2Atomic.cas  -> AtomicCompare
+      ))
+      oa.addr := Cat(req.tag, req.set, req.off)
+      oa.size := req.size + (req.atomic.kind === L2Atomic.cas)
+      oa.expCompAck := false.B
+    }
     oa.traceTag := false.B
     oa.mpam.foreach(_ := MPAM(oa.ns))
     oa
