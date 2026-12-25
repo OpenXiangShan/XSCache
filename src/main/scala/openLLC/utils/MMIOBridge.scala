@@ -36,6 +36,16 @@ class MMIODiverger(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
   def datFromMMIO(dat: CHIDAT): Bool =
     dat.opcode === NonCopyBackWrData && (!cacheParams.enableAtomic.B || dat.txnID(TXNID_WIDTH - 1))
 
+  val uncacheRsp = io.out.uncache.rx.rsp
+  val taggedRsp = WireInit(uncacheRsp.bits)
+  val writeResponse = uncacheRsp.bits.opcode === CompDBIDResp || uncacheRsp.bits.opcode === DBIDResp ||
+    uncacheRsp.bits.opcode === Comp
+  when(cacheParams.enableAtomic.B && writeResponse) {
+    when(uncacheRsp.fire) {
+      assert(!uncacheRsp.bits.dbID(DBID_WIDTH - 1), "MMIO DBID exceeds the reserved namespace")
+    }
+    taggedRsp.dbID := Cat(true.B, uncacheRsp.bits.dbID(DBID_WIDTH - 2, 0))
+  }
 
   val mmioReqArb = Module(new FastArbiter(new CHIREQ(), numRNs))
   val mmioDatArb = Module(new FastArbiter(new CHIDAT(), numRNs))
@@ -86,7 +96,7 @@ class MMIODiverger(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
       receiptQueue.io.deq.bits,
       Mux(
         io.out.uncache.rx.rsp.valid && io.out.uncache.rx.rsp.bits.tgtID === i.U,
-        io.out.uncache.rx.rsp.bits,
+        taggedRsp,
         out.rx.rsp.bits
       )
     )
