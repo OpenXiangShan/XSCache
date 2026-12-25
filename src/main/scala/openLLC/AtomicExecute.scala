@@ -43,5 +43,19 @@ trait AtomicExecute { this: ResponseUnit =>
       selected.atomic.phase := AtomicPhase.executing
     }
 
+    val result = alu.io.out.bits
+    val sink = buffer(result.owner.index)
+    val sinkTask = sink.task
+    val sinkWidth = Atomic.width(sinkTask.chiOpcode, sinkTask.size)
+    alu.io.out.ready := true.B
+    when(alu.io.out.fire) {
+      assert(sink.isAtomic && sinkTask.owner.asUInt === result.owner.asUInt &&
+        sink.atomic.phase === AtomicPhase.executing, "Stale atomic result")
+      when(result.didWrite) {
+        sink.data := Atomic.merge(sink.data.asUInt, result.next, sinkTask.off, sinkWidth).asTypeOf(new DSBlock)
+        sinkTask.amoDirty := true.B
+      }
+      sink.atomic.phase := AtomicPhase.readyInstall
+    }
   }
 }
