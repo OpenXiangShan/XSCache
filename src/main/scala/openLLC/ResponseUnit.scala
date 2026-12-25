@@ -358,9 +358,14 @@ class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes 
     entry.state.s_comp := true.B
   }
 
-  txrspArb.io.in.zip(buffer).zip(isRead).foreach { case ((in, e), r) =>
-    in.valid := e.valid && e.state.w_datRsp && e.state.w_snpRsp && e.state.w_comp && e.state.s_urgentRead &&
-      !e.state.s_comp && !r
+  val rspBlocked = RegNext(txrsp.valid && !txrsp.ready, false.B)
+  val rspHeld = RegEnable(txrspArb.io.chosen, txrsp.valid && !txrsp.ready)
+  txrspArb.io.in.zip(buffer).zipWithIndex.foreach { case ((in, e), index) =>
+    val regular = e.state.w_datRsp && e.state.w_snpRsp && e.state.w_comp && e.state.s_urgentRead && !isRead(index)
+    val grantOrStore = !e.atomic.granted ||
+      (Atomic.isStore(e.task.chiOpcode) && e.atomic.phase === AtomicPhase.complete)
+    in.valid := e.valid && !e.state.s_comp && (!rspBlocked || rspHeld === index.U) &&
+      Mux(e.isAtomic, grantOrStore, regular)
     in.bits := e.task
   }
   txrspArb.io.out.ready := txrsp.ready
