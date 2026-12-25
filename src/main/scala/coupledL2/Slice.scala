@@ -98,6 +98,12 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.ASet := reqBuf.io.ASet
   reqArb.io.sinkA <> reqBuf.io.out
   reqArb.io.sinkB <> rxsnp.io.task
+  io.reservation.snoop.valid := reqArb.io.sinkB.fire
+  io.reservation.snoop.bits := Cat(reqArb.io.sinkB.bits.tag, reqArb.io.sinkB.bits.set)
+  io.reservation.discard := mainPipe.io.discard
+  io.reservation.reserve := mainPipe.io.reserve
+  io.reservation.consume := mainPipe.io.consume
+  mainPipe.io.reservation := io.reservation.current
   reqArb.io.sinkC <> sinkC.io.task
   reqArb.io.mshrTask <> mshrCtl.io.mshrTask
   reqArb.io.fromMSHRCtl := mshrCtl.io.toReqArb
