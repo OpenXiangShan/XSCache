@@ -107,8 +107,11 @@ class RefillUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
     val clients_hit = entry.dirResult.clients.hit
     val clients_meta = entry.dirResult.clients.meta
 
+    val knownClient = clients_meta.zipWithIndex.map { case (meta, index) =>
+      meta.valid && responseData.srcID === index.U
+    }.reduce(_ || _)
     assert(
-      !isWrite || inv_CBWrData || clients_hit && clients_meta(responseData.srcID).valid,
+      !isWrite || inv_CBWrData || clients_hit && knownClient,
       "Non-exist block release?(addr: 0x%x)",
       Cat(entry.task.tag, entry.task.set, entry.task.bank, entry.task.off)
     )
