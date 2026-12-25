@@ -88,5 +88,15 @@ trait AtomicExecute { this: ResponseUnit =>
       entry
     }
     io.installData := installing(io.installRead.bits, io.installRead.valid).data
+    val check = io.feedback.check
+    val checked = installing(check.bits.owner, check.valid)
+    when(check.valid) {
+      when(check.bits.retry) {
+        checked.atomic.phase := AtomicPhase.readyInstall
+      }.otherwise {
+        checked.task.wayValid := true.B
+        checked.task.way := check.bits.way
+      }
+    }
   }
 }
