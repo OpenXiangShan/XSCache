@@ -525,6 +525,7 @@ class MainPipe(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
 
   val req_drop_s4 = !dataUnready_s4 && !cleanSelfDirty_s4
 
+  pipeInfo.lookups := VecInit(Seq(task_s2.bits.amoLookup, lookup_s3, lookup_s4))
   pipeInfo.s4_valid := task_s4.valid
   pipeInfo.s4_tag := task_s4.bits.tag
   pipeInfo.s4_set := task_s4.bits.set
