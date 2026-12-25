@@ -97,6 +97,18 @@ class RequestArb(entries: Int = 8)(implicit p: Parameters) extends LLCModule wit
     }.reduce(_ || _)
   }
 
+  def isolated(candidate: BlockInfo): Bool = io.faults.map { record =>
+    record.valid && Cat(record.bits.task.tag, record.bits.task.set) === Cat(candidate.tag, candidate.set)
+  }.reduce(_ || _)
+
+  def independentConflict(candidate: BlockInfo): Bool = {
+    def overlaps(info: BlockInfo): Bool = sameLine(candidate, info) || candidate.reqID === info.reqID
+    isolated(candidate) || pipeConflict(candidate) || busyWrite(candidate, refill = false) ||
+      refillInfo.map(item => item.valid && overlaps(item.bits)).reduce(_ || _) ||
+      respInfo.map(item => item.valid && overlaps(item.bits)).reduce(_ || _) ||
+      snpInfo.map(item => item.valid && overlaps(item.bits)).reduce(_ || _) ||
+      memInfo.map(item => item.valid && item.bits.reqID === candidate.reqID).reduce(_ || _)
+  }
 
   // Since the stages within the MainPipe are non-blocking, when the sum of the requests being processed
   // in the buffer and the potential requests that might occupy the buffer in the MainPipe exceeds the 
