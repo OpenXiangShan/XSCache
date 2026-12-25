@@ -58,13 +58,21 @@ class ResponseInfo(implicit p: Parameters) extends BlockInfo {
   val is_miss = Bool()
 }
 
-class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
+class ResponseUnit(implicit p: Parameters) extends LLCModule with HasCHIOpcodes with AtomicCollect with AtomicExecute {
   val io = IO(new Bundle() {
     /* Comp(DBIDResp/Data) request from MainPipe */
     val fromMainPipe = new Bundle() {
       val alloc_s4 = Flipped(ValidIO(new ResponseRequest(withData = false)))
       val alloc_s6 = Flipped(ValidIO(new ResponseRequest(withData = true)))
     }
+
+    val fault = Decoupled(new LineFault)
+    val allocOwner = Output(new AtomicOwner)
+    val feedback = Flipped(new AtomicFeedback)
+    val install = Decoupled(new Task)
+    val installEligible = Input(Vec(mshrs.response, Bool()))
+    val installRead = Flipped(Valid(new AtomicOwner))
+    val installData = Output(new DSBlock)
 
     /* response from downstream memory */
     val snRxdat = Flipped(ValidIO(new RespWithData()))
