@@ -102,6 +102,12 @@ class Slice()(implicit p: Parameters) extends LLCModule with HasCHIOpcodes {
   reqArb.io.snpInfo <> snpUnit.io.snpInfo
   reqArb.io.memInfo <> memUnit.io.memInfo
 
+  mainPipe.io.allocOwner := responseUnit.io.allocOwner
+  responseUnit.io.feedback <> mainPipe.io.feedback
+  responseUnit.io.installRead <> reqArb.io.installRead_s2
+  val readInstall = reqArb.io.installRead_s2.valid
+  val installData_s3 = RegEnable(responseUnit.io.installData, readInstall)
+  mainPipe.io.installData_s4 := RegEnable(installData_s3, RegNext(readInstall, false.B))
   mainPipe.io.taskFromArb_s2 <> reqArb.io.taskToPipe_s2
   mainPipe.io.dirResp_s3 <> directory.io.resp.bits
   mainPipe.io.refillBufResp_s4 := RegEnable(
