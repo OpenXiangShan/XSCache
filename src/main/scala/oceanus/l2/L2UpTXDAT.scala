@@ -52,7 +52,6 @@ class L2UpTXDATLane(implicit val p: Parameters) extends Bundle with HasCCHIParam
 
   val prepare = Input(Bool())
   val pair    = Input(Bool())
-  val launch  = Input(Bool())
   val direct  = Input(Bool())
 }
 
@@ -71,7 +70,6 @@ class L2TSHRReturnPort(paired: Boolean)(implicit p: Parameters) extends Bundle {
       input.upper   := tshr.io.UpTXDAT_upper.get
       input.prepare := tshr.io.UpTXDAT_prepare.get
       input.pair    := tshr.io.UpTXDAT_pair.get
-      input.launch  := tshr.io.UpTXDAT_launch.get
       input.direct  := tshr.io.UpTXDAT_direct.get
       tshr.io.UpTXDAT.ready := input.ready
     }
@@ -102,15 +100,15 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   })
 
   // -- Reservation and beat ownership --------------------------------
-  // A booking at H advances through S1/S2/S3. Its lower beat is due at
-  // H+3; the accepted lower beat locks the same TSHR for the upper beat.
+  // A booking at H owns D0 at H+2. Accepting D0 locks the same TSHR
+  // for D1 at H+3. Both direct and ordinary bookings use these stages.
   val reservation_s1_oh = RegInit(0.U(numTSHRs.W))
   val reservation_s2_oh = RegInit(0.U(numTSHRs.W))
-  val reservation_s3_oh = RegInit(0.U(numTSHRs.W))
   reservation_s2_oh := reservation_s1_oh
-  reservation_s3_oh := reservation_s2_oh
-  val reservation_busy = reservation_s1_oh | reservation_s2_oh | reservation_s3_oh
+  val reservation_busy = reservation_s1_oh | reservation_s2_oh
   val beat_upper_owner_oh = RegInit(0.U(numTSHRs.W))
+  val beat_upper_valid = RegInit(false.B)
+  val reservation_due_valid = RegNext(reservation_s1_oh.orR, false.B)
 
   // -- Ordinary lookahead --------------------------------------------
   // Prepare includes the last beat being issued this cycle. Select now
@@ -120,7 +118,7 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   val ordinary_rr_mask = RegInit(0.U(numTSHRs.W))
   val ordinary_owner_oh = RegInit(0.U(numTSHRs.W))
   val ordinary_select_oh = L2UpTXDAT.select(ordinary_candidates, ordinary_rr_mask)
-  val ordinary_fire = io.UpTXDAT.fire && !beat_upper_owner_oh.orR && !reservation_s3_oh.orR
+  val ordinary_fire = io.UpTXDAT.fire && !beat_upper_valid && !reservation_due_valid
 
   when (!ordinary_owner_oh.orR && ordinary_candidates.orR) {
     ordinary_rr_mask := L2UpTXDAT.nextMask(ordinary_select_oh)
@@ -132,73 +130,64 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   }
 
   // -- Direct DS hits -------------------------------------------------
-  // The DS launch is already one-hot. With no backlog a qualified hit
-  // bypasses priority selection. Retain a losing offer until it is booked;
-  // contention must not turn a direct hit into an unhinted ordinary line.
+  // Capture the owner locally before offering it to the global scheduler.
+  // The earliest candidate appears at DS launch. Its data enters the TSHR
+  // buffer three cycles later, so booking on the launch cycle is too early
+  // for a two-cycle hint. Keep a losing owner until its pair is booked.
   val direct_eligible = VecInit(io.tshr.map(_.direct)).asUInt
-  val direct_launch_oh = VecInit(io.tshr.map(_.launch)).asUInt
   val direct_candidates = direct_eligible & ~reservation_busy & ~beat_upper_owner_oh
-  val direct_has_backlog = RegNext(direct_candidates.orR, false.B)
-  val direct_bypass = !direct_has_backlog && (direct_eligible & direct_launch_oh).orR
   val direct_rr_mask = RegInit(0.U(numTSHRs.W))
-  val direct_pending_oh = RegInit(0.U(numTSHRs.W))
+  val direct_owner_oh = RegInit(0.U(numTSHRs.W))
   val direct_select_oh = L2UpTXDAT.select(direct_candidates, direct_rr_mask)
-  val direct_owner_oh = Mux(direct_pending_oh.orR, direct_pending_oh, direct_launch_oh)
 
-  when (!direct_pending_oh.orR && direct_candidates.orR && !direct_bypass) {
-    direct_rr_mask := L2UpTXDAT.nextMask(direct_select_oh)
-  }
   when (io.schedule.bookDirect) {
-    direct_pending_oh := 0.U
-  }.elsewhen (!direct_pending_oh.orR) {
-    direct_pending_oh := Mux(direct_bypass, direct_launch_oh, direct_select_oh)
+    direct_owner_oh := 0.U
+  }.elsewhen (!direct_owner_oh.orR && direct_candidates.orR) {
+    direct_owner_oh := direct_select_oh
+    direct_rr_mask := L2UpTXDAT.nextMask(direct_select_oh)
   }
 
   // -- Slice nominations and global booking feedback ------------------
-  private def offer(dest: ValidIO[L2DataOffer], selected: UInt, valid: Bool): Unit = {
-    dest.valid := valid
+  private def offer(dest: ValidIO[L2DataOffer], selected: UInt): Unit = {
+    dest.valid := selected.orR
     dest.bits.target := Mux1H(selected, io.tshr.map(_.header.TgtID))
     dest.bits.txnId := Mux1H(selected, io.tshr.map(_.header.TxnID))
   }
-  offer(io.schedule.ordinary, ordinary_owner_oh, ordinary_owner_oh.orR)
-  offer(io.schedule.direct, direct_owner_oh, direct_pending_oh.orR || direct_bypass)
+  offer(io.schedule.ordinary, ordinary_owner_oh)
+  offer(io.schedule.direct, direct_owner_oh)
   reservation_s1_oh := Mux(io.schedule.bookDirect, direct_owner_oh,
                         Mux(io.schedule.bookOrdinary, ordinary_owner_oh, 0.U))
 
   // -- Beat selection and flat payload mux ----------------------------
   // Priority: finish an existing pair, honor a due booking, then serve
   // ordinary traffic. Only an actual transfer advances the beat phase.
-  val beat_owner_oh = Mux(beat_upper_owner_oh.orR, beat_upper_owner_oh,
-                      Mux(reservation_s3_oh.orR, reservation_s3_oh, ordinary_owner_oh))
-  io.UpTXDAT.valid := beat_owner_oh.orR
-  io.UpTXDAT.bits.excludeAs[FlitDnDATWithoutData](_.Data) :<= Mux1H(beat_owner_oh, io.tshr.map(_.header))
+  // The phase bits avoid a 32-way reduction on the payload path. Reuse
+  // the same one-hot selects for the header and the TSHR acknowledgement.
+  val beat_lower_select_oh = reservation_s2_oh |
+    Mux(beat_upper_valid || reservation_due_valid, 0.U, ordinary_owner_oh)
+  val beat_upper_select_oh = beat_upper_owner_oh
+  val beat_owner_oh = beat_lower_select_oh | beat_upper_select_oh
+
+  when (io.UpTXDAT.fire) {
+    beat_upper_owner_oh := beat_lower_select_oh
+    beat_upper_valid := !beat_upper_valid
+  }
   io.tshr.zipWithIndex.foreach { case (lane, i) =>
     lane.ready := beat_owner_oh(i) && io.UpTXDAT.ready
   }
-
-  // Keep the phase flags parallel to the one-hot owners. This avoids a
-  // serial beat mux on each TSHR's wide data path.
-  val beat_upper_valid = RegInit(false.B)
-  val reservation_due_valid = RegNext(reservation_s2_oh.orR, false.B)
-  when (io.UpTXDAT.fire) {
-    beat_upper_owner_oh := Mux(beat_upper_owner_oh.orR, 0.U, beat_owner_oh)
-    beat_upper_valid := !beat_upper_valid
-  }
-  val beat_lower_select_oh = reservation_s3_oh |
-    Mux(beat_upper_valid || reservation_due_valid, 0.U, ordinary_owner_oh)
-  val beat_upper_select_oh = beat_upper_owner_oh
+  io.UpTXDAT.valid := beat_owner_oh.orR
+  io.UpTXDAT.bits.excludeAs[FlitDnDATWithoutData](_.Data) :<= Mux1H(beat_owner_oh, io.tshr.map(_.header))
   io.UpTXDAT.bits.Data := Mux1H(beat_lower_select_oh, io.tshr.map(_.lower)) |
                           Mux1H(beat_upper_select_oh, io.tshr.map(_.upper))
 
   // -- Local invariants ------------------------------------------------
   val pair_ready = VecInit(io.tshr.map(_.pair)).asUInt
   assert((ordinary_owner_oh & ~pair_ready) === 0.U)
-  assert((direct_pending_oh & ~direct_candidates) === 0.U)
-  assert(PopCount(direct_launch_oh) <= 1.U)
+  assert((direct_owner_oh & ~direct_candidates) === 0.U)
   assert(!(io.schedule.bookDirect && io.schedule.bookOrdinary))
-  assert(beat_upper_valid === beat_upper_owner_oh.orR && reservation_due_valid === reservation_s3_oh.orR)
-  when (reservation_s3_oh.orR) {
-    assert(!beat_upper_owner_oh.orR && io.UpTXDAT.fire && (pair_ready & reservation_s3_oh).orR)
+  assert(beat_upper_valid === beat_upper_owner_oh.orR && reservation_due_valid === reservation_s2_oh.orR)
+  when (reservation_s2_oh.orR) {
+    assert(!beat_upper_owner_oh.orR && io.UpTXDAT.fire && (pair_ready & reservation_s2_oh).orR)
   }
   when (io.UpTXDAT.valid) {
     assert(PopCount(Cat(beat_upper_select_oh, beat_lower_select_oh)) === 1.U)
@@ -222,36 +211,38 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     val l1Hint = Vec(numHintPorts, Valid(new L2L1Hint))
   })
 
+  // Exchange routes each DCache link to exactly one port. The slice has
+  // already decoded its destination; still check that contract below.
   private def matches(nid: Int, offer: ValidIO[L2DataOffer]): Bool =
-    offer.valid && offer.bits.target === nid.U
+    if (numPorts == 1) offer.valid else offer.valid && offer.bits.target === nid.U
 
   // -- Port reservations and slice availability -----------------------
-  // H: book a pair. H+1/S1: block adjacent bookings. H+2/S2: block
-  // ordinary starts that would overlap. H+3/S3: send D0. H+4: send D1.
+  // H: book a pair. H+1/S1: block adjacent bookings and ordinary starts
+  // that would overlap D0. H+2/S2: send D0. H+3: send D1.
   private def emptyOwners = VecInit(Seq.fill(numPorts)(0.U(numSlices.W)))
   val port_booking_oh = Wire(Vec(numPorts, UInt(numSlices.W)))
   val port_winner_oh = Wire(Vec(numPorts, UInt(numSlices.W)))
   val port_accept_oh = Wire(Vec(numPorts, UInt(numSlices.W)))
   val port_reservation_s1_oh = RegInit(emptyOwners)
   val port_reservation_s2_oh = RegInit(emptyOwners)
-  val port_reservation_s3_oh = RegInit(emptyOwners)
   val port_upper_owner_oh = RegInit(emptyOwners)
 
   port_reservation_s1_oh := port_booking_oh
   port_reservation_s2_oh := port_reservation_s1_oh
-  port_reservation_s3_oh := port_reservation_s2_oh
 
   val slice_busy_s1 = port_reservation_s1_oh.reduce(_ | _)
   val slice_busy_s2 = port_reservation_s2_oh.reduce(_ | _)
-  val slice_busy_s3 = port_reservation_s3_oh.reduce(_ | _)
-  val slice_occupied = port_upper_owner_oh.reduce(_ | _) | slice_busy_s2 | slice_busy_s3
+  val slice_occupied = port_upper_owner_oh.reduce(_ | _) | slice_busy_s1 | slice_busy_s2
+  val port_occupied = portNIDs.indices.map { j =>
+    port_upper_owner_oh(j).orR || port_reservation_s1_oh(j).orR || port_reservation_s2_oh(j).orR
+  }
   val slice_booked = port_booking_oh.reduce(_ | _)
   val slice_use_ordinary = Wire(Vec(numSlices, Bool()))
 
   // -- Per-slice class selection and fairness -------------------------
   // Ordinary pairs normally transmit immediately. If a reservation blocks
   // the next start, or a blocked pair has waited eight cycles, allow it to
-  // compete for H+3. Limit consecutive ordinary bookings to two while a
+  // compete for H+2. Limit consecutive ordinary bookings to two while a
   // direct offer waits. A lost arbitration retries the same class.
   if (precise) {
     val slice_wait_count = RegInit(VecInit(Seq.fill(numSlices)(0.U(4.W))))
@@ -260,20 +251,20 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     val slice_retry_ordinary = Reg(Vec(numSlices, Bool()))
 
     io.schedule.zipWithIndex.foreach { case (link, s) =>
-      val next_busy = slice_busy_s2(s) || portNIDs.indices.map { j =>
-        matches(portNIDs(j), link.ordinary) && port_reservation_s2_oh(j).orR
+      val next_busy = slice_busy_s1(s) || portNIDs.indices.map { j =>
+        matches(portNIDs(j), link.ordinary) && port_reservation_s1_oh(j).orR
       }.reduce(_ || _)
       val unavailable = slice_occupied(s) || portNIDs.indices.map { j =>
-        matches(portNIDs(j), link.ordinary) && (port_upper_owner_oh(j).orR ||
-          port_reservation_s2_oh(j).orR || port_reservation_s3_oh(j).orR)
+        matches(portNIDs(j), link.ordinary) && port_occupied(j)
       }.reduce(_ || _)
       val urgent = link.ordinary.valid && (next_busy || (slice_wait_count(s)(3) && unavailable))
       slice_use_ordinary(s) := Mux(slice_retry(s), slice_retry_ordinary(s),
         urgent && (!slice_ordinary_streak(s)(1) || !link.direct.valid))
       slice_retry(s) := (slice_use_ordinary(s) || link.direct.valid) && !slice_booked(s)
       slice_retry_ordinary(s) := slice_use_ordinary(s)
+      assert(!slice_use_ordinary(s) || (link.ordinary.valid && unavailable))
 
-      val immediate = io.slice(s).ready && !io.slice(s).bits.DataID.orR && !slice_busy_s3(s)
+      val immediate = io.slice(s).ready && !io.slice(s).bits.DataID.orR && !slice_busy_s2(s)
       when (immediate || link.bookOrdinary || !link.ordinary.valid) {
         slice_wait_count(s) := 0.U
       }.elsewhen (!slice_wait_count(s)(3)) {
@@ -295,8 +286,8 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     io.slice(s).ready := port_accept_oh.map(_(s)).reduce(_ || _)
     link.bookDirect := slice_booked(s) && !slice_use_ordinary(s)
     link.bookOrdinary := slice_booked(s) && slice_use_ordinary(s)
-    assert(!link.ordinary.valid || portNIDs.map(matches(_, link.ordinary)).reduce(_ || _))
-    assert(!link.direct.valid || portNIDs.take(numHintPorts).map(matches(_, link.direct)).foldLeft(false.B)(_ || _))
+    assert(!link.ordinary.valid || portNIDs.map(nid => link.ordinary.bits.target === nid.U).reduce(_ || _))
+    assert(!link.direct.valid || portNIDs.take(numHintPorts).map(nid => link.direct.bits.target === nid.U).foldLeft(false.B)(_ || _))
     assert(PopCount(port_winner_oh.map(_(s))) <= 1.U)
     assert(PopCount(port_booking_oh.map(_(s))) <= 1.U)
   }
@@ -319,11 +310,14 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     when (book) { port_booking_rr_mask(j) := L2UpTXDAT.nextMask(booking_select_oh) }
 
     // An immediate pair needs this cycle and the next on both the port
-    // and the slice. With hints off the sink may stall: hold the winner.
+    // and the slice. Ordinary bookings only compete when that pair cannot
+    // start. A lost booking meets either S1 (another winner) or S2 (the
+    // prior S1 blocked it), so a retry still cannot start immediately.
+    // Keep class arbitration off the ready and wide payload paths.
     val ordinary_candidates = VecInit(io.schedule.zipWithIndex.map { case (link, s) =>
-      !slice_occupied(s) && !slice_use_ordinary(s) && matches(nid, link.ordinary)
+      !slice_occupied(s) && matches(nid, link.ordinary)
     }).asUInt
-    val free = !port_upper_owner_oh(j).orR && !port_reservation_s2_oh(j).orR && !port_reservation_s3_oh(j).orR
+    val free = !port_occupied(j)
     val ordinary_req = Mux(free, ordinary_candidates, 0.U)
     val ordinary_select_oh = L2UpTXDAT.select(ordinary_req, port_ordinary_rr_mask(j))
     val ordinary_fire = free && port.fire
@@ -339,9 +333,10 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
 
     // -- Beat ownership and payload routing ---------------------------
     val upper = port_upper_owner_oh(j)
-    val due = port_reservation_s3_oh(j)
+    val due = port_reservation_s2_oh(j)
     val winner = port_winner_oh(j)
-    winner := Mux(upper.orR, upper, Mux(due.orR, due, port_ordinary_oh(j)))
+    winner := upper | due | port_ordinary_oh(j)
+    assert(PopCount(Cat(upper, due, port_ordinary_oh(j))) <= 1.U)
     port.valid := winner.orR
     port.bits := Mux1H(winner, io.slice.map(_.bits))
     port_accept_oh(j) := Mux(port.ready, winner, 0.U)
@@ -351,7 +346,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     // same-cycle ordinary winner without adding a data pipeline stage.
     val first = port.fire && !upper.orR
     port_fixed_route_oh.foreach { route =>
-      route(j) := Mux(first, winner, port_reservation_s2_oh(j))
+      route(j) := Mux(first, winner, port_reservation_s1_oh(j))
       val payload_route_oh = route(j) | port_ordinary_oh(j)
       assert(payload_route_oh === winner)
       port.bits.Data := Mux1H(payload_route_oh, io.slice.map(_.bits.Data))
@@ -373,8 +368,8 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
       val hint = io.l1Hint(j)
       hint.valid := (port_booking_oh(j) & ~slice_use_ordinary.asUInt).orR
       hint.bits.txnId := Mux1H(port_booking_oh(j), io.schedule.map(_.direct.bits.txnId))
-      val hint_due = ShiftRegister(hint.valid, 3, false.B, true.B)
-      val hint_txn = ShiftRegister(hint.bits.txnId, 3)
+      val hint_due = ShiftRegister(hint.valid, 2, false.B, true.B)
+      val hint_txn = ShiftRegister(hint.bits.txnId, 2)
       when (hint_due) { assert(first && port.bits.TxnID === hint_txn) }
       when (RegNext(hint_due, false.B)) { assert(port.fire && upper.orR) }
     }
@@ -437,12 +432,10 @@ class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int
 
       dc.prepare := toDC && lane.prepare
       dc.direct  := toDC && lane.direct
-      dc.launch  := toDC && lane.launch
 
       type4.foreach { input =>
         input.prepare := toType4 && lane.prepare
         input.direct  := false.B
-        input.launch  := false.B
       }
 
       // A single TSHR can advance on only one return path per cycle.
