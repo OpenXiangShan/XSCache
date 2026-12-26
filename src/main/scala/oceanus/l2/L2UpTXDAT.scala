@@ -174,8 +174,17 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
       Mux(ordinary_fire || io.schedule.bookOrdinary, ordinary_owner_oh, 0.U))
     val direct_age = waitAge(direct_candidates, direct_pending_oh,
       Mux(io.schedule.bookDirect, direct_owner_oh, 0.U))
-    val ordinary_load = RegNext(PopCount(ordinary_candidates), 0.U)
-    val direct_load = RegNext(PopCount(direct_candidates), 0.U)
+    // Capture at most eight lanes per counter on the late S4 path.
+    // Sum the partial counts in parallel with the nominee's age mux.
+    // Both refer to exactly the same candidates as the prior cycle.
+    def registeredLoad(candidates: UInt): UInt = {
+      val groups = candidates.asBools.grouped(8).toSeq
+      val counts = groups.map(group => RegNext(PopCount(group), 0.U))
+      val total = VecInit(counts.map(_.pad(4))).reduceTree(_ +& _)
+      total(log2Ceil(numTSHRs + 1) - 1, 0)
+    }
+    val ordinary_load = registeredLoad(ordinary_candidates)
+    val direct_load = registeredLoad(direct_candidates)
     io.schedule.preferOrdinary := (ordinary_age +& ordinary_load) >= (direct_age +& direct_load)
     io.schedule.directPressure := direct_load >= 8.U
   } else {

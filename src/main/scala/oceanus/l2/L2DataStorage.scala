@@ -45,6 +45,7 @@ object L2DataStorage {
     val DSBufRdArbComp      = Bool()
     val DSBufRdResp         = Bool()
     val DSBufWbArbComp      = Bool()
+    val DSBufWbLaunch       = Bool()  // registered grant, valid on WB data capture
     val DSBufWbComp         = Bool()
   }
 
@@ -384,7 +385,10 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   launchNow := grantRd || grantAheadRd || grantEarlyRd || wbPending
   sramEn_r := launchNow
 
-  val winWbOH_r = RegEnable(winWbOH, 0.U(nMSHR.W), grantWb)
+  // Capture the RR choice independently of the late early-read veto.
+  // Only wbPending qualifies the captured winner in the following cycle.
+  val winWbOH_r = RegInit(0.U(nMSHR.W))
+  winWbOH_r := winWbOH
 
   val readLaunchWinnerOH = Mux(rawLevel2WinIsRd, winRdOH, winAheadRdOH)
   val launchWinnerOH = Mux(wbPending, winWbOH_r, readLaunchWinnerOH)
@@ -495,6 +499,8 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     t.TSHRID            := i.U
     // ArbComp: cycle N
     t.DSBufWbArbComp      := grantWb      && winWbOH(i)
+    t.DSBufWbLaunch       := wbPending && winWbOH_r(i)
+    assert(t.DSBufWbLaunch === RegNext(t.DSBufWbArbComp, false.B))
     t.DSBufRdArbComp      := grantRd      && winRdOH(i)
     t.DSBufAheadRdArbComp := grantAheadRd && winAheadRdOH(i)
     t.DSBufWbComp       := false.B

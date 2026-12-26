@@ -339,14 +339,19 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   val tshr_buffer_wen_RXDAT_0 = tshr_buffer_wen_UpRXDAT_0 || tshr_buffer_wen_DnRXDAT_0
   val tshr_buffer_wen_RXDAT_2 = tshr_buffer_wen_UpRXDAT_2 || tshr_buffer_wen_DnRXDAT_2
 
-  val tshr_buffer_commit = WireInit(false.B)
+  val tshr_buffer_commit_q = WireInit(false.B)
 
   val tshr_buffer_drop = WireInit(false.B)
 
   val tshr_buffer_halfWritten_0_q = RegInit(false.B)
   val tshr_buffer_halfWritten_2_q = RegInit(false.B)
 
-  val tshr_buffer_fullModified_q = RegInit(false.B)
+  // WB acceptance is known at the registered SRAM launch. Mask the
+  // previous update here and carry that resolved value forward on idle.
+  // A commit still takes priority over data received in the grant cycle.
+  val tshr_buffer_fullModified_raw = RegInit(false.B)
+  val tshr_buffer_fullModified_q = tshr_buffer_fullModified_raw && !tshr_buffer_commit_q
+  tshr_buffer_fullModified_raw := tshr_buffer_fullModified_q
   val tshr_buffer_halfModified = tshr_buffer_halfWritten_0_q || tshr_buffer_halfWritten_2_q
   val tshr_buffer_modified = tshr_buffer_fullModified_q || tshr_buffer_halfModified
 
@@ -393,27 +398,27 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   when (tshr_buffer_wen_RXDAT_0) {
     when (tshr_buffer_halfWritten_2_q) {
       tshr_buffer_halfWritten_2_q := false.B
-      tshr_buffer_fullModified_q := true.B
+      tshr_buffer_fullModified_raw := true.B
       tshr_buffer_wen_last := true.B
     }.otherwise {
       tshr_buffer_halfWritten_0_q := true.B
-      tshr_buffer_fullModified_q := false.B
+      tshr_buffer_fullModified_raw := false.B
     }
   }
 
   when (tshr_buffer_wen_RXDAT_2) {
     when (tshr_buffer_halfWritten_0_q) {
       tshr_buffer_halfWritten_0_q := false.B
-      tshr_buffer_fullModified_q := true.B
+      tshr_buffer_fullModified_raw := true.B
       tshr_buffer_wen_last := true.B
     }.otherwise {
       tshr_buffer_halfWritten_2_q := true.B
-      tshr_buffer_fullModified_q := false.B
+      tshr_buffer_fullModified_raw := false.B
     }
   }
 
-  when (tshr_buffer_commit || tshr_buffer_drop) {
-    tshr_buffer_fullModified_q := false.B
+  when (tshr_buffer_drop) {
+    tshr_buffer_fullModified_raw := false.B
   }
 
   /*
@@ -994,7 +999,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   vPipeREQ.io.ds_rd_done := (if (paramL2.hitFastPathDsRespFlow) proxyDS.io.rd_done_flow
                              else                               proxyDS.io.rd_done)
 
-  tshr_buffer_commit := proxyDS.io.wb_accept
+  tshr_buffer_commit_q := proxyDS.io.wb_accepted_q
 
   tshr_wb_done_ds := proxyDS.io.wb_done
 
