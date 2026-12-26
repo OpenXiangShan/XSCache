@@ -4,6 +4,8 @@ import chisel3._
 import chisel3.util._
 import utility._
 import oceanus.chi.bundle._
+import oceanus.chi.opcode.CHIRNFOpcodesSNP
+import oceanus.chi.EnumCHIIssue
 import oceanus.compactchi._
 import oceanus.compactchi.CCHIOpcode._
 import oceanus.l2._
@@ -34,7 +36,7 @@ class L2TSHRConsts(sliceNum: Int)(implicit p: Parameters) extends L2SliceConsts(
 
 class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params
-    with HasCCHIParameters {
+    with HasCCHIParameters with CHIRNFOpcodesSNP {
 
   val io = IO(new Bundle {
 
@@ -475,7 +477,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   assert(!(tshr_buffer_wen_DnRXDAT_2 && tshr_buffer_halfWritten_UpRXDAT_2_q), "multiple source write on buffer from UpRXDAT then DnRXDAT (2, 2)")
   
 
-  // RBEs
+  // RBEs (request buffer entries)
   val rbeEVT = Module(new L2RBE(new FlitEVT /*TODO: strip PA here*/))
   val rbeSNP = Module(new L2RBE(new CHIBundleSNP /*TODO: strip PA here*/))
   val rbeEVB = Module(new L2RBE(new L2VPipeREQ.FlitEVB))
@@ -558,6 +560,37 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
                         vPipeREQ.io.free_next && vPipeEVT.io.free && vPipeSNP.io.free && tshr_inactive_rbe
                       else false.B)
 
+  // Only a fresh TSHR allocation triggered solely by SNP may start an implied read. Never convert
+  // the three progress-reserved entries into long-lived Stash refillers.
+  val allocated_by_snp_only = RegInit(false.B)
+
+  when (tshr_alloc) {
+    allocated_by_snp_only := io.fromAlloc.alloc.SNP &&
+                            !io.fromAlloc.alloc.EVT &&
+                            !io.fromAlloc.alloc.EVB &&
+                            !io.fromAlloc.alloc.REQ
+  }.elsewhen (tshr_reuse || rbeSNP.io.out.valid) {
+    allocated_by_snp_only := false.B
+  }
+
+  val stashOpcode = rbeSNP.io.out.bits.Opcode.get === CHI_SnpStashShared.U ||
+                    rbeSNP.io.out.bits.Opcode.get === CHI_SnpStashUnique.U
+
+  // A clientless clean shared hit can upgrade using the ordinary hit-way reservation.
+  val stashUpgrade = rbeSNP.io.out.bits.Opcode.get === CHI_SnpStashUnique.U &&
+    meta.hit && meta.state === L2Directory.MetaState.S && !meta.dirty && !meta.clients.asUInt.orR
+  val stashMiss = !meta.hit && meta.state === L2Directory.MetaState.I
+
+  val startStash = rbeSNP.io.out.valid && stashOpcode && allocated_by_snp_only && !tshr_enter &&
+    io.consts.tshrId < (paramL2.mshrSize - 3).U && (paramCHI.issue == EnumCHIIssue.E).B &&
+    (stashMiss || stashUpgrade) && !tshr_buffer_modified &&
+    vPipeREQ.io.free && vPipeEVT.io.free && vPipeSNP.io.free &&
+    !rbeREQ.io.valid && !rbeEVT.io.valid && !rbeEVB.io.valid
+
+  vPipeSNP.io.stashAllowed := startStash
+  vPipeSNP.io.stashUpgrade := stashUpgrade
+  vPipeSNP.io.stashHitDecision := vPipeREQ.io.stashHitDecision
+
   // connections between SNP vPipe and Snoop Agent
   snoopAgent.io.uopFromSNP.valid := vPipeSNP.io.toSA.SnpMakeInvalid ||
                                     vPipeSNP.io.toSA.SnpToInvalid ||
@@ -614,10 +647,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   vPipeEVT.io.UpRXDAT := io.UpRXDAT
 
   // connections between RBEs / RX and SNP vPipe
-  rbeEVT.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.EVT
-  rbeSNP.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.SNP
-  rbeEVB.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.EVB
-  rbeREQ.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.REQ
+  rbeEVT.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.EVT || vPipeSNP.io.stashToREQ.valid
+  rbeSNP.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.SNP || vPipeSNP.io.stashToREQ.valid
+  rbeEVB.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.EVB || vPipeSNP.io.stashToREQ.valid
+  rbeREQ.io.blockFromVPipe.SNP := vPipeSNP.io.blockRBE.REQ || vPipeSNP.io.stashToREQ.valid
 
   vPipeSNP.io.DnRXSNP := rbeSNP.io.out
 
@@ -630,7 +663,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   rbeEVB.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVB
   rbeREQ.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.REQ
 
-  vPipeREQ.io.UpRXREQ := rbeREQ.io.out
+  // The SNP owns this TSHR while handing off. Normal RBE requests cannot
+  // overlap the internal request; REQ receive state is ready before DataPull.
+  vPipeSNP.io.stashToREQ.ready := vPipeREQ.io.free && !rbeREQ.io.out.valid && !rbeEVB.io.out.valid
+  vPipeREQ.io.UpRXREQ.valid := rbeREQ.io.out.valid || vPipeSNP.io.stashToREQ.fire
+  vPipeREQ.io.UpRXREQ.bits := Mux(vPipeSNP.io.stashToREQ.fire,
+    vPipeSNP.io.stashToREQ.bits, rbeREQ.io.out.bits)
+  vPipeREQ.io.fromStashSNP := vPipeSNP.io.stashToREQ.fire
+  vPipeREQ.io.stashSnpRespSent := vPipeSNP.io.stashSnpRespSent
   vPipeREQ.io.UpRXEVB := rbeEVB.io.out
   vPipeREQ.io.UpRXEVB_before_dir := rbeEVB.io.outBeforeDirectory
 
@@ -1024,4 +1064,5 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   proxyDS.io.wb_cancel := vPipeREQ.io.ds_wb_cancel || vPipeSNP.io.ds_wb_cancel
   
   proxyDS.io.wb_aux := vPipeREQ.io.ds_wb_aux
+  vPipeREQ.io.ds_wb_done := proxyDS.io.wb_done
 }
