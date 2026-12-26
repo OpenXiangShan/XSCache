@@ -96,6 +96,7 @@ object L2UpTXDAT {
 // DCache and Type-4 traffic. A booking retains the TSHR, not a copy of its data.
 class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
+    val allocationOrder = Input(L2TSHRAge.matrix(numTSHRs))
     val tshr = Vec(numTSHRs, new L2UpTXDATLane)
     val schedule = new L2DataSchedule
     val UpTXDAT = Decoupled(new FlitDnDAT)
@@ -117,14 +118,12 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   // so an unreserved pair can fire as soon as both beats become valid.
   val ordinary_prepare = VecInit(io.tshr.map(_.prepare)).asUInt
   val ordinary_candidates = ordinary_prepare & ~reservation_busy
-  val ordinary_rr_mask = RegInit(0.U(numTSHRs.W))
   val ordinary_owner_oh = RegInit(0.U(numTSHRs.W))
-  val ordinary_select_oh = L2UpTXDAT.select(ordinary_candidates, ordinary_rr_mask)
+  // Charge service at nomination. A held offer keeps its owner while
+  // other candidates age, even if the global scheduler is backpressured.
+  val ordinary_select_oh = L2TSHRAge.oldestWaiting(ordinary_candidates, !ordinary_owner_oh.orR)
   val ordinary_fire = io.UpTXDAT.fire && !beat_upper_owner_oh.orR && !reservation_s3_oh.orR
 
-  when (!ordinary_owner_oh.orR && ordinary_candidates.orR) {
-    ordinary_rr_mask := L2UpTXDAT.nextMask(ordinary_select_oh)
-  }
   when (io.schedule.bookOrdinary || ordinary_fire) {
     ordinary_owner_oh := 0.U
   }.elsewhen (!ordinary_owner_oh.orR) {
@@ -140,14 +139,10 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   val direct_candidates = direct_eligible & ~reservation_busy & ~beat_upper_owner_oh
   val direct_has_backlog = RegNext(direct_candidates.orR, false.B)
   val direct_bypass = !direct_has_backlog && (direct_eligible & direct_launch_oh).orR
-  val direct_rr_mask = RegInit(0.U(numTSHRs.W))
   val direct_pending_oh = RegInit(0.U(numTSHRs.W))
-  val direct_select_oh = L2UpTXDAT.select(direct_candidates, direct_rr_mask)
+  val direct_select_oh = L2TSHRAge.oldest(direct_candidates, io.allocationOrder)
   val direct_owner_oh = Mux(direct_pending_oh.orR, direct_pending_oh, direct_launch_oh)
 
-  when (!direct_pending_oh.orR && direct_candidates.orR && !direct_bypass) {
-    direct_rr_mask := L2UpTXDAT.nextMask(direct_select_oh)
-  }
   when (io.schedule.bookDirect) {
     direct_pending_oh := 0.U
   }.elsewhen (!direct_pending_oh.orR) {
@@ -387,6 +382,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
 class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int)
                          (implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
+    val allocationOrder = Input(L2TSHRAge.matrix(numTSHRs))
     val tshr = Vec(numTSHRs, new L2TSHRReturnPort(layout.paired))
     val out = new L2SliceReturnPort(layout)
   })
@@ -401,17 +397,21 @@ class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int
     fastArb(io.tshr.map(_.beat.get), io.out.primary.data, Some("TSHRsToUpTXDAT"))
   } else if (!layout.affinity) {
     val sharedScheduler = Module(new L2UpTXDATLocal(numTSHRs))
+    sharedScheduler.io.allocationOrder := io.allocationOrder
     sharedScheduler.io.tshr.zip(io.tshr).foreach { case (input, port) => input <> port.lane.get }
     io.out.primary.data <> sharedScheduler.io.UpTXDAT
     io.out.primary.schedule.get <> sharedScheduler.io.schedule
   } else {
     // -- Independent local schedulers -----------------------------------
     val dcScheduler = Module(new L2UpTXDATLocal(numTSHRs))
+    dcScheduler.io.allocationOrder := io.allocationOrder
     io.out.primary.data <> dcScheduler.io.UpTXDAT
     io.out.primary.schedule.get <> dcScheduler.io.schedule
 
     val type4Scheduler = Option.when(layout.separateType4)(Module(new L2UpTXDATLocal(numTSHRs)))
     type4Scheduler.foreach { scheduler =>
+      // The Type-4 lane never nominates a direct hit.
+      scheduler.io.allocationOrder := 0.U
       io.out.type4.get.data <> scheduler.io.UpTXDAT
       io.out.type4.get.schedule.get <> scheduler.io.schedule
     }

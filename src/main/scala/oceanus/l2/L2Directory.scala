@@ -274,7 +274,6 @@ object L2Directory {
 class Directory(implicit val p: Parameters) extends Module with HasL2Params with HasCCHIParameters {
   private val config = L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width)
   require(config.metaWidth == new L2Directory.Meta().getWidth)
-  val MAX_AGE = 15.U(4.W)
   val idxW    = log2Ceil(nMSHR)
   private val enableDirStateProbe = p(L2SliceDirStateProbeEnableKey)
   private val blockRefillFaultMode = p(L2DirectoryBlockRefillFaultModeKey).U(2.W)
@@ -296,6 +295,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
 
   val io = IO(new Bundle {
+    val allocationOrder = Input(L2TSHRAge.matrix(nMSHR))
     val toDir   = Input(Vec(nMSHR, new L2Directory.PathToDirectory))
     val fromDir = Output(Vec(nMSHR, new L2Directory.PathFromDirectory))
     val tshrIdle = Input(Vec(nMSHR, Bool()))
@@ -432,21 +432,35 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   })
   val dirRdVec  = VecInit(io.toDir.map(_.DirRd))
 
-  // The engine already holds the complete address and candidate. No normal
-  // class age, write launch, or policy operation can preempt this read.
+  // Seven consecutive replacement grants may pass a waiting normal class.
+  // Reserve the next S1 slot before another retry can hide either the write
+  // releasing a way or the read needed to complete an eviction. Keep the
+  // ready path a function of state only; a stalled head stays in its queue.
   val req = io.replRead
   io.initialized := !initActive && !reset.asBool
-  req.ready := io.initialized
-  val grantReplRd = req.fire
-  val normalSlot = req.ready && !req.valid
   val anyDirRd = dirRdVec.asUInt.orR && !initActive
   val anyDirWb = dirWbVec.asUInt.orR && !initActive
-  val ageWb = RegInit(0.U(4.W))
-  val ageRd = RegInit(0.U(4.W))
-  val wbStarved = anyDirWb && ageWb === MAX_AGE
-  val rdStarved = anyDirRd && ageRd === MAX_AGE
-  val grantDirWb = normalSlot && anyDirWb && (!rdStarved || wbStarved)
-  val grantDirRd = normalSlot && anyDirRd && !grantDirWb
+  val dir_repl_bypasses = RegInit(0.U(3.W))
+  val dir_normal_turn = dir_repl_bypasses.andR
+  req.ready := io.initialized && !dir_normal_turn
+  val grantReplRd = req.fire
+  val normalSlot = io.initialized && !grantReplRd
+  when (grantReplRd && (anyDirRd || anyDirWb)) {
+    dir_repl_bypasses := dir_repl_bypasses + 1.U
+  }.otherwise {
+    dir_repl_bypasses := 0.U
+  }
+
+  // Read first on a new conflict. Repay the bypassed write on the next
+  // normal slot. A replacement read neither consumes nor clears this turn.
+  val dir_wb_owed = RegInit(false.B)
+  val grantDirWb = normalSlot && anyDirWb && (!anyDirRd || dir_wb_owed)
+  val grantDirRd = normalSlot && anyDirRd && (!anyDirWb || !dir_wb_owed)
+  when (grantDirRd || grantDirWb) {
+    dir_wb_owed := grantDirRd && anyDirWb
+  }
+  assert(!(dir_wb_owed && anyDirWb && grantDirRd), "Directory: write bypassed twice")
+
   val idleSlot = normalSlot && !anyDirWb && !anyDirRd
 
   // S1 can borrow an idle slot before allocation. An empty SKID excludes
@@ -464,7 +478,6 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val issueEarlyDirRd = io.earlyDirRead.map(_.valid && idleSlot && !s2_probe).getOrElse(false.B)
 
   val rrDirWbUpper = RegInit(0.U(idxW.W))
-  val rrDirRdUpper = RegInit(0.U(idxW.W))
 
   import L2Directory.hierarchicalRoundRobinOneHot
 
@@ -485,15 +498,10 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
 
   val winDirWbOH = hierarchicalRoundRobinOneHot(rrDirWbUpper, dirWbVec.asUInt, nMSHR)
-  val winDirRdOH = hierarchicalRoundRobinOneHot(rrDirRdUpper, dirRdVec.asUInt, nMSHR)
+  val winDirRdOH = L2TSHRAge.oldest(dirRdVec.asUInt, io.allocationOrder)
   val winDirWb = oneHotToIndex(winDirWbOH, nMSHR)
   val winDirRd = oneHotToIndex(winDirRdOH, nMSHR)
   when(grantDirWb)  { rrDirWbUpper := winDirWb }
-  when(grantDirRd)  { rrDirRdUpper := winDirRd }
-
-  def incrCapped(x: UInt, cond: Bool): UInt = Mux(cond && (x < MAX_AGE), x + 1.U, x)
-  ageWb := Mux(grantDirWb, 0.U, incrCapped(ageWb, anyDirWb))
-  ageRd := Mux(grantDirRd, 0.U, incrCapped(ageRd, anyDirRd))
 
   val winReq = Mux1H(winDirWbOH, io.toDir)
   val reqSet = requestSet(winReq)
@@ -580,11 +588,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val s4_tag = payloadNext(s3_tag)
 
   // The engine freezes the hint one cycle before S1. A same-set replacement
-  // in S2..S4 or publishing on that freeze edge can supersede it. Grants are
-  // continuous after init, and the init stall cannot hide an older grant.
+  // in S2..S4 or publishing on that freeze edge can supersede it. A held
+  // head can outlive this window, so always refresh it from the S3 row.
+  val dir_repl_held = RegNext(req.valid && !req.ready, false.B)
   val previousCommit = RegNext(s4_isRepl, false.B)
   val lastSet = payloadNext(s4_set)
-  val mayChange = (s2_isRepl && s2_set === req.bits.set) ||
+  val mayChange = dir_repl_held || (s2_isRepl && s2_set === req.bits.set) ||
                   (s3_isRepl && s3_set === req.bits.set) ||
                   (s4_isRepl && s4_set === req.bits.set) ||
                   (previousCommit && lastSet === req.bits.set)
@@ -1024,6 +1033,6 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   XSPerfAccumulate("dirRd_hit",     s4_valid && s4_isDirRd && hit_s4)
   XSPerfAccumulate("dirRd_miss",    s4_valid && s4_isDirRd && !hit_s4)
   XSPerfAccumulate("dir_init_active", initActive)
-  XSPerfAccumulate("starve_wb",     wbStarved)
-  XSPerfAccumulate("starve_rd",     rdStarved)
+  XSPerfAccumulate("dir_wb_bypass", grantDirRd && anyDirWb)
+  XSPerfAccumulate("dir_wb_repaid", grantDirWb && dir_wb_owed)
 }
