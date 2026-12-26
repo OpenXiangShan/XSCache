@@ -109,7 +109,7 @@ case class L2Params(
     // Precise hints require paired UpTXDAT and continuously ready return ports.
     // Disable hints if any upstream data sink can apply backpressure.
     enableL1Hint: Boolean = true,
-    // Probe the Directory on any upstream REQ entering an empty REQ SKID.
+    // Probe the Directory for an incoming REQ that becomes the next SKID head.
     enableSpeculativeDirRead: Boolean = true,
 ) {
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
