@@ -481,8 +481,14 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   val rbeEVB = Module(new L2RBE(new L2VPipeREQ.FlitEVB))
   val rbeREQ = Module(new L2RBE(new FlitREQStripped))
 
+  // A queued SNP still drains first. Once a locally runnable EVB loses
+  // that turn, leave the SNP RBE empty for it. Never wait for a downstream
+  // EVB response: the hold ends on issue into the REQ pipe.
+  val yieldSnpToEvb = RegNext(rbeEVB.io.valid && rbeEVB.io.directoryReadDone &&
+    vPipeREQ.io.free && !rbeEVB.io.out.valid, false.B)
+
   io.toAlloc.busy.EVT := !rbeEVT.io.in.ready
-  io.toAlloc.busy.SNP := !rbeSNP.io.in.ready
+  io.toAlloc.busy.SNP := !rbeSNP.io.in.ready || yieldSnpToEvb
   io.toAlloc.busy.EVB := !rbeEVB.io.in.ready
   io.toAlloc.busy.REQ := !rbeREQ.io.in.ready
 

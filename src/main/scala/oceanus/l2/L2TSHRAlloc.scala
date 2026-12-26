@@ -229,6 +229,21 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     }
   })
 
+  // Only SNP/EVT work can occupy a host reserved against EVB. Stop refilling
+  // its SNP RBE while the victim waits, so accepted work can drain normally.
+  // Check the FIFO head before arbitration (EVT can hide it), and drop the
+  // hold immediately on ejection or loss of the last legal EVB destination.
+  private val evbExcluded = config.resv.collect {
+    case (idx, target) if target != L2TSHRResvTarget.L2EVB => idx
+  }.toSet
+  private val evbHasFreeSlot = io.fromTSHR.indices.filterNot(evbExcluded).map(i =>
+    !io.fromTSHR(i).valid).foldLeft(false.B)(_ || _)
+  private val drainForEvb = io.fromTSHR.zipWithIndex.map { case (t, i) =>
+    if (evbExcluded(i)) preclusterRXEVB.valid && evbHasFreeSlot && t.valid &&
+      (t.bits.paddr >> 6) === (preclusterRXEVB.bits.paddr >> 6)
+    else false.B
+  }
+
   // Reuse candidate vector conditions:
   //  - PA hit on the active TSHR
   //  - REQ and EVB targets must be reservation-admitted, preventing HN-dependent
@@ -239,7 +254,7 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
   val can_reuse_vec = (0 until clusterCount).map(cIdx => io.fromTSHR.zipWithIndex.map { case (t, tIdx) =>
     paddr_hit_vec(cIdx)(tIdx) && (resv_allow(cIdx)(tIdx) || postcluster(cIdx).bits.target.SNP || postcluster(cIdx).bits.target.EVT) && (
       !t.bits.busy.EVT && postcluster(cIdx).bits.target.EVT ||
-      !t.bits.busy.SNP && postcluster(cIdx).bits.target.SNP ||
+      !t.bits.busy.SNP && postcluster(cIdx).bits.target.SNP && !drainForEvb(tIdx) ||
       !t.bits.busy.REQ && postcluster(cIdx).bits.target.REQ ||
       !t.bits.busy.EVB && postcluster(cIdx).bits.target.EVB)
   })

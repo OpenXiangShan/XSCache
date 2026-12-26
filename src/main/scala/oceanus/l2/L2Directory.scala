@@ -432,19 +432,21 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   })
   val dirRdVec  = VecInit(io.toDir.map(_.DirRd))
 
-  // The engine already holds the complete address and candidate. No normal
-  // class age, write launch, or policy operation can preempt this read.
-  val req = io.replRead
-  io.initialized := !initActive && !reset.asBool
-  req.ready := io.initialized
-  val grantReplRd = req.fire
-  val normalSlot = req.ready && !req.valid
   val anyDirRd = dirRdVec.asUInt.orR && !initActive
   val anyDirWb = dirWbVec.asUInt.orR && !initActive
   val ageWb = RegInit(0.U(4.W))
   val ageRd = RegInit(0.U(4.W))
   val wbStarved = anyDirWb && ageWb === MAX_AGE
   val rdStarved = anyDirRd && ageRd === MAX_AGE
+
+  // A stream of victim retries can occupy every slot while the EVB and
+  // snoop reads needed to release those victims are waiting. Let an aged
+  // normal class preempt S1 only; all previously granted reads keep S2..S4.
+  val req = io.replRead
+  io.initialized := !initActive && !reset.asBool
+  req.ready := io.initialized && !wbStarved && !rdStarved
+  val grantReplRd = req.fire
+  val normalSlot = io.initialized && !grantReplRd
   val grantDirWb = normalSlot && anyDirWb && (!rdStarved || wbStarved)
   val grantDirRd = normalSlot && anyDirRd && !grantDirWb
   val idleSlot = normalSlot && !anyDirWb && !anyDirRd
@@ -579,12 +581,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val s4_set = payloadNext(s3_set)
   val s4_tag = payloadNext(s3_tag)
 
-  // The engine freezes the hint one cycle before S1. A same-set replacement
-  // in S2..S4 or publishing on that freeze edge can supersede it. Grants are
-  // continuous after init, and the init stall cannot hide an older grant.
+  // A held queue head can outlive the same-set forwarding window below.
+  // Revalidate its frozen hint from the live policy row at S3 after a stall.
+  val heldReplRead = RegNext(req.valid && !req.ready, false.B)
   val previousCommit = RegNext(s4_isRepl, false.B)
   val lastSet = payloadNext(s4_set)
-  val mayChange = (s2_isRepl && s2_set === req.bits.set) ||
+  val mayChange = heldReplRead || (s2_isRepl && s2_set === req.bits.set) ||
                   (s3_isRepl && s3_set === req.bits.set) ||
                   (s4_isRepl && s4_set === req.bits.set) ||
                   (previousCommit && lastSet === req.bits.set)
