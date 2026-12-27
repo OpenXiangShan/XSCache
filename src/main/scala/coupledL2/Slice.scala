@@ -130,9 +130,9 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqBuf.io.pipeStatusVec(0) := reqArb.io.status_vec(1) // s2 status
   reqBuf.io.pipeStatusVec(1) := mainPipe.io.status_vec_toD(0) // s3 status
   reqBuf.io.s1Entrance := reqArb.io.s1Entrance
-  reqBuf.io.taskFromArb_s2 := reqArb.io.taskToPipe_s2
+  reqBuf.io.taskFromArb_s2 := reqArb.io.toMainPipe_s2.task
 
-  mainPipe.io.taskFromArb_s2 := reqArb.io.taskToPipe_s2
+  mainPipe.io.fromReqArb_s2 := reqArb.io.toMainPipe_s2
   mainPipe.io.mshrHintQInfo := reqArb.io.mshrHintQInfo
   mainPipe.io.sinkCHintQInfo := reqArb.io.sinkCHintQInfo
   reqArb.io.hint_s1QueueFull := mainPipe.io.hint_s1QueueFull
@@ -147,10 +147,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   mainPipe.io.cmoHitInvalid := directory.io.cmoHitInvalid
   mainPipe.io.retryFastFwd_s2 := directory.io.retryFastFwd
   mainPipe.io.fromMSHRCtl <> mshrCtl.io.toMainPipe
-  mainPipe.io.refillBufResp_s3.valid := RegNext(refillBuf.io.r.valid, false.B)
-  mainPipe.io.refillBufResp_s3.bits := refillBuf.io.resp.data
-  mainPipe.io.releaseBufResp_s3.valid := RegNext(releaseBuf.io.r.valid, false.B)
-  mainPipe.io.releaseBufResp_s3.bits := releaseBuf.io.resp.data
+  mainPipe.io.refillBufResp_s3 := refillBuf.io.resp.data
+  mainPipe.io.releaseBufResp_s3 := releaseBuf.io.resp.data
   mainPipe.io.toDS.rdata_s5 := dataStorage.io.rdata
   mainPipe.io.toDS.error_s5 := dataStorage.io.error
   // mainPipe.io.grantBufferHint := grantBuf.io.l1Hint

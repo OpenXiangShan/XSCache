@@ -26,6 +26,30 @@ import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
 import xscache.chi.HasCHIOpcodes
 
+/** DataSteerToPipe records which data sources RequestArb requests data from
+  * in s2 for the current task.
+  *
+  * There are currently three data sources for DS writes:
+  *   - RefillBuffer and ReleaseBuffer are explicitly read by RequestArb in s2.
+  *   - SinkC supplies ReleaseData directly to MainPipe and therefore requires no steering bit.
+  *
+  * MainPipe carries these read decisions alongside the task into S3 and reuses them to generate s3 control signals.
+  *
+  * Each steering bit identifies a requested data source independently of how
+  * the returned data will be used. MainPipe combines this information with
+  * task-specific and s3 conditions to determine the destination and use of
+  * the data, e.g., writing to DS or forwarding to SourceD or TXDAT.
+  */
+class DataSteerToPipe extends Bundle {
+  val refillBufRead  = Bool()
+  val releaseBufRead = Bool()
+}
+
+class ReqArb2MainPipe(implicit p: Parameters) extends L2Bundle {
+  val task  = Valid(new TaskBundle)
+  val steer = new DataSteerToPipe
+}
+
 class RequestArb(implicit p: Parameters) extends L2Module
   with HasCHIOpcodes {
 
@@ -45,8 +69,8 @@ class RequestArb(implicit p: Parameters) extends L2Module
     /* read/write directory */
     val dirRead_s1 = DecoupledIO(new DirRead())  // To directory, read meta/tag
 
-    /* send task to mainpipe */
-    val taskToPipe_s2 = ValidIO(new TaskBundle())
+    /* send task and data steering to MainPipe */
+    val toMainPipe_s2 = Output(new ReqArb2MainPipe)
     /* send s1 task info to mainpipe to help hint */
     val mshrHintQInfo = ValidIO(new TaskBundle)
     val sinkCHintQInfo = ValidIO(new TaskBundle)
@@ -241,8 +265,6 @@ class RequestArb(implicit p: Parameters) extends L2Module
     sameSet_s2 :+ sameSet_s3).asUInt)
   noFreeWay := sameSetCnt >= cacheParams.ways.U
  */
-  io.taskToPipe_s2 := task_s2
-
   // MSHR task
   val mshrTask_s2 = task_s2.valid && task_s2.bits.mshrTask
   val mshrTask_s2_a_upwards = task_s2.bits.fromA &&
@@ -264,6 +286,7 @@ class RequestArb(implicit p: Parameters) extends L2Module
     mshrTask_s2_a_upwards && !task_s2.bits.useProbeData)
   io.refillBufRead_s2.bits.id := task_s2.bits.mshrId
 
+  // A nested snoop can read the pending release's buffer entry directly.
   val snpHitReleaseNeedData = !mshrTask_s2 && task_s2.bits.fromB && task_s2.bits.snpHitReleaseWithData
   io.releaseBufRead_s2.valid := task_s2.valid && Mux(
     mshrTask_s2,
@@ -275,6 +298,13 @@ class RequestArb(implicit p: Parameters) extends L2Module
     task_s2.bits.snpHitReleaseIdx,
     task_s2.bits.mshrId
   )
+
+  val steer_s2 = Wire(new DataSteerToPipe)
+  steer_s2.refillBufRead  := io.refillBufRead_s2.valid
+  steer_s2.releaseBufRead := io.releaseBufRead_s2.valid
+
+  io.toMainPipe_s2.task  := task_s2
+  io.toMainPipe_s2.steer := steer_s2
 
   require(beatSize == 2)
 
