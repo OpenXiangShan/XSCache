@@ -24,7 +24,7 @@ class L2DataSchedule(implicit p: Parameters) extends Bundle {
   val ordinary = Valid(new L2DataOffer)
   val direct = Valid(new L2DataOffer)
   val refill = Valid(new L2L1Hint)
-  val bookRefill = Input(Bool())
+  val allowRefill = Input(Bool())
   val bookDirect = Input(Bool())
   val bookOrdinary = Input(Bool())
 }
@@ -174,7 +174,9 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   val refill_oh = VecInit(io.tshr.map(_.refill)).asUInt
   io.schedule.refill.valid := refill_oh.orR
   io.schedule.refill.bits.txnId := Mux1H(refill_oh, io.tshr.map(_.header.TxnID))
-  val refill_booked = Mux(io.schedule.bookRefill, refill_oh, 0.U)
+  // A single downstream flit can nominate only one TSHR. Apply the slot
+  // permit locally in parallel with global selection, without an RX round trip.
+  val refill_booked = Mux(io.schedule.allowRefill, refill_oh, 0.U)
   io.tshr.zipWithIndex.foreach { case (lane, i) => lane.refillBook := refill_booked(i) }
   assert(PopCount(refill_oh) <= 1.U)
   assert(!(refill_booked.orR && (io.schedule.bookOrdinary || io.schedule.bookDirect)))
@@ -257,10 +259,18 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   // Only a dedicated, always-ready DCache domain can book a refill.
   // Direct and ordinary arbitration, retry and fairness keep priority.
   val refill_booking_oh = WireDefault(emptyOwners)
+  val refill_available = WireDefault(false.B)
   if (precise && numPorts == 1 && numHintPorts == 1) {
     val offers = VecInit(io.schedule.map(_.refill.valid)).asUInt
-    val available = !port_reservation_s1_oh(0).orR && !port_booking_oh(0).orR
-    refill_booking_oh(0) := Mux(available, offers, 0.U)
+    // Let a direct-hit burst drain before inserting new refill reservations.
+    // Cover the entire H..D1 window, independently per DCache channel.
+    // Pure miss streams keep competing for spare slots even with many
+    // outstanding half-lines: their losers benefit from ordinary bookings.
+    val direct = io.schedule.map(_.direct.valid).reduce(_ || _)
+    val recent_direct = RegInit(0.U(4.W))
+    recent_direct := Cat(recent_direct(2, 0), direct)
+    refill_available := !port_reservation_s1_oh(0).orR && !port_booking_oh(0).orR && !recent_direct.orR
+    refill_booking_oh(0) := Mux(refill_available, offers, 0.U)
     assert(PopCount(offers) <= 1.U)
   }
   for (j <- 0 until numPorts) {
@@ -321,7 +331,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   // These are independent events and can belong to different TSHRs.
   io.schedule.zipWithIndex.foreach { case (link, s) =>
     io.slice(s).ready := port_accept_oh.map(_(s)).reduce(_ || _)
-    link.bookRefill := refill_booking_oh(0)(s)
+    link.allowRefill := refill_available
     link.bookDirect := slice_booked(s) && !slice_use_ordinary(s)
     link.bookOrdinary := slice_booked(s) && slice_use_ordinary(s)
     assert(!link.ordinary.valid || portNIDs.map(matches(_, link.ordinary)).reduce(_ || _))
