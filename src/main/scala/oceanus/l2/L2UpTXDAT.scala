@@ -308,6 +308,12 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   val port_held_oh = Option.when(!precise)(RegInit(emptyOwners))
   val port_fixed_route_oh = Option.when(precise)(RegInit(emptyOwners))
 
+  // Select the original L1 ID in parallel with booking arbitration. A slice
+  // can nominate both classes while sending a different TSHR's beat today.
+  val slice_booking_txn = io.schedule.zipWithIndex.map { case (link, s) =>
+    Mux(slice_use_ordinary(s), link.ordinary.bits.txnId, link.direct.bits.txnId)
+  }
+
   io.port.zipWithIndex.foreach { case (port, j) =>
     val nid = portNIDs(j)
     val booking_candidates = VecInit(io.schedule.zipWithIndex.map { case (link, s) =>
@@ -367,14 +373,15 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     val first_id = RegEnable(id, first)
     when (upper.orR) { assert(port.valid && id === first_id) }
 
-    // Only direct bookings make a promise to L1. Ordinary reservations
-    // use the same pipeline without generating a hint.
+    // Both direct and ordinary bookings guarantee D0 at H+3 and D1 at H+4.
+    // Immediate ordinary pairs have no advance notice and never wait for a hint.
     if (j < numHintPorts) {
       val hint = io.l1Hint(j)
-      hint.valid := (port_booking_oh(j) & ~slice_use_ordinary.asUInt).orR
-      hint.bits.txnId := Mux1H(port_booking_oh(j), io.schedule.map(_.direct.bits.txnId))
+      hint.valid := precise.B && book
+      hint.bits.txnId := Mux1H(port_booking_oh(j), slice_booking_txn)
       val hint_due = ShiftRegister(hint.valid, 3, false.B, true.B)
       val hint_txn = ShiftRegister(hint.bits.txnId, 3)
+      assert(hint_due === due.orR)
       when (hint_due) { assert(first && port.bits.TxnID === hint_txn) }
       when (RegNext(hint_due, false.B)) { assert(port.fire && upper.orR) }
     }
