@@ -54,6 +54,7 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
 
     /* send reqs */
     val toTXREQ = DecoupledIO(new CHIREQ())
+    val toTXREQIsScanRead = Output(Bool())
     val toTXRSP = DecoupledIO(new CHIRSP()) // TODO: unify with main pipe, which should be TaskBundle
     val toSourceB = DecoupledIO(new TLBundleB(edgeIn.bundle))
 
@@ -165,7 +166,15 @@ class MSHRCtl(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes
   io.toReqArb.blockG_s1 := false.B
 
    /* Acquire downwards to TXREQ*/
-  ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq")), "txreq_arb")
+  val txreqArb = twoLevelArb(mshrs.map(_.io.tasks.txreq), io.toTXREQ, Some("txreq"))
+  ArbPerf(txreqArb, "txreq_arb")
+  val mshrScanReadVec = mshrs.map { m =>
+    val status = m.io.status.bits
+    m.io.status.valid && status.is_prefetch &&
+      status.reqSource === MemReqSource.Prefetch2L2LLDPScan.id.U &&
+      m.io.tasks.txreq.bits.opcode === ReadNotSharedDirty
+  }
+  io.toTXREQIsScanRead := Mux1H(txreqArb.io.chosenOH, mshrScanReadVec)
 
   /* Response downwards to TXRSP*/
   ArbPerf(twoLevelArb(mshrs.map(_.io.tasks.txrsp), io.toTXRSP, Some("txrsp")), "txrsp_arb")

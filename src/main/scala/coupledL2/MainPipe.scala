@@ -628,6 +628,19 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
   ) || mshr_refill_s3 && retry
 
+  // A CPU hit can be called ready only when the request is served directly
+  // (no MSHR allocation), actually reads DS, and is not already known to have
+  // a tag/data error.  Keep the directory-hit and data-ready observations
+  // separate: the former is reported by TopDownMonitor.
+  val scanCpuDirHitS3 = sink_resp_s3.valid &&
+    req_s3.reqSource === MemReqSource.CPULoadData.id.U &&
+    dirResult_s3.hit &&
+    meta_s3.prefetch.getOrElse(false.B) &&
+    meta_s3.prefetchSrc.getOrElse(PfSource.NoWhere.id.U) === PfSource.LLDPScan.id.U
+  val scanCpuReadyHitS3 = scanCpuDirHitS3 && need_data_a &&
+    io.toDS.req_s3.valid && !io.toDS.req_s3.bits.wen &&
+    !tagError_s3 && !dataError_s3
+
   val data_unready_s3 = hasData_s3 && !mshr_req_s3
   val data_unready_s3_tl = hasData_s3_tl && !mshr_req_s3
   /**
@@ -794,6 +807,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Stage 4 ======== */
   val task_s4 = RegInit(0.U.asTypeOf(Valid(new TaskBundle())))
+  val scanCpuReadyHitS4 = RegInit(false.B)
   val data_unready_s4 = RegInit(false.B)
   val data_s4 = Reg(UInt((blockBytes * 8).W))
   val ren_s4 = RegInit(false.B)
@@ -807,6 +821,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     Seq(GrantData, Grant, AccessAckData).map(_ === task_s4.bits.opcode).reduce(_ || _)
 
   task_s4.valid := task_s3.valid && !req_drop_s3
+  scanCpuReadyHitS4 := task_s3.valid && !req_drop_s3 && scanCpuReadyHitS3
 
   when (task_s3.valid && !req_drop_s3) {
     task_s4.bits := source_req_s3
@@ -848,6 +863,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Stage 5 ======== */
   val task_s5 = RegInit(0.U.asTypeOf(Valid(new TaskBundle())))
+  val scanCpuReadyHitS5 = RegInit(false.B)
   val ren_s5 = RegInit(false.B)
   val data_s5 = Reg(UInt((blockBytes * 8).W))
   val need_write_releaseBuf_s5 = RegInit(false.B)
@@ -857,6 +873,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val l2TagError_s5 = RegInit(false.B)
 
   task_s5.valid := task_s4.valid && !req_drop_s4
+  scanCpuReadyHitS5 := task_s4.valid && !req_drop_s4 && scanCpuReadyHitS4
 
   when (task_s4.valid && !req_drop_s4) {
     task_s5.bits := task_s4.bits
@@ -876,6 +893,12 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val l2Error_s5 = l2TagError_s5 || io.toDS.error_s5
   val out_data_s5 = Mux(task_s5.bits.mshrTask || task_s5.bits.snpHitReleaseWithData, data_s5, rdata_s5)
   val chnl_fire_s5 = d_s5.fire || txreq_s5.fire || txrsp_s5.fire || txdat_s5.fire
+  val scanCpuDataReadyHit = d_s5.fire && scanCpuReadyHitS5 &&
+    !dataError_s5 && !tagError_s5 &&
+    d_s5.bits.task.reqSource === MemReqSource.CPULoadData.id.U
+  val scanCpuReadyHit = scanCpuDataReadyHit && d_s5.bits.task.opcode === GrantData
+  val scanCpuAccessAckDataReadyHit =
+    scanCpuDataReadyHit && d_s5.bits.task.opcode === AccessAckData
 
   // TODO: check this
   val customL1Hint = Module(new CustomL1Hint)
@@ -1128,6 +1151,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   XSPerfAccumulate("a_need_acquire_on_hit", task_s3.valid && req_s3.fromA && dirResult_s3.hit && acquire_on_hit_s3)
   XSPerfAccumulate("a_need_acquire_on_miss", task_s3.valid && req_s3.fromA && !dirResult_s3.hit && acquire_on_miss_s3)
+  XSPerfAccumulate("l2prefetchReadyHitLLDPScan", scanCpuReadyHit)
+  XSPerfAccumulate("l2prefetchAccessAckDataReadyHitLLDPScan", scanCpuAccessAckDataReadyHit)
   XSPerfAccumulate("get_need_probe", task_s3.valid && need_probe_s3_a && req_get_s3)
   XSPerfAccumulate("acquire_need_probe_alias", task_s3.valid && cache_alias)
 

@@ -45,7 +45,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val grantBuf = Module(new GrantBuffer)
 
   /* Downwards CHI-related modules */
-  val txreq = Module(new TXREQ())
+  val txreq = Module(new TXREQ(trackScan = true))
   val txdat = Module(new TXDAT())
   val txrsp = Module(new TXRSP())
   val rxsnp = Module(new RXSNP())
@@ -72,6 +72,7 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   val status_vec_toTX = reqArb.io.status_vec_toTX ++ mainPipe.io.status_vec_toTX
   txreq.io.pipeReq <> mainPipe.io.toTXREQ
   txreq.io.mshrReq <> mshrCtl.io.toTXREQ
+  txreq.io.mshrReqIsScanRead.get := mshrCtl.io.toTXREQIsScanRead
   txreq.io.pipeStatusVec := status_vec_toTX
   txreq.io.sliceId := io.sliceId
 

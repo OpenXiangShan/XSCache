@@ -30,11 +30,21 @@ class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   def apply() = 0.U.asTypeOf(this)
 }
 
-class TXREQ(implicit p: Parameters) extends CoupledL2Module {
+class TXREQEntry(trackScan: Boolean = false)(implicit p: Parameters) extends CoupledL2Bundle {
+  val req = new CHIREQ()
+  val isScanRead = Option.when(trackScan)(Bool())
+}
+
+class TXREQ(trackScan: Boolean = false)(implicit p: Parameters)
+  extends CoupledL2Module {
   val io = IO(new Bundle() {
     val pipeReq = Flipped(DecoupledIO(new CHIREQ()))
     val mshrReq = Flipped(DecoupledIO(new CHIREQ()))
     val out = DecoupledIO(new CHIREQ())
+
+    // Only real MSHR reads can be LLDPScan traffic.  MainPipe feeds release
+    // and writeback requests here, so no pipe-side sideband is needed.
+    val mshrReqIsScanRead = Option.when(trackScan)(Input(Bool()))
 
     val pipeStatusVec = Flipped(Vec(5, ValidIO(new PipeStatusWithCHI)))
     val toReqArb = Output(new TXBlockBundle)
@@ -46,7 +56,7 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
   require(chiOpt.isDefined)
 
   // TODO: an mshrsAll-entry queue is too much, evaluate for a proper size later
-  val queue = Module(new Queue(new CHIREQ, entries = mshrsAll, flow = false))
+  val queue = Module(new Queue(new TXREQEntry(trackScan), entries = mshrsAll, flow = false))
   
   // Back pressure logic from TXREQ
   val queueCnt = queue.io.count
@@ -70,14 +80,42 @@ class TXREQ(implicit p: Parameters) extends CoupledL2Module {
   io.toReqArb.blockMSHRReqEntrance := noSpace
 
   queue.io.enq.valid := io.pipeReq.valid || io.mshrReq.valid && !noSpace
-  queue.io.enq.bits := Mux(io.pipeReq.valid, io.pipeReq.bits, io.mshrReq.bits)
+  queue.io.enq.bits.req := Mux(io.pipeReq.valid, io.pipeReq.bits, io.mshrReq.bits)
+  queue.io.enq.bits.isScanRead.foreach(_ := !io.pipeReq.valid && io.mshrReqIsScanRead.get)
 
   io.pipeReq.ready := true.B
   io.mshrReq.ready := !io.pipeReq.valid && !noSpace
 
   // Decoupled2LCredit(queue.io.deq, io.out)
-  io.out <> queue.io.deq
+  io.out.valid := queue.io.deq.valid
+  queue.io.deq.ready := io.out.ready
+  io.out.bits := queue.io.deq.bits.req
   io.out.bits.tgtID := SAM(sam).lookup(io.out.bits.addr)
   io.out.bits.size := log2Ceil(blockBytes).U(SIZE_WIDTH.W) // TODO
-  io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.addr, io.sliceId)
+  io.out.bits.addr := restoreAddressUInt(queue.io.deq.bits.req.addr, io.sliceId)
+
+  val scanEnq = if (trackScan) {
+    queue.io.enq.fire && queue.io.enq.bits.isScanRead.get
+  } else {
+    false.B
+  }
+  val scanOut = if (trackScan) {
+    io.out.fire && queue.io.deq.bits.isScanRead.get
+  } else {
+    false.B
+  }
+  // In MSHR, allowRetry=1 is the initial request; PCrdGrant clears
+  // s_reissue so the protocol retry is sent with allowRetry=0.
+  val scanEnqFirst = scanEnq && queue.io.enq.bits.req.allowRetry
+  val scanEnqRetry = scanEnq && !queue.io.enq.bits.req.allowRetry
+  val scanOutFirst = scanOut && io.out.bits.allowRetry
+  val scanOutRetry = scanOut && !io.out.bits.allowRetry
+  if (trackScan) {
+    XSPerfAccumulate("txreqScanReadEnq", scanEnq)
+    XSPerfAccumulate("txreqScanReadFirstEnq", scanEnqFirst)
+    XSPerfAccumulate("txreqScanReadRetryEnq", scanEnqRetry)
+    XSPerfAccumulate("txreqScanReadFire", scanOut)
+    XSPerfAccumulate("txreqScanReadFirstFire", scanOutFirst)
+    XSPerfAccumulate("txreqScanReadRetryFire", scanOutRetry)
+  }
 }

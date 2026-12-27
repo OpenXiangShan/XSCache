@@ -231,6 +231,23 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
 
   val insertOH = MaskToOH(buffer.map(!_.valid))
   val alloc = !full && io.in.valid && !prefetchBlocked(in) && !doFlow && !dup && !mergeA
+
+  // LLDPScan-specific event probes.  These are handshake-qualified and are
+  // also the exact conditions used by the counters below.
+  val scanRecv = io.in.fire && in.reqSource === MemReqSource.Prefetch2L2LLDPScan.id.U
+  val scanFlow = scanRecv && doFlow
+  // A duplicate can coincide with a direct flow-through when the matching
+  // entry is still buffered.  The real output handshake is a flow, not a
+  // dropped duplicate, so flow-through has priority for accounting.
+  val scanDup = scanRecv && dup && !doFlow
+  val scanAlloc = scanRecv && alloc
+  assert(PopCount(VecInit(scanFlow, scanDup, scanAlloc)) === scanRecv.asUInt,
+    "LLDPScan receive accounting must partition flow, duplicate and allocation")
+  val scanToPipe = io.out.fire && io.out.bits.reqSource === MemReqSource.Prefetch2L2LLDPScan.id.U
+  // hitPf for Scan is qualified by mergeA and CPU source above; require the
+  // accepted input handshake so a waiting/blocked request is never counted.
+  val scanMshrMerge = io.in.fire && io.pfStatInMSHR.hitPf && scanMatch
+
   buffer.zip(insertOH.asBools).foreach { case (entry, sel) =>
     when(alloc && sel){
       val mpBlock = Cat(io.mainPipeBlock).orR
@@ -354,6 +371,12 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     XSPerfAccumulate("chosenQ_cancel", chosenQValid && cancel)
     XSPerfAccumulate("req_buffer_mergeA", io.hasMergeA)
     XSPerfAccumulate("req_buffer_pf_block_occ", io.in.valid && isPrefetchTask(in) && pfThrottleByOcc)
+    XSPerfAccumulate("l2prefetchRecvLLDPScan", scanRecv)
+    XSPerfAccumulate("l2prefetchRecvFlowLLDPScan", scanFlow)
+    XSPerfAccumulate("l2prefetchRecvAllocLLDPScan", scanAlloc)
+    XSPerfAccumulate("l2prefetchRecvDupLLDPScan", scanDup)
+    XSPerfAccumulate("l2prefetchToPipeLLDPScan", scanToPipe)
+    XSPerfAccumulate("l2prefetchMshrMergeLLDPScan", scanMshrMerge)
     // TODO: count conflict
     for(i <- 0 until entries){
       val cntEnable = PopCount(buffer.map(_.valid)) === i.U
