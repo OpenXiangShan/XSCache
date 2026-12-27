@@ -5,6 +5,7 @@ import chisel3.util._
 import oceanus.compactchi.{FlitDnDAT, FlitDnDATWithoutData}
 import oceanus.l2.L2Common.fastArb
 import org.chipsalliance.cde.config.Parameters
+import utility.{PerfCounterOptionsKey, XSPerfAccumulate}
 import xscache.oceanus.compactchi.HasCCHIParameters
 
 // The hint names the original L1 request, not the returning TSHR's DBID.
@@ -244,6 +245,11 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   private def matches(nid: Int, offer: ValidIO[L2DataOffer]): Bool =
     offer.valid && offer.bits.target === nid.U
 
+  // Exchange has one port per scheduler, so use the DCache NID, not the local port index.
+  private val perfEnabled = p.lift(PerfCounterOptionsKey).exists(_.enablePerfPrint)
+  private def count(nid: Int, name: String, event: Bool): Unit =
+    XSPerfAccumulate(s"UpTXDAT_dcache_${nid}_$name", event)
+
   // -- Port reservations and slice availability -----------------------
   // H: book a pair. H+1/S1: block adjacent bookings. H+2/S2: block
   // ordinary starts that would overlap. H+3/S3: send D0. H+4: send D1.
@@ -272,6 +278,20 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     refill_available := !port_reservation_s1_oh(0).orR && !port_booking_oh(0).orR && !recent_direct.orR
     refill_booking_oh(0) := Mux(refill_available, offers, 0.U)
     assert(PopCount(offers) <= 1.U)
+
+    // Each refill offers once. Attribute a lost slot to the first blocker;
+    // the direct guard only costs a slot that would otherwise be free.
+    // A rejected refill may still be hinted later as an ordinary booking.
+    if (perfEnabled) {
+      val nid = portNIDs.head
+      val offered = offers.orR
+      val adjacent = port_reservation_s1_oh(0).orR
+      val booked = port_booking_oh(0).orR
+      count(nid, "refill_offers", offered)
+      count(nid, "refill_blocked_adjacent", offered && adjacent)
+      count(nid, "refill_blocked_booking", offered && !adjacent && booked)
+      count(nid, "refill_blocked_guard", offered && !adjacent && !booked && recent_direct.orR)
+    }
   }
   for (j <- 0 until numPorts) {
     port_reservation_s1_oh(j) := port_booking_oh(j) | refill_booking_oh(j)
@@ -424,6 +444,21 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
       assert(hint_due === due.orR)
       when (hint_due) { assert(first && port.bits.TxnID === hint_txn) }
       when (RegNext(hint_due, false.B)) { assert(port.fire && upper.orR) }
+
+      if (perfEnabled) {
+        // Measure coverage on accepted D0s, including hints issued before
+        // the measurement window. D1 and stalled beats never count again.
+        count(nid, "lines", first)
+        count(nid, "hinted_lines", first && hint_due)
+        count(nid, "unhinted_lines", first && !hint_due)
+
+        // Classify the winning booking at H, independently of today's beat.
+        val ordinary = (port_booking_oh(j) & slice_use_ordinary.asUInt).orR
+        count(nid, "hints", hint.valid)
+        count(nid, "hints_direct", hint.valid && book && !ordinary)
+        count(nid, "hints_ordinary", hint.valid && ordinary)
+        count(nid, "hints_refill", hint.valid && refill_booking_oh(j).orR)
+      }
     }
   }
 }
