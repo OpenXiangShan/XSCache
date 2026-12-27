@@ -481,8 +481,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val data_s3 = Mux(steer_s3.releaseBufRead, io.releaseBufResp_s3.data, io.refillBufResp_s3.data)
   val c_releaseData_s3 = io.bufResp.data.asUInt
   val hasData_s3_tl = source_req_s3.opcode(0) // whether to respond data to TileLink-side
-  val hasData_s3_chi = source_req_s3.toTXDAT // whether to respond data to CHI-side
-  val hasData_s3 = hasData_s3_tl || hasData_s3_chi
 
   val need_data_a = dirResult_s3.hit && (req_get_s3 || req_acquireBlock_s3)
   val need_data_b = sinkB_req_s3 && (doRespData || doFwd || nestable_dirResult_s3.hit && nestable_meta_s3.state === TRUNK)
@@ -666,7 +664,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     !mshr_req_s3 && need_mshr_s3 || chnl_fire_s3
   ) || mshr_refill_s3 && retry
 
-  val data_unready_s3 = hasData_s3 && !mshr_req_s3
   val data_unready_s3_tl = hasData_s3_tl && !mshr_req_s3
   /**
     * The combinational logic path of
@@ -677,35 +674,31 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     */
   val d_s3_latch = true
   val txdat_s3_latch = true
-  val isD_s3 = Mux(
-    mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
-    req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !io.cmoAllBlock.getOrElse(false.B)
-  )
-  val isD_s3_ready = Mux(
-    mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
-    req_s3.fromC || req_s3.fromA && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint && !d_s3_latch.B
-  )
-  val isTXRSP_s3 = Mux(
-    mshr_req_s3,
-    mshr_snpRespX_s3,
-    req_s3.fromB && !need_mshr_s3_b && !hasData_s3
-  )
-  val isTXDAT_s3 = Mux(
-    mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
-    req_s3.fromB && !need_mshr_s3_b && 
-      (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
-  )
-  val isTXDAT_s3_ready = Mux(
-    mshr_req_s3,
-    mshr_snpRespDataX_s3 || mshr_cbWrData_s3 || mshr_dct_s3,
-    req_s3.fromB && !need_mshr_s3_b && !txdat_s3_latch.B &&
-      (doRespData && (!data_unready_s3 || req_s3.snpHitRelease && req_s3.snpHitReleaseWithData))
-  )
-  val isTXREQ_s3 = mshr_req_s3 && (mshr_writeBackFull_s3 || mshr_writeCleanFull_s3 || 
-     mshr_writeEvictFull_s3 || mshr_writeEvictOrEvict_s3 || mshr_evict_s3)
+
+  // SourceD
+  val mshr_toD_s3 =
+    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) ||
+    mshr_refill_s3 && !retry
+  val sinkA_toD_s3 = sinkA_req_s3 && !need_mshr_s3_a && !data_unready_s3_tl && req_s3.opcode =/= Hint
+  val isD_s3 = mshr_toD_s3 || sinkC_req_s3 || sinkA_toD_s3 && !io.cmoAllBlock.getOrElse(false.B)
+  val isD_s3_ready = mshr_toD_s3 || sinkC_req_s3 || sinkA_toD_s3 && !d_s3_latch.B
+
+  // TXREQ
+  val isTXREQ_s3 = mshr_req_s3 && req_s3.toTXREQ
+
+  // TXRSP
+  val isTXRSP_s3 =
+    mshr_req_s3 && req_s3.toTXRSP ||
+    sinkB_req_s3 && !need_mshr_s3_b && !doRespData
+
+  // TXDAT
+  val mshr_toTXDAT_s3 = mshr_req_s3 && req_s3.toTXDAT
+  val sinkB_toTXDAT_s3 =
+    sinkB_req_s3 && steer_s3.releaseBufRead && // [C1] ReleaseBuffer supplies the snoop data
+    doRespData && // [C2] Send data to the HN on TXDAT
+    !need_mshr_s3_b // [C3] The current task handles the response
+  val isTXDAT_s3 = mshr_toTXDAT_s3 || sinkB_toTXDAT_s3
+  val isTXDAT_s3_ready = mshr_toTXDAT_s3 || sinkB_toTXDAT_s3 && !txdat_s3_latch.B
 
   txreq_s3.valid := task_s3.valid && isTXREQ_s3
   txrsp_s3.valid := task_s3.valid && isTXRSP_s3
@@ -829,7 +822,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Stage 4 ======== */
   val task_s4 = RegInit(0.U.asTypeOf(Valid(new TaskBundle())))
-  val data_unready_s4 = RegInit(false.B)
   val data_s4 = Reg(UInt((blockBytes * 8).W))
   val ren_s4 = RegInit(false.B)
   val need_write_releaseBuf_s4 = RegInit(false.B)
@@ -850,7 +842,6 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       task_s4.bits.mshrId := io.fromMSHRCtl.mshr_alloc_ptr
     }
 
-    data_unready_s4 := data_unready_s3
     data_s4 := data_s3
     ren_s4 := ren
     need_write_releaseBuf_s4 := need_write_releaseBuf
@@ -1021,16 +1012,8 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
   /* ======== Pipeline Status ======== */
   require(io.status_vec_toD.size == 3)
-  io.status_vec_toD(0).valid := task_s3.valid && Mux(
-    mshr_req_s3,
-    mshr_cmoresp_s3 && !io.cmoAllBlock.getOrElse(false.B) || mshr_refill_s3 && !retry,
-    true.B
-    // TODO:
-    // To consider grantBuffer capacity conflict, only " req_s3.fromC || req_s3.fromA && !need_mshr_s3 " is needed
-    // But to consider mshrFull, all channel_reqs are needed
-    // so maybe it is excessive for grantBuf capacity conflict
-  )
-
+  // MSHR capacity checks require all sink requests, including those that do not use SourceD.
+  io.status_vec_toD(0).valid := task_s3.valid && (sink_req_s3 || mshr_toD_s3)
   io.status_vec_toD(0).bits.channel := task_s3.bits.channel
   io.status_vec_toD(1).valid        := task_s4.valid && (isD_s4 || pendingD_s4)
   io.status_vec_toD(1).bits.channel := task_s4.bits.channel
