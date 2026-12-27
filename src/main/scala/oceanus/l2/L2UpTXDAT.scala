@@ -23,6 +23,8 @@ class L2DataOffer(implicit val p: Parameters) extends Bundle with HasCCHIParamet
 class L2DataSchedule(implicit p: Parameters) extends Bundle {
   val ordinary = Valid(new L2DataOffer)
   val direct = Valid(new L2DataOffer)
+  val refill = Valid(new L2L1Hint)
+  val bookRefill = Input(Bool())
   val bookDirect = Input(Bool())
   val bookOrdinary = Input(Bool())
 }
@@ -54,6 +56,8 @@ class L2UpTXDATLane(implicit val p: Parameters) extends Bundle with HasCCHIParam
   val pair    = Input(Bool())
   val launch  = Input(Bool())
   val direct  = Input(Bool())
+  val refill  = Input(Bool())
+  val refillBook = Output(Bool())
 }
 
 // Legacy arbitration consumes a complete beat. Paired scheduling sees the
@@ -73,6 +77,8 @@ class L2TSHRReturnPort(paired: Boolean)(implicit p: Parameters) extends Bundle {
       input.pair    := tshr.io.UpTXDAT_pair.get
       input.launch  := tshr.io.UpTXDAT_launch.get
       input.direct  := tshr.io.UpTXDAT_direct.get
+      input.refill  := tshr.io.UpTXDAT_refill.get
+      tshr.io.UpTXDAT_refill_book.get := input.refillBook
       tshr.io.UpTXDAT.ready := input.ready
     }
   }
@@ -91,7 +97,7 @@ object L2UpTXDAT {
   }
 }
 
-// Each local scheduler can offer two candidates, send one beat and book
+// Each local scheduler can offer three candidates, send one beat and book
 // at most one future line per cycle. Exchange uses separate schedulers for
 // DCache and Type-4 traffic. A booking retains the TSHR, not a copy of its data.
 class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
@@ -162,8 +168,19 @@ class L2UpTXDATLocal(numTSHRs: Int)(implicit p: Parameters) extends Module {
   }
   offer(io.schedule.ordinary, ordinary_owner_oh, ordinary_owner_oh.orR)
   offer(io.schedule.direct, direct_owner_oh, direct_pending_oh.orR || direct_bypass)
+
+  // One registered downstream flit can finish at most one demand. Its
+  // original L1 ID comes from the saved REQ, never from the downstream ID.
+  val refill_oh = VecInit(io.tshr.map(_.refill)).asUInt
+  io.schedule.refill.valid := refill_oh.orR
+  io.schedule.refill.bits.txnId := Mux1H(refill_oh, io.tshr.map(_.header.TxnID))
+  val refill_booked = Mux(io.schedule.bookRefill, refill_oh, 0.U)
+  io.tshr.zipWithIndex.foreach { case (lane, i) => lane.refillBook := refill_booked(i) }
+  assert(PopCount(refill_oh) <= 1.U)
+  assert(!(refill_booked.orR && (io.schedule.bookOrdinary || io.schedule.bookDirect)))
+  assert((refill_booked & (reservation_busy | ordinary_owner_oh | beat_upper_owner_oh)) === 0.U)
   reservation_s1_oh := Mux(io.schedule.bookDirect, direct_owner_oh,
-                        Mux(io.schedule.bookOrdinary, ordinary_owner_oh, 0.U))
+                        Mux(io.schedule.bookOrdinary, ordinary_owner_oh, 0.U)) | refill_booked
 
   // -- Beat selection and flat payload mux ----------------------------
   // Priority: finish an existing pair, honor a due booking, then serve
@@ -237,7 +254,18 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   val port_reservation_s3_oh = RegInit(emptyOwners)
   val port_upper_owner_oh = RegInit(emptyOwners)
 
-  port_reservation_s1_oh := port_booking_oh
+  // Only a dedicated, always-ready DCache domain can book a refill.
+  // Direct and ordinary arbitration, retry and fairness keep priority.
+  val refill_booking_oh = WireDefault(emptyOwners)
+  if (precise && numPorts == 1 && numHintPorts == 1) {
+    val offers = VecInit(io.schedule.map(_.refill.valid)).asUInt
+    val available = !port_reservation_s1_oh(0).orR && !port_booking_oh(0).orR
+    refill_booking_oh(0) := Mux(available, offers, 0.U)
+    assert(PopCount(offers) <= 1.U)
+  }
+  for (j <- 0 until numPorts) {
+    port_reservation_s1_oh(j) := port_booking_oh(j) | refill_booking_oh(j)
+  }
   port_reservation_s2_oh := port_reservation_s1_oh
   port_reservation_s3_oh := port_reservation_s2_oh
 
@@ -293,6 +321,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   // These are independent events and can belong to different TSHRs.
   io.schedule.zipWithIndex.foreach { case (link, s) =>
     io.slice(s).ready := port_accept_oh.map(_(s)).reduce(_ || _)
+    link.bookRefill := refill_booking_oh(0)(s)
     link.bookDirect := slice_booked(s) && !slice_use_ordinary(s)
     link.bookOrdinary := slice_booked(s) && slice_use_ordinary(s)
     assert(!link.ordinary.valid || portNIDs.map(matches(_, link.ordinary)).reduce(_ || _))
@@ -373,12 +402,13 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     val first_id = RegEnable(id, first)
     when (upper.orR) { assert(port.valid && id === first_id) }
 
-    // Both direct and ordinary bookings guarantee D0 at H+3 and D1 at H+4.
+    // Direct, ordinary and refill bookings guarantee D0 at H+3 and D1 at H+4.
     // Immediate ordinary pairs have no advance notice and never wait for a hint.
     if (j < numHintPorts) {
       val hint = io.l1Hint(j)
-      hint.valid := precise.B && book
-      hint.bits.txnId := Mux1H(port_booking_oh(j), slice_booking_txn)
+      hint.valid := precise.B && (book || refill_booking_oh(j).orR)
+      hint.bits.txnId := Mux1H(port_booking_oh(j), slice_booking_txn) |
+        Mux1H(refill_booking_oh(j), io.schedule.map(_.refill.bits.txnId))
       val hint_due = ShiftRegister(hint.valid, 3, false.B, true.B)
       val hint_txn = ShiftRegister(hint.bits.txnId, 3)
       assert(hint_due === due.orR)
@@ -445,11 +475,14 @@ class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int
       dc.prepare := toDC && lane.prepare
       dc.direct  := toDC && lane.direct
       dc.launch  := toDC && lane.launch
+      dc.refill  := toDC && lane.refill
+      lane.refillBook := dc.refillBook
 
       type4.foreach { input =>
         input.prepare := toType4 && lane.prepare
         input.direct  := false.B
         input.launch  := false.B
+        input.refill  := false.B
       }
 
       // A single TSHR can advance on only one return path per cycle.
