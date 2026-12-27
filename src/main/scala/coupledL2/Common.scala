@@ -409,6 +409,8 @@ class L2ToL1PfCtrl extends Bundle {
   val strideDegree = UInt(2.W)
   val bertiDegree = UInt(2.W)
   val smsDegree = UInt(2.W)
+  val scanTier = UInt(2.W)
+  val tpl2Tier = UInt(2.W)
 }
 
 object L2ToL1PfCtrl {
@@ -418,6 +420,8 @@ object L2ToL1PfCtrl {
     ctrl.strideDegree := 1.U
     ctrl.bertiDegree := 1.U
     ctrl.smsDegree := 1.U
+    ctrl.scanTier := 3.U
+    ctrl.tpl2Tier := 3.U
     ctrl
   }
 }

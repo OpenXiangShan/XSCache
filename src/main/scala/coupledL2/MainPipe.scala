@@ -26,6 +26,7 @@ import freechips.rocketchip.tilelink.TLPermissions._
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
 import xscache.coupledL2.prefetch.{PrefetchTrain, PfSource, CDPDetectTask, CDPParameters, ReplaceBundle}
+import xscache.coupledL2.prefetch.{L2HintEvent, L2HintPipeEvents}
 import xscache.coupledL2.MetaData._
 import xscache.chi.{CHIREQ, HasCHIOpcodes}
 import xscache.chi.CHICohStates._
@@ -113,6 +114,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
     /* send prefetchTrain to Prefetch to trigger a prefetch req */
     val prefetchTrain = prefetchOpt.map(_ => DecoupledIO(new PrefetchTrain))
+    val hintEvents = prefetchOpt.map(_ => Output(new L2HintPipeEvents))
     val replaceRecord = prefetchOpt.map(_ => Output(ValidIO(new ReplaceBundle)))
 
     /* top-down monitor */
@@ -533,7 +535,15 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   /* ======== Write Directory ======== */
   // B, C: Requests from Channel B (RXSNP) and Channel C would only downgrade permission,
   //       so there is no need to use 'nestable_*'.
-  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 && !cmo_cbo_s3 // get & prefetch that hit will not write meta
+  val hintSource = meta_s3.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)
+  val firstPrefetchHit = task_s3.valid && sinkA_req_s3 && dirResult_s3.hit &&
+    meta_s3.prefetch.getOrElse(false.B) && !meta_s3.accessed
+  val firstHintHit = firstPrefetchHit && L2HintEvent.tracked(hintSource)
+  // Unlike AcquireBlock, Get normally leaves the resident metadata unchanged.
+  // Reserve this first access through the existing port. A failed S5 read is
+  // unknown and must not later be mistaken for an unused replacement.
+  val markHintGet = firstHintHit && req_get_s3 && !need_mshr_s3_a && !tagError_s3
+  val metaW_valid_s3_a = sinkA_req_s3 && !need_mshr_s3_a && !req_get_s3 && !req_prefetch_s3 && !cmo_cbo_s3
   // Also write directory on:
   //  1. SnpOnce nesting WriteCleanFull under UD (SnpOnceFwd always needs MSHR) for UD -> SC
   val metaW_valid_s3_b = sinkB_req_s3 && !need_mshr_s3_b && dirResult_s3.hit &&
@@ -601,7 +611,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   )
 
   io.metaWReq.valid := !resetFinish || task_s3.valid && (
-    metaW_valid_s3_a || metaW_valid_s3_b || metaW_valid_s3_c || metaW_valid_s3_mshr || metaW_valid_s3_cmo
+    markHintGet || metaW_valid_s3_a || metaW_valid_s3_b || metaW_valid_s3_c || metaW_valid_s3_mshr || metaW_valid_s3_cmo
   )
   io.metaWReq.bits.set := Mux(resetFinish, req_s3.set, resetIdx)
   io.metaWReq.bits.wayOH := Mux(resetFinish, metaW_wayOH, Fill(cacheParams.ways, true.B))
@@ -613,6 +623,11 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
     ),
     MetaEntry()
   )
+
+  when (resetFinish && markHintGet) {
+    io.metaWReq.bits.wmeta := metaOnHit_s3
+    io.metaWReq.bits.wmeta.accessed := true.B
+  }
 
   io.tagWReq.valid := task_s3.valid && req_s3.tagWen && mshr_refill_s3 && !retry
   io.tagWReq.bits.set := req_s3.set
@@ -899,6 +914,54 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   val scanCpuReadyHit = scanCpuDataReadyHit && d_s5.bits.task.opcode === GrantData
   val scanCpuAccessAckDataReadyHit =
     scanCpuDataReadyHit && d_s5.bits.task.opcode === AccessAckData
+
+  io.hintEvents.foreach { events =>
+    val firstAccess = firstHintHit && (req_acquire_s3 || req_get_s3)
+    val eligibleRead = firstAccess && sink_resp_s3.valid && !meta_s3.clients.orR &&
+      req_s3.reqSource === MemReqSource.CPULoadData.id.U && need_data_a &&
+      io.toDS.req_s3.valid && !io.toDS.req_s3.bits.wen && !tagError_s3 && !dataError_s3
+    val readS4 = RegNext(eligibleRead && !req_drop_s3, false.B)
+    val readS5 = RegNext(readS4 && task_s4.valid && !req_drop_s4, false.B)
+    val sourceS5 = RegNextN(hintSource, 2)
+    val returned = readS5 && d_s5.fire && !d_s5.bits.task.denied && !d_s5.bits.task.corrupt &&
+      d_s5.bits.task.reqSource === MemReqSource.CPULoadData.id.U &&
+      (d_s5.bits.task.opcode === GrantData || d_s5.bits.task.opcode === AccessAckData)
+    events.timely := L2HintEvent.resident(returned, sourceS5)
+
+    // Do not count a stale victim snapshot while the same physical slot
+    // has an access in S4 or S5. No address-to-source inference is involved.
+    val accessS4 = RegNext(firstAccess, false.B)
+    val accessS5 = RegNext(accessS4, false.B)
+    val slotS3 = Cat(req_s3.set, dirResult_s3.way)
+    val slotS4 = RegEnable(slotS3, firstAccess)
+    val slotS5 = RegEnable(slotS4, accessS4)
+    val repl = io.replResp.bits
+    val victim = repl.meta
+    val victimSlot = Cat(repl.set, repl.way)
+    val pendingAccess = accessS4 && slotS4 === victimSlot || accessS5 && slotS5 === victimSlot
+    val victimSource = victim.prefetchSrc.getOrElse(PfSource.NoWhere.id.U)
+    val victimCandidate = task_s3.valid && mshr_refill_s3 && need_repl && !retry &&
+      victim.prefetch.getOrElse(false.B) && !victim.accessed
+    val unused = victimCandidate && io.tagWReq.valid && io.metaWReq.valid && resetFinish &&
+      !victim.clients.orR && !victim.tagErr && !victim.dataErr && !dirResult_s3.error && !pendingAccess
+    events.unused := L2HintEvent.resident(unused, victimSource)
+
+    val residentDuplicate = task_s3.valid && req_prefetch_s3 && dirResult_s3.hit && !need_mshr_s3_a
+    events.duplicate := L2HintEvent.request(residentDuplicate && !tagError_s3, req_s3.reqSource)
+
+    // Observers only. No counter or diagnostic signal drives learning.
+    def missingOwner(src: UInt): Bool = src === PfSource.NoWhere.id.U || src >= PfSource.PfSourceCount.id.U
+    val unknownRead = firstAccess && !eligibleRead ||
+      firstPrefetchHit && (req_acquire_s3 || req_get_s3) && missingOwner(hintSource)
+    val unknownResponse = readS5 && !returned
+    val unknownVictim = victimCandidate && (missingOwner(victimSource) || L2HintEvent.tracked(victimSource) && !unused)
+    XSPerfAccumulate("hintUnknownRead", unknownRead)
+    XSPerfAccumulate("hintUnknownResponse", unknownResponse)
+    XSPerfAccumulate("hintUnknownVictim", unknownVictim)
+    val hintRequest = req_s3.reqSource === MemReqSource.Prefetch2L2LLDPScan.id.U ||
+      req_s3.reqSource === MemReqSource.Prefetch2L2TPL2.id.U
+    XSPerfAccumulate("hintUnknownDuplicate", residentDuplicate && tagError_s3 && hintRequest)
+  }
 
   // TODO: check this
   val customL1Hint = Module(new CustomL1Hint)

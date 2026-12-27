@@ -179,6 +179,8 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   refillBuf.io.w <> VecInit(Seq(rxdat.io.refillBufWrite, sinkC.io.refillBufWrite))
 
   io.prefetch.foreach { p =>
+    io.hintEvents.get.pipe := mainPipe.io.hintEvents.get
+    io.hintEvents.get.bufferDuplicate := reqBuf.io.hintDuplicate
     p.train <> mainPipe.io.prefetchTrain.get
     sinkA.io.prefetchReq.get <> p.req
     p.resp <> grantBuf.io.prefetchResp.get

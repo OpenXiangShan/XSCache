@@ -39,6 +39,7 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
     val recv_addr = Flipped(ValidIO(new Bundle() {
       val addr = UInt(64.W)
       val pfSource = UInt(MemReqSource.reqSourceBits.W)
+      val pf_en = Bool()
     }))
     val req = DecoupledIO(new PrefetchReq)
    })
@@ -46,8 +47,11 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   // 0 / 1: whether to enable
   private val cstEnable = Constantin.createRecord("pfRcv_enable"+cacheParams.hartId.toString, initValue = 1)
   val enable = io.enable && cstEnable.orR
+  private val isTPL2 = io.recv_addr.bits.pfSource === MemReqSource.Prefetch2L2TPL2.id.U
 
-  io.req.valid := enable && io.recv_addr.valid
+  // Preserve the legacy L1->L2 source behavior.  Only the new TPL2 transfer is
+  // controlled by the L2 prefetch-enable sideband.
+  io.req.valid := enable && io.recv_addr.valid && (!isTPL2 || io.recv_addr.bits.pf_en)
   io.req.bits.tag := parseFullAddress(io.recv_addr.bits.addr)._1
   io.req.bits.set := parseFullAddress(io.recv_addr.bits.addr)._2
   io.req.bits.vaddr.foreach(_ := 0.U)

@@ -79,6 +79,10 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   private val PF_PBOP   = 5
   private val PF_TP     = 6
   private val PF_NUM    = 7
+  // PF_NUM is the three-bit unknown sentinel (7).  It fits the PHT index
+  // width and is only compared against the real controller indices, so
+  // LLDPScan/TPL2 traffic never aliases the legacy L2 TP controller.
+  require(PF_NUM < (1 << log2Ceil(PF_NUM)))
   private val PF_NAME_VEC = Seq("Stream", "Stride", "Berti", "SMS", "VBOP", "PBOP", "TP")
 
   private def pfIdxFromReqSource(src: UInt): UInt = {

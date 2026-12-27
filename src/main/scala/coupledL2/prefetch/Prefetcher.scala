@@ -129,6 +129,7 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   def isPBOP:Bool = pfSource === MemReqSource.Prefetch2L2PBOP.id.U
   def isSMS:Bool = pfSource === MemReqSource.Prefetch2L2SMS.id.U
   def isTP:Bool = pfSource === MemReqSource.Prefetch2L2TP.id.U
+  def isTPL2:Bool = pfSource === MemReqSource.Prefetch2L2TPL2.id.U
   def isNL:Bool = pfSource === MemReqSource.Prefetch2L2NL.id.U
   def isCDP:Bool = pfSource === MemReqSource.Prefetch2L2CDP.id.U
   def needAck:Bool = pfSource === MemReqSource.Prefetch2L2BOP.id.U || pfSource === MemReqSource.Prefetch2L2PBOP.id.U
@@ -153,6 +154,7 @@ class PrefetchResp(implicit p: Parameters) extends PrefetchBundle {
   def isPBOP: Bool = pfSource === MemReqSource.Prefetch2L2PBOP.id.U
   def isSMS: Bool = pfSource === MemReqSource.Prefetch2L2SMS.id.U
   def isTP: Bool = pfSource === MemReqSource.Prefetch2L2TP.id.U
+  def isTPL2: Bool = pfSource === MemReqSource.Prefetch2L2TPL2.id.U
   def isNL: Bool = pfSource === MemReqSource.Prefetch2L2NL.id.U
   def fromL2: Bool =
     pfSource === MemReqSource.Prefetch2L2BOP.id.U ||
@@ -200,10 +202,12 @@ class PrefetchIO(implicit p: Parameters) extends PrefetchBundle {
   val recv_addr = Flipped(ValidIO(new Bundle() {
     val addr = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
+    val pf_en = Bool()
   }))
 }
 
 class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
+  val hintEvents = Input(Vec(banks, new L2HintSliceEvents))
   val train = Vec(banks, Flipped(DecoupledIO(new PrefetchTrain)))
   val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
   val req = Vec(banks, DecoupledIO(new PrefetchReq))
@@ -213,6 +217,7 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val recv_addr = Flipped(ValidIO(new Bundle() {
     val addr = UInt(64.W)
     val pfSource = UInt(MemReqSource.reqSourceBits.W)
+    val pf_en = Bool()
   }))
   val l3_recv = Input(new PrefetchRecv)
 }
@@ -249,6 +254,12 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   l2ToL1PfCtrl.strideDegree := strideDegree
   l2ToL1PfCtrl.bertiDegree := bertiDegree
   l2ToL1PfCtrl.smsDegree := smsDegree
+  // A bank can drop a duplicate at its input and hit a resident line
+  // for another Hint at S3 on the same edge.
+  val hintLearner = Module(new L2HintLearner(banks, eventBits = 2))
+  hintLearner.io.enable := hasReceiver.B && pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pf_recv_en
+  l2ToL1PfCtrl.scanTier := hintLearner.io.scanTier
+  l2ToL1PfCtrl.tpl2Tier := hintLearner.io.tpl2Tier
 
   val pfRcv_en = RegNextN(pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pf_recv_en, 2, Some(true.B))
   val pbop_en = pfCtrlFromCore.l2_pf_master_en && pfCtrlFromCore.l2_pbop_en
@@ -369,6 +380,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   )
   // =================== Connection for each Prefetcher =====================
   // Rcv > NL > VBOP > PBOP > TP > CDP
+  // Count one selected CPU or L1 prefetch training transaction, before
+  // replication to individual engines. A retry in CHI is not a training event.
+  hintLearner.io.trainValid := train.fire && prefetchController.io.isDemandTrain
   train.ready := true.B
   if (hasBOP) {
     val vbop_train_buf = Module(new Queue(new PrefetchTrain, entries = 4))
@@ -406,6 +420,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stream.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Stride.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2LLDPScan.id.U ||
+      pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2TPL2.id.U ||
       pfRcv.get.io.req.bits.pfSource === MemReqSource.Prefetch2L2Berti.id.U
     )
   }
@@ -500,6 +515,25 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     pftQueue(i).io.enq.bits := ParallelPriorityMux(select(i).asUInt, reqsBits)
     pipe(i).io.in <> pftQueue(i).io.deq
     io.req(i) <> pipe(i).io.out
+  }
+
+  for (i <- 0 until banks) {
+    val slice = io.hintEvents(i)
+    val queue = pftQueue(i).io
+    val sent = io.req(i)
+    // The head can be overwritten while the previous, already pipelined
+    // request is waiting at SinkA. The incoming source owns neither event.
+    val overwritten = L2HintEvent.request(queue.overwrite, queue.deq.bits.pfSource)
+    val busySend = L2HintEvent.request(sent.fire && queue.atLeastHalfFull, sent.bits.pfSource)
+    val events = hintLearner.io.events(i)
+    events.scanTimely := slice.pipe.timely.scan
+    events.scanUnused := slice.pipe.unused.scan
+    events.scanDuplicate := slice.pipe.duplicate.scan +& slice.bufferDuplicate.scan
+    events.scanPressure := overwritten.scan +& busySend.scan
+    events.tpl2Timely := slice.pipe.timely.tpl2
+    events.tpl2Unused := slice.pipe.unused.tpl2
+    events.tpl2Duplicate := slice.pipe.duplicate.tpl2 +& slice.bufferDuplicate.tpl2
+    events.tpl2Pressure := overwritten.tpl2 +& busySend.tpl2
   }
 
   for ((reqOpt, j) <- reqs.zipWithIndex) {

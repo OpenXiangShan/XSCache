@@ -560,6 +560,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
         prefetcher.get.io.recv_addr.valid := x.in.head._1.addr_valid
         prefetcher.get.io.recv_addr.bits.addr := x.in.head._1.addr
         prefetcher.get.io.recv_addr.bits.pfSource := x.in.head._1.pf_source
+        prefetcher.get.io.recv_addr.bits.pf_en := x.in.head._1.pf_en
       case None =>
         prefetcher.foreach{
           p =>
@@ -689,6 +690,7 @@ class CoupledL2(implicit p: Parameters) extends LazyModule with HasCoupledL2Para
           case (s, p) =>
             s.req.valid := p.io.req(i).valid
             s.req.bits := p.io.req(i).bits
+            p.io.hintEvents(i) := slice.io.hintEvents.get
             prefetchReqsReady(i) := s.req.ready
             val train = Pipeline(s.train)
             val resp = Pipeline(s.resp)

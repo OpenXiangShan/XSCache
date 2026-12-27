@@ -32,6 +32,7 @@ abstract class BaseSliceIO[T_OUT <: BaseOuterBundle](implicit p: Parameters) ext
   val sliceId = Input(UInt(bankBits.W))
   val l1Hint = DecoupledIO(new L2ToL1HintInsideL2())
   val prefetch = prefetchOpt.map(_ => Flipped(new PrefetchIO))
+  val hintEvents = prefetchOpt.map(_ => Output(new L2HintSliceEvents))
   val pfMonitorStat = prefetchOpt.map(_ => Output(new PrefetchStatDelta))
   val replaceRecord = prefetchOpt.map(_ => ValidIO(new ReplaceBundle))
   val dataRefill = prefetchOpt.map(_ => ValidIO(new DemandRefillBundle))

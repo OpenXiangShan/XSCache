@@ -63,6 +63,7 @@ object PfSource extends Enumeration {
   val CDP     = Value("CDP")
 
   val LLDPScan = Value("LLDPScan")
+  val TPL2    = Value("TPL2")
   val PfSourceCount = Value("PfSourceCount")
   val pfSourceBits = log2Ceil(PfSourceCount.id)
 
@@ -72,6 +73,7 @@ object PfSource extends Enumeration {
       is (MemReqSource.Prefetch2L2BOP.id.U) { pfsrc := BOP.id.U }
       is (MemReqSource.Prefetch2L2PBOP.id.U) { pfsrc := PBOP.id.U }
       is (MemReqSource.Prefetch2L2LLDPScan.id.U) { pfsrc := LLDPScan.id.U }
+      is (MemReqSource.Prefetch2L2TPL2.id.U) { pfsrc := TPL2.id.U }
       is (MemReqSource.Prefetch2L2SMS.id.U) { pfsrc := SMS.id.U }
       is (MemReqSource.Prefetch2L2TP.id.U)  { pfsrc := TP.id.U  }
       is (MemReqSource.Prefetch2L2Stream.id.U) { pfsrc := Stream.id.U }

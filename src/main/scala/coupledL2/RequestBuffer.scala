@@ -92,6 +92,7 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
     }))
 
     val pfStatInMSHR = Output(new PfStatInMSHRBundle())
+    val hintDuplicate = Output(new L2HintEvent)
     val hasMergeA = Output(Bool())
   })
 
@@ -239,6 +240,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   // A duplicate can coincide with a direct flow-through when the matching
   // entry is still buffered.  The real output handshake is a flow, not a
   // dropped duplicate, so flow-through has priority for accounting.
+  // Use the incoming source, never dupHitSrc (the older request).
+  io.hintDuplicate := L2HintEvent.request(io.in.fire && dup && !doFlow, in.reqSource)
   val scanDup = scanRecv && dup && !doFlow
   val scanAlloc = scanRecv && alloc
   assert(PopCount(VecInit(scanFlow, scanDup, scanAlloc)) === scanRecv.asUInt,

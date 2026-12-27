@@ -135,6 +135,7 @@ class TopDownMonitor()(implicit p: Parameters) extends L2Module {
     ("Stream", (x: UInt) => x === MemReqSource.Prefetch2L2Stream.id.U, (y: UInt) => y === PfSource.Stream.id.U),
     ("NextLine", (x: UInt) => x === MemReqSource.Prefetch2L2NL.id.U, (y: UInt) => y === PfSource.NL.id.U),
     ("TP", (x: UInt) => x === MemReqSource.Prefetch2L2TP.id.U, (y: UInt) => y === PfSource.TP.id.U),
+    ("TPL2", (x: UInt) => x === MemReqSource.Prefetch2L2TPL2.id.U, (y: UInt) => y === PfSource.TPL2.id.U),
     ("Berti", (x: UInt) => x === MemReqSource.Prefetch2L2Berti.id.U, (y: UInt) => y === PfSource.Berti.id.U),
     ("LLDPScan", (x: UInt) => x === MemReqSource.Prefetch2L2LLDPScan.id.U, (y: UInt) => y === PfSource.LLDPScan.id.U),
     ("CDP", (x: UInt) => x === MemReqSource.Prefetch2L2CDP.id.U, (y: UInt) => y === PfSource.CDP.id.U)
