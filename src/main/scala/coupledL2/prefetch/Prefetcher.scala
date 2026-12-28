@@ -377,17 +377,16 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   // switch off so the instrumentation is behavior-neutral by default.
   val throttleEn = Constantin.createRecord(s"l2pf_throttleEn$confHartId", initValue = 0)
   val throttleMask = Constantin.createRecord(s"l2pf_throttleMask$confHartId", initValue = 511)
-  // Packed 4x3-bit minimum confidence tier per NoC tier: 0, 2, 3, 4.
-  val confMinTier = Constantin.createRecord(s"l2pf_confMinTier$confHartId", initValue = 2256)
-  // Packed 4x5-bit minimum scores for normal/moderate/high/critical pressure:
-  // 0, 12, 20, 28, matching the GEM5 HistoryEvent512 controller.
+  // Keep the legacy configuration key loadable without gating requests by raw confidence.
+  Constantin.createRecord(s"l2pf_confMinTier$confHartId", initValue = 2256)
+  // Packed 5-bit Event512 thresholds for normal/moderate/high/critical pressure: 0, 8, 16, 22.
   val event512MinScore = Constantin.createRecord(s"l2pf_event512MinScore$confHartId", initValue = 737536)
   // Optional source-level SMS accuracy gate. The score uses the L2 SMS outcome
   // trainer and is independent of NoC pressure.
   val smsAccuracyEnable = Constantin.createRecord(s"l2pf_smsAccuracyEnable$confHartId", initValue = 0)
   val smsAccuracyMinScore = Constantin.createRecord(s"l2pf_smsAccuracyMinScore$confHartId", initValue = 8)
-  // L2-native sources use Event512 after their source-level history is ready;
-  // pfConf remains the cold-start fallback.
+  // Admit untrained Event512 labels, including in the MSHR abandon path.
+  io.pfMinTier := 0.U.asTypeOf(io.pfMinTier)
   val nocTier = RegInit(VecInit(Seq.fill(banks)(0.U(2.W))))
   for (i <- 0 until banks) {
     val hnTier = io.hnCBusy(i)(1, 0)
@@ -398,14 +397,6 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     throttleEn =/= 0.U && PfPolicy.event512FilterSource(pfSource) &&
       ((throttleMask >> PfPolicy.sourceIndex(pfSource))(0) === 1.U)
 
-  def confAdmit(pfSource: UInt, pfConf: UInt, pfConfValid: Bool, bank: Int): Bool = {
-    val fallback = Mux(
-      !pfConfValid,
-      true.B,
-      pfConf >= PfConfidence.minTierOf(nocTier(bank), confMinTier)
-    )
-    Mux(throttleActive(pfSource), fallback, true.B)
-  }
   def event512Ready(pfSource: UInt, event512Valid: Bool): Bool =
     throttleActive(pfSource) && event512Valid
 
@@ -416,33 +407,14 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     !smsAccuracyActive(pfSource) || !event512Valid || event512Score >= smsAccuracyMinScore
   def policyAdmit(
     pfSource: UInt,
-    pfConf: UInt,
-    pfConfValid: Bool,
     event512Score: UInt,
     event512Valid: Bool,
     bank: Int
   ): Bool = {
-    val fallback = confAdmit(pfSource, pfConf, pfConfValid, bank)
     val calibrated = PfPolicy.event512Admit(
-      pfSource, event512Score, event512Valid, nocTier(bank), event512MinScore, true.B
+      pfSource, event512Score, event512Valid, nocTier(bank), event512MinScore, throttleActive(pfSource)
     )
-    val baseAdmit = Mux(event512Ready(pfSource, event512Valid), calibrated, fallback)
-    baseAdmit && smsAccuracyAdmit(pfSource, event512Score, event512Valid)
-  }
-  for (i <- 0 until banks) {
-    val legacyMask = Cat(
-      throttleMask(7),
-      throttleMask(6),
-      throttleMask(5),
-      throttleMask(3, 0)
-    )
-    io.pfMinTier(i) := VecInit((0 until PfConfidence.ENG_NUM).map { e =>
-      Mux(
-        throttleEn =/= 0.U && legacyMask(e),
-        PfConfidence.minTierOf(nocTier(i), confMinTier),
-        0.U
-      )
-    })
+    calibrated && smsAccuracyAdmit(pfSource, event512Score, event512Valid)
   }
   // max NoC busy tier across banks, fed back to L1 issue gating
   l2ToL1PfCtrl.nocTier := nocTier.reduce((a, b) => Mux(a > b, a, b))
@@ -839,18 +811,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
       tpDegree.orR,
       hasCDP.B
     )
-    // Use Event512 once its source-level history is ready. During cold start,
-    // fall back to the request confidence tier instead of double-throttling.
+    // Only trained Event512 labels can reject requests; untrained labels pass through.
+    // Keep legacy confidence-rejection counters at zero.
+    val confDropVec = Seq.fill(SRC_NUM)(false.B)
     val event512ReadyVec = policyReqsBits.map(b => event512Ready(b.pfSource, b.pfEvent512Valid))
     val event512AdmitVec = policyReqsBits.map(b => PfPolicy.event512Admit(
       b.pfSource, b.pfEvent512Score, b.pfEvent512Valid, nocTier(i), event512MinScore, true.B
     ))
-    val confDropVec = policyReqsBits.map { b =>
-      throttleActive(b.pfSource) && !event512Ready(b.pfSource, b.pfEvent512Valid) &&
-        b.pfConfValid && b.pfConf < PfConfidence.minTierOf(nocTier(i), confMinTier)
-    }
     val admitVec = policyReqsBits.map(b => policyAdmit(
-      b.pfSource, b.pfConf, b.pfConfValid, b.pfEvent512Score, b.pfEvent512Valid, i
+      b.pfSource, b.pfEvent512Score, b.pfEvent512Valid, i
     ))
     select(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).map {
       case (((valid, addr), allowed), admit) => valid && allowed && admit && bank_eq(addr, i, bankBits)
@@ -910,15 +879,15 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     pftQueue(i).io.enq.bits.req := ParallelPriorityMux(select(i).asUInt, policyReqsBits)
     pftQueue(i).io.enq.bits.event512Allow := ParallelPriorityMux(select(i).asUInt, admitVec)
     pftQueue(i).io.enq.bits.nocTier := nocTier(i)
-    // Re-check the tier at dequeue and discard instead of holding: a queued
-    // prefetch whose tier fell below the busy bank threshold is dropped fast
+    // Raw confidence cannot reject a staged prefetch; only trained Event512 scores can.
+    val headConfDrop = false.B
+    // Re-check trained scores at dequeue and discard instead of holding
     // so it cannot keep occupying NoC/L2 resources. The head entry is staged
     // in a register so the admit decision never feeds back into deq.ready
     // combinationally (OverwriteQueue hasFlow makes deq.bits depend on
     // deq.ready, so gating deq.ready with deq.bits would form a loop).
     val headValid = RegInit(false.B)
     val headBits = Reg(chiselTypeOf(pftQueue(i).io.deq.bits))
-    val headConfAdmit = confAdmit(headBits.req.pfSource, headBits.req.pfConf, headBits.req.pfConfValid, i)
     val headEvent512Ready = event512Ready(headBits.req.pfSource, headBits.req.pfEvent512Valid)
     val headEvent512Admit = PfPolicy.event512Admit(
       headBits.req.pfSource,
@@ -930,15 +899,10 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     )
     val headAdmit = policyAdmit(
       headBits.req.pfSource,
-      headBits.req.pfConf,
-      headBits.req.pfConfValid,
       headBits.req.pfEvent512Score,
       headBits.req.pfEvent512Valid,
       i
     )
-    val headConfDrop = headValid && throttleActive(headBits.req.pfSource) &&
-      !headEvent512Ready && headBits.req.pfConfValid &&
-      headBits.req.pfConf < PfConfidence.minTierOf(nocTier(i), confMinTier)
     val headEventDrop = headValid && headEvent512Ready && !headEvent512Admit
     val headSmsAccuracyDrop = headValid && smsAccuracyActive(headBits.req.pfSource) &&
       headBits.req.pfEvent512Valid &&
