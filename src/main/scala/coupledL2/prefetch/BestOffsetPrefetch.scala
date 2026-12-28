@@ -141,14 +141,11 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
     val queryReq = Flipped(Valid(new Bundle {
       val addrNoOff = UInt(noOffsetAddrBits.W)
       val ptr = UInt(scoreTableIdxBits.W)
-      val studentEpoch = Bool()
       val offsets = Vec(lanes, SInt(offsetWidth.W))
       val offsetValidMask = UInt(lanes.W)
     }))
     val writeReq = Flipped(Decoupled(UInt(writeBits.W)))
-    val queryResp = Valid(new BopQueryResp(lanes) {
-      val studentEpoch = Bool()
-    })
+    val queryResp = Valid(new BopQueryResp(lanes))
   })
 
   def bankMap[T <: Data](f: Int => T): Vec[T] = VecInit((0 until bankCount).map(f))
@@ -195,7 +192,6 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   val s1_last = Cat(Mux(s1_lastLow(split), s1_nextHigh, s1_high), s1_lastLow(split - 1, 0))
   val s1_pos = RegEnable(s0_pos, io.queryReq.valid)
   val s1_ptr = RegEnable(io.queryReq.bits.ptr, io.queryReq.valid)
-  val s1_studentEpoch = RegEnable(io.queryReq.bits.studentEpoch, io.queryReq.valid)
   val s1_lanes = RegEnable(io.queryReq.bits.offsetValidMask, io.queryReq.valid)
   val s1_readBanks = bankMap { b =>
     s1_read && s1_pos.indices.map(i => s1_lanes(i) && s1_pos(i)(8, 6) === b.U).reduce(_ || _)
@@ -223,7 +219,6 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   val s2_read = RegNext(s1_read, false.B)
   val s2_pos = RegEnable(s1_pos, s1_read)
   val s2_ptr = RegEnable(s1_ptr, s1_read)
-  val s2_studentEpoch = RegEnable(s1_studentEpoch, s1_read)
   val s2_lanes = RegEnable(s1_lanes, s1_read)
   val s2_readBanks = RegNext(s1_readBanks, 0.U)
   val s2_writeBanks = RegNext(s1_writeBanks, 0.U)
@@ -306,12 +301,10 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   val s3_read = RegNext(s2_read, false.B)
   val s3_pos = RegEnable(s2_pos, s2_read)
   val s3_ptr = RegEnable(s2_ptr, s2_read)
-  val s3_studentEpoch = RegEnable(s2_studentEpoch, s2_read)
   val s3_lanes = RegEnable(s2_lanes, s2_read)
   val s3_hits = VecInit(s3_pos.map(pos => s3_words(pos(8, 6))(pos(5, 0)))).asUInt & s3_lanes
   io.queryResp.valid := RegNext(s3_read, false.B)
   io.queryResp.bits.ptr := RegEnable(s3_ptr, s3_read)
-  io.queryResp.bits.studentEpoch := RegEnable(s3_studentEpoch, s3_read)
   io.queryResp.bits.hits := RegEnable(s3_hits, s3_read)
 
   XSPerfAccumulate("bitmap_read", io.queryReq.valid)
@@ -386,16 +379,8 @@ class BopTeacher(implicit p: Parameters) extends BOPModule {
   emitOffsetDistCounters("teacher_best_offset", selectedOffset, io.phaseEndPulse)
 }
 
-class StudentPoolEntry(implicit p: Parameters) extends BOPBundle {
-  val valid = Bool()
-  val offset = SInt(offsetWidth.W)
-  val conf = UInt(studentConfBits.W)
-  val coverage = UInt(phaseCountBits.W)
-}
-
 class BopStudent(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
-    val epoch = Output(Bool())
     val queryResp = Flipped(Valid(UInt(studentPoolSize.W)))
     val offsets = Output(Vec(studentPoolSize, SInt(offsetWidth.W)))
     val valids = Output(UInt(studentPoolSize.W))
@@ -407,129 +392,164 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     val selectedSecondValid = Output(Bool())
   })
 
-  val pool = RegInit(VecInit(Seq.fill(studentPoolSize)(0.U.asTypeOf(new StudentPoolEntry))))
+  class PoolEntry extends Bundle {
+    val valid = Bool()
+    val offset = SInt(offsetWidth.W)
+    val conf = UInt(studentConfBits.W)
+    val coverage = UInt(phaseCountBits.W)
+
+    def absOffset: UInt = offset.abs.asUInt(offsetWidth - 2, 0)
+    def negative: Bool = offset < 0.S
+  }
+
+  class RankCandidate extends Bundle {
+    val idx = UInt(studentPoolIdxBits.W)
+    val coverage = UInt(phaseCountBits.W)
+    val conf = UInt(studentConfBits.W)
+    val absOffset = UInt((offsetWidth - 1).W)
+    val negative = Bool()
+  }
+
+  class SecondCandidate extends Bundle {
+    val offset = SInt(offsetWidth.W)
+    val misses = UInt(phaseCountBits.W)
+    val absOffset = UInt((offsetWidth - 1).W)
+  }
+
+  def isBetter(lhs: RankCandidate, rhs: RankCandidate): Bool = {
+    Mux(lhs.coverage === rhs.coverage, lhs.conf >= rhs.conf, lhs.coverage > rhs.coverage)
+  }
+
+  def isWorse(lhs: RankCandidate, rhs: RankCandidate): Bool = {
+    val lhsScore = Cat(lhs.coverage, lhs.conf)
+    val rhsScore = Cat(rhs.coverage, rhs.conf)
+    val nearer = Cat(lhs.absOffset, !lhs.negative) <= Cat(rhs.absOffset, !rhs.negative)
+    Mux(lhsScore === rhsScore, nearer, lhsScore < rhsScore)
+  }
+
+  def isVictim(lhs: RankCandidate, rhs: RankCandidate): Bool = {
+    val farther = Cat(lhs.absOffset, lhs.negative) >= Cat(rhs.absOffset, rhs.negative)
+    Mux(lhs.conf === rhs.conf, farther, lhs.conf < rhs.conf)
+  }
+
+  def isBetterSecond(lhs: SecondCandidate, rhs: SecondCandidate): Bool = {
+    Mux(lhs.misses === rhs.misses, lhs.absOffset <= rhs.absOffset, lhs.misses < rhs.misses)
+  }
+
+  def selectGroups[T <: Data](inputs: Seq[ValidIO[T]], groupSize: Int, prefer: (T, T) => Bool): Vec[ValidIO[T]] = {
+    VecInit(inputs.grouped(groupSize).map { group =>
+      SelectByFn(group, group.map(_.bits), prefer)
+    }.toSeq)
+  }
+
+  val pool = RegInit(VecInit(Seq.fill(studentPoolSize)(0.U.asTypeOf(new PoolEntry))))
   val trainCount = RegInit(0.U(phaseCountBits.W))
+  // Store each unordered pair once, for j < i.
+  val pairMisses = Seq.tabulate(studentPoolSize)(i => Seq.fill(i)(RegInit(0.U(phaseCountBits.W))))
+
+  val sLearn :: sUpdate :: Nil = Enum(2)
+  val state = RegInit(sLearn)
+  val phaseEnd = io.teacherPhaseEnd && trainCount.orR
+
+  // Train on responses until the phase ends.
+  val learning = state === sLearn && !phaseEnd
   val validMask = VecInit(pool.map(_.valid)).asUInt
   val hitMask = io.queryResp.bits & validMask
-  io.offsets := VecInit(pool.map(_.offset))
-
-  // Phase end follows the final response. Freeze the pool through both reductions.
-  // SelectByFn(pipe=true) registers each tree level except the last one.
-  val settling = RegInit(false.B)
-  val start = io.teacherPhaseEnd && !settling && trainCount.orR
-  val rankLatency = log2Ceil(studentPoolSize) - 1
-  val rankDone = ShiftRegister(start, rankLatency, false.B, true.B)
-  val pairStart = RegNext(rankDone, false.B)
-  val pairDone = ShiftRegister(pairStart, rankLatency, false.B, true.B)
-  val commit = RegNext(pairDone, false.B)
-  when(start) { settling := true.B }
-  when(commit) { settling := false.B }
-  val epoch = RegInit(false.B)
-  when(commit) { epoch := !epoch }
-  io.epoch := epoch
-  val learning = !settling && !start
-  io.valids := Mux(learning, validMask, 0.U)
   val train = io.queryResp.valid && learning
+  io.offsets := VecInit(pool.map(_.offset))
+  io.valids := Mux(learning, validMask, 0.U)
 
-  // Only 28 unique pair counters. For a fixed primary, minimizing misses by both
-  // candidates maximizes marginal coverage without subtracting seven overlaps.
-  val pairMisses = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(phaseCountBits.W))))
-  for (i <- pool.indices) {
-    pairMisses(i)(i) := 0.U
-    for (j <- 0 until i) {
-      val misses = RegInit(0.U(phaseCountBits.W))
-      when(commit) {
-        misses := 0.U
-      }.elsewhen(train && !hitMask(i) && !hitMask(j)) {
-        misses := misses + 1.U
-      }
-      pairMisses(i)(j) := misses
-      pairMisses(j)(i) := misses
-    }
-  }
   when(train) {
     trainCount := trainCount + 1.U
     for (i <- pool.indices) {
       when(hitMask(i)) { pool(i).coverage := pool(i).coverage + 1.U }
+      for (j <- 0 until i) {
+        when(!hitMask(i) && !hitMask(j)) { pairMisses(i)(j) := pairMisses(i)(j) + 1.U }
+      }
     }
   }
 
-  // Compare score and tie-break in parallel. Each level of the tree preserves
-  // slot order, so a complete tie goes to the lower slot without another comparator.
-  def select(
-    name:    String,
-    mask:    UInt,
-    score:   Seq[UInt],
-    tie:     Seq[UInt],
-    largest: Boolean = false
-  ): ValidIO[UInt] = {
-    val slots = pool.indices.map { i =>
-      val slot = Wire(Valid(UInt(studentPoolIdxBits.W)))
-      slot.valid := mask(i)
-      slot.bits := i.U
-      slot
-    }
-    val keys = score.zip(tie).map { case (s, t) => Cat(s, t) }
-    val tieBits = tie.head.getWidth
-    def prefer(a: UInt, b: UInt): Bool = {
-      val (aScore, bScore) = (a >> tieBits, b >> tieBits)
-      val (aTie, bTie) = (a(tieBits - 1, 0), b(tieBits - 1, 0))
-      val wins = if (largest) aScore > bScore else aScore < bScore
-      val winsTie = if (largest) aTie >= bTie else aTie <= bTie
-      Mux(aScore === bScore, winsTie, wins)
-    }
-    SelectByFn(slots, keys, prefer, Some(name), pipe = true)
+  // S0: select one winner from each half of the pool for all three rankings.
+  val s0_valid = state === sLearn && phaseEnd
+  when(s0_valid) {
+    state := sUpdate
   }
+  val teacherOffset = RegEnable(io.teacherBestOffset.asSInt, s0_valid)
+  val s0_rankCandidates = pool.zipWithIndex.map { case (entry, i) =>
+    val in = Wire(Valid(new RankCandidate))
+    in.valid := entry.valid
+    in.bits.idx := i.U
+    in.bits.coverage := entry.coverage
+    in.bits.conf := entry.conf
+    in.bits.absOffset := entry.absOffset
+    in.bits.negative := entry.negative
+    in
+  }
+  val s0_bestCandidates = selectGroups(s0_rankCandidates, 4, isBetter)
+  val s0_worstCandidates = selectGroups(s0_rankCandidates, 4, isWorse)
+  val s0_victimCandidates = selectGroups(s0_rankCandidates, 4, isVictim)
 
-  val coverage = pool.map(_.coverage)
-  val confidence = pool.map(_.conf)
-  val distance = pool.map(_.offset.abs.asUInt(offsetWidth - 2, 0))
-  val negative = pool.map(_.offset(offsetWidth - 1))
-  val worstScore = pool.map(e => Cat(e.coverage, e.conf))
-  val nearFirst = pool.indices.map(i => Cat(distance(i), !negative(i)))
-  val farFirst = pool.indices.map(i => Cat(~distance(i), !negative(i)))
-  val best = select("bestSelect", validMask, coverage, confidence, largest = true)
-  val worst = select("worstSelect", validMask, worstScore, nearFirst)
-  val victim = select("victimSelect", validMask, confidence, farFirst)
-  val bestIdx = RegEnable(best.bits, rankDone)
-  val worstIdx = RegEnable(worst.bits, rankDone)
+  // S1: finish the three rankings and exclude the primary from the secondary selection.
+  val s1_valid = RegNext(s0_valid, false.B)
+  val s1_bestCandidates = RegEnable(s0_bestCandidates, s0_valid)
+  val s1_worstCandidates = RegEnable(s0_worstCandidates, s0_valid)
+  val s1_victimCandidates = RegEnable(s0_victimCandidates, s0_valid)
+  val s1_best = SelectByFn(s1_bestCandidates, s1_bestCandidates.map(_.bits), isBetter, Some("bestSelect"))
+  val s1_worst = SelectByFn(s1_worstCandidates, s1_worstCandidates.map(_.bits), isWorse, Some("worstSelect"))
+  val s1_victim = SelectByFn(s1_victimCandidates, s1_victimCandidates.map(_.bits), isVictim, Some("victimSelect"))
+  val s1_replaceIdx = Mux(validMask.andR, s1_victim.bits.idx, PriorityEncoder(~validMask))
 
-  // The primary index is registered before it selects a row of the pair matrix.
-  val secondaryMask = validMask & ~UIntToOH(bestIdx, studentPoolSize)
-  val second = select("secondSelect", secondaryMask, pairMisses(bestIdx), distance)
-  val secondIdx = RegEnable(second.bits, pairDone)
-  val hasSecond = RegEnable(second.valid, pairDone)
+  // For a fixed primary, minimizing joint misses maximizes the secondary's extra coverage.
+  val s1_misses = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(phaseCountBits.W))))
+  for (i <- pool.indices) {
+    s1_misses(i)(i) := 0.U
+    for (j <- 0 until i) {
+      s1_misses(i)(j) := pairMisses(i)(j)
+      s1_misses(j)(i) := pairMisses(i)(j)
+    }
+  }
+  val s1_secondCandidates = s1_misses(s1_best.bits.idx).zipWithIndex.map { case (misses, i) =>
+    val in = Wire(Valid(new SecondCandidate))
+    in.valid := pool(i).valid && s1_best.bits.idx =/= i.U
+    in.bits.offset := pool(i).offset
+    in.bits.misses := misses
+    in.bits.absOffset := pool(i).absOffset
+    in
+  }
+  val s1_secondPairs = selectGroups(s1_secondCandidates, 2, isBetterSecond)
 
-  // Choose the victim using confidence from the previous phase, before updating the pool.
-  val teacherOffset = RegEnable(io.teacherBestOffset.asSInt, start)
-  val teacherInPool = pool.map(e => e.valid && e.offset === teacherOffset).reduce(_ || _)
-  val replaceIdx = RegEnable(Mux(validMask.andR, victim.bits, PriorityEncoder(~validMask)), rankDone)
-
-  // Capture both offsets from the old pool before installing the Teacher's candidate.
-  val primary = pool(bestIdx)
-  val secondary = pool(secondIdx)
-  io.selectedOffset := RegEnable(primary.offset.asUInt, 1.U(offsetWidth.W), commit)
-  io.selectedValid := RegEnable(primary.valid, false.B, commit)
-  io.selectedSecondOffset := RegEnable(secondary.offset, 0.S(offsetWidth.W), commit)
-  io.selectedSecondValid := RegEnable(primary.valid && hasSecond, false.B, commit)
+  // S2: finish the secondary selection and latch both offsets before replacing any entry.
+  val s2_valid = RegNext(s1_valid, false.B)
+  val s2_bestIdx = RegEnable(s1_best.bits.idx, s1_valid)
+  val s2_worstIdx = RegEnable(s1_worst.bits.idx, s1_valid)
+  val s2_replaceIdx = RegEnable(s1_replaceIdx, s1_valid)
+  val s2_primary = pool(s2_bestIdx)
+  val s2_teacherInPool = pool.map(e => e.valid && e.offset === teacherOffset).reduce(_ || _)
+  val s2_secondPairs = RegEnable(s1_secondPairs, s1_valid)
+  val s2_second = SelectByFn(s2_secondPairs, s2_secondPairs.map(_.bits), isBetterSecond, Some("secondSelect"))
+  io.selectedOffset := RegEnable(s2_primary.offset.asUInt, 1.U(offsetWidth.W), s2_valid)
+  io.selectedValid := RegEnable(s2_primary.valid, false.B, s2_valid)
+  io.selectedSecondOffset := RegEnable(s2_second.bits.offset, 0.S(offsetWidth.W), s2_valid)
+  io.selectedSecondValid := RegEnable(s2_second.valid, false.B, s2_valid)
 
   // Confidence: 0 loser, 1 new/zero, 2 covered, 3 winner.
-  when(commit) {
+  when(s2_valid) {
+    state := sLearn
     trainCount := 0.U
     for ((entry, i) <- pool.zipWithIndex) {
       val baseConf = Mux(entry.coverage.orR, 2.U, 1.U)
-      val hasExtremeConf = entry.conf === 0.U || entry.conf === 3.U
       entry.coverage := 0.U
-      when(!teacherInPool && replaceIdx === i.U) {
+      for (misses <- pairMisses(i)) { misses := 0.U }
+      when(!s2_teacherInPool && s2_replaceIdx === i.U) {
         entry.valid := true.B
         entry.offset := teacherOffset
         entry.conf := 1.U
       }.elsewhen(entry.valid) {
-        when(bestIdx === worstIdx) {
-          entry.conf := Mux(hasExtremeConf, entry.conf, baseConf)
-        }.elsewhen(bestIdx === i.U) {
+        when(s2_bestIdx === s2_worstIdx) {
+          entry.conf := baseConf
+        }.elsewhen(s2_bestIdx === i.U) {
           entry.conf := 3.U
-        }.elsewhen(worstIdx === i.U) {
+        }.elsewhen(s2_worstIdx === i.U) {
           entry.conf := 0.U
         }.otherwise {
           entry.conf := baseConf
@@ -538,30 +558,57 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     }
   }
 
-  // XMR probes need named signals for dynamically indexed pool entries.
-  val bestCoverage = WireInit(primary.coverage)
-  val worstCoverage = WireInit(pool(worstIdx).coverage)
-  val primaryPhase = commit && primary.valid
-  val secondaryPhase = primaryPhase && hasSecond
-  val extraCoverage = trainCount - bestCoverage - pairMisses(bestIdx)(secondIdx)
-  XSPerfAccumulate("student_phases", commit)
-  XSPerfAccumulate("student_teacher_inserts", commit && !teacherInPool)
-  XSPerfAccumulate("student_teacher_already_present", commit && teacherInPool)
-  XSPerfAccumulate("student_fallback_phases", commit && !primary.valid)
-  XSPerfAccumulate("student_secondary_phases", secondaryPhase)
-  XSPerfAccumulate("student_primary_covered_samples", Mux(primaryPhase, bestCoverage, 0.U))
-  XSPerfAccumulate("student_secondary_extra_samples", Mux(secondaryPhase, extraCoverage, 0.U))
-  XSPerfHistogram("student_best_coverage", bestCoverage, primaryPhase, 0, 3072, 128)
-  XSPerfHistogram("student_worst_coverage", worstCoverage, primaryPhase, 0, 3072, 128)
-  XSPerfHistogram("student_coverage_gap", bestCoverage - worstCoverage, primaryPhase, 0, 768, 64)
-  XSPerfHistogram("student_phase_samples", trainCount, commit, 1024, 4096, 256)
-  emitOffsetDistCounters("student_best_offset", primary.offset, primaryPhase)
-  emitOffsetDistCounters("student_second_offset", secondary.offset, secondaryPhase)
-  for (off <- offsetList) {
-    val suffix = offsetSuffix(off)
-    val lanes = VecInit(pool.map(t => t.valid && t.offset === off.S(offsetWidth.W))).asUInt
-    XSPerfAccumulate(s"student_trials_$suffix", train && lanes.orR)
-    XSPerfAccumulate(s"student_hit_$suffix", train && (hitMask & lanes).orR)
+  // Phase outcomes before inserting the teacher's offset.
+  val s2_primaryValid   = s2_valid && s2_primary.valid
+  val s2_secondaryValid = s2_valid && s2_second.valid
+  XSPerfAccumulate("student_phases", s2_valid)
+  XSPerfAccumulate("student_teacher_inserts", s2_valid && !s2_teacherInPool)
+  XSPerfAccumulate("student_teacher_already_present", s2_valid && s2_teacherInPool)
+  XSPerfAccumulate("student_fallback_phases", s2_valid && !s2_primary.valid)
+  XSPerfAccumulate("student_secondary_phases", s2_secondaryValid)
+
+  // S0-S2 can skip three responses at the start of the next teacher phase.
+  val pairsPerRound  = offsetList.size / 2
+  val earliestFinish = math.min((scoreMax - 1) * pairsPerRound + 1, roundMax * pairsPerRound)
+  val phaseStart     = math.max(0, earliestFinish - 3) / 32 * 32
+  val phaseStop      = (pairsPerRound * roundMax / 64 + 1) * 64
+  XSPerfHistogram("student_phase_samples", trainCount, s2_valid, phaseStart, phaseStop, 32, left_strict = true)
+
+  // The secondary covers primary misses minus joint misses.
+  val s2_bestCoverage  = WireInit(s2_primary.coverage)
+  val s2_worstCoverage = WireInit(pool(s2_worstIdx).coverage)
+  val s2_coverageGap   = s2_bestCoverage - s2_worstCoverage
+  val s2_extraCoverage = trainCount - s2_bestCoverage - s2_second.bits.misses
+  XSPerfAccumulate("student_primary_covered_samples", Mux(s2_primaryValid, s2_bestCoverage, 0.U))
+  XSPerfAccumulate("student_secondary_extra_samples", Mux(s2_secondaryValid, s2_extraCoverage, 0.U))
+
+  XSPerfHistogram("student_best_coverage", s2_bestCoverage, s2_primaryValid, 0, phaseStop, 64)
+  XSPerfHistogram("student_worst_coverage", s2_worstCoverage, s2_primaryValid, 0, phaseStop, 64)
+  XSPerfHistogram("student_coverage_gap", s2_coverageGap, s2_primaryValid, 0, phaseStop, 64)
+  // Extra hits cannot exceed either primary hits or primary misses.
+  XSPerfHistogram("student_extra_coverage", s2_extraCoverage, s2_secondaryValid, 0, phaseStop / 2, 32)
+
+  // Restrict fine bins to low counts so larger values do not fold into the last bin.
+  XSPerfHistogram("student_worst_coverage_low", s2_worstCoverage, s2_primaryValid && s2_worstCoverage < 16.U, 0, 16, 1)
+  XSPerfHistogram("student_coverage_gap_low", s2_coverageGap, s2_primaryValid && s2_coverageGap < 64.U, 0, 64, 4)
+  XSPerfHistogram(
+    "student_extra_coverage_low",
+    s2_extraCoverage,
+    s2_secondaryValid && s2_extraCoverage < 64.U,
+    0,
+    64,
+    4
+  )
+
+  emitOffsetDistCounters("student_best_offset", s2_primary.offset, s2_primaryValid)
+  emitOffsetDistCounters("student_second_offset", s2_second.bits.offset, s2_secondaryValid)
+
+  // Count trials and hits on each training response.
+  for (offset <- offsetList) {
+    val suffix = offsetSuffix(offset)
+    val offsetMask = VecInit(pool.map(_.offset === offset.S(offsetWidth.W))).asUInt
+    XSPerfAccumulate(s"student_trials_$suffix", train && (validMask & offsetMask).orR)
+    XSPerfAccumulate(s"student_hit_$suffix", train && (hitMask & offsetMask).orR)
   }
 }
 
@@ -606,7 +653,7 @@ class PrefetchReqBuffer(implicit p: Parameters) extends BOPModule {
   val s0_req = VecInit(io.in.map(_.bits))
   val s0_valid = VecInit(io.in.map(_.valid)).asUInt
   val s1_valid = RegNext(s0_valid, false.B)
-  val s1_req = RegNext(s0_req)
+  val s1_req = VecInit(s0_req.indices.map(i => RegEnable(s0_req(i), s0_valid(i))))
 
   val s0_prevMatch = VecInit(s0_req.map { req =>
     s1_req.indices.map(i => s1_valid(i) && s1_req(i).vaddrNoOffset === req.vaddrNoOffset).reduce(_ || _)
@@ -807,15 +854,13 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   history.io.queryReq.valid := s0_fire
   history.io.queryReq.bits.addrNoOff := s0_oldFullAddrNoOff
   history.io.queryReq.bits.ptr := teacher.io.ptr
-  history.io.queryReq.bits.studentEpoch := student.io.epoch
   history.io.queryReq.bits.offsetValidMask := Cat(student.io.valids, Fill(teacherLanes, true.B))
   history.io.queryReq.bits.offsets := VecInit(teacher.io.offsets.toSeq ++ student.io.offsets.toSeq)
   teacher.io.trainFire := s0_fire
   teacher.io.queryResp.valid := queryResp.valid
   teacher.io.queryResp.bits.ptr := queryResp.bits.ptr
   teacher.io.queryResp.bits.hits := queryResp.bits.hits(teacherLanes - 1, 0)
-  // A query made against the old pool can return after the new pool starts learning.
-  student.io.queryResp.valid := queryResp.valid && queryResp.bits.studentEpoch === student.io.epoch
+  student.io.queryResp.valid := queryResp.valid
   student.io.queryResp.bits := queryResp.bits.hits(queryResp.bits.hits.getWidth - 1, teacherLanes)
   student.io.teacherPhaseEnd := teacher.io.phaseEndPulse
   student.io.teacherBestOffset := teacher.io.selectedOffset
@@ -838,8 +883,9 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val enabled = io.enable && constEnable
   val feedbackAllowsIssue = io.fdbkDegree.orR
   val s0_issue = s0_fire && enabled && feedbackAllowsIssue
-  val s1_issue = RegNext(VecInit(s0_issue, s0_issue && hasSecondary), VecInit(false.B, false.B))
-  val s1_requests = RegEnable(s0_requests, s0_fire)
+  val s0_issueMask = VecInit(s0_issue, s0_issue && hasSecondary)
+  val s1_issue = RegNext(s0_issueMask, VecInit(false.B, false.B))
+  val s1_requests = VecInit(s0_requests.indices.map(i => RegEnable(s0_requests(i), s0_issueMask(i))))
   for ((port, lane) <- reqBuffer.io.in.zipWithIndex) {
     port.valid := s1_issue(lane)
     port.bits := s1_requests(lane)
