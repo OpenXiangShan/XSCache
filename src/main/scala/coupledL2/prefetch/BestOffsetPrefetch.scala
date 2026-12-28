@@ -43,7 +43,7 @@ import org.chipsalliance.cde.config.Parameters
 import chisel3._
 import chisel3.util._
 import xscache.coupledL2.{L2TlbReq, L2ToL1TlbIO, Pbmt, TlbCmd}
-import xscache.coupledL2.utils.PseudoLRU
+import xscache.coupledL2.utils.DRRIP
 
 case class BOPParameters(
   scoreBits:    Int = 5,
@@ -155,24 +155,6 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
     val block = Vec(lanes, UInt(log2Ceil(blocksPerPage).W))
   }
 
-  class HistoryReplacer {
-    val plru = new PseudoLRU(waysPerSet)
-    val trees = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(plru.nBits.W))))
-    val replacementCount = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(4.W))))
-
-    def victim(set: UInt): UInt = plru.get_replace_way(trees(set))
-
-    def access(set: UInt, way: UInt, replace: Bool): Unit = {
-      val tree = trees(set)
-      val count = replacementCount(set)
-      val updated = plru.get_next_state(tree, way)
-      // PLRU16 keeps the root for the first 15 of every 16 full-set replacements.
-      val keepRoot = replace && !count.andR
-      trees(set) := Mux(keepRoot, Cat(tree.head(1), updated.tail(1)), updated)
-      when(replace) { replacementCount(set) := count + 1.U }
-    }
-  }
-
   val tables = Seq.tabulate(bankCount) { b =>
     Module(
       new SRAMTemplate(
@@ -186,9 +168,12 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
       )
     ).suggestName(s"historyBanks_${b}_bits")
   }
-  val replacers = Seq.fill(bankCount)(new HistoryReplacer)
   val tags = Reg(Vec(bankCount, Vec(setsPerBank, Vec(waysPerSet, UInt(historyTagBits.W)))))
   val valids = RegInit(0.U.asTypeOf(Vec(bankCount, Vec(setsPerBank, UInt(waysPerSet.W)))))
+  val policy = new DRRIP(waysPerSet)
+  val rrpv = RegInit(0.U.asTypeOf(Vec(bankCount, Vec(setsPerBank, Vec(waysPerSet, UInt(2.W))))))
+  val psel = RegInit(15.U(5.W))
+  val brripLfsr = RegInit(1.U(8.W))
 
   // S0: all offsets target pages in [page - 4, page + 3], one page per bank.
   val s0_valid = io.queryReq.valid
@@ -217,7 +202,9 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   // Reads take priority. Hold a conflicting write until its bank is free.
   val s1_writeValid = RegInit(false.B)
   val s1_writeAddr = RegEnable(io.writeReq.bits, io.writeReq.fire)
-  val s1_writeBanks = Mux(s1_writeValid, UIntToOH(s1_writeAddr(8, 6)) & ~s1_readBanks, 0.U)
+  val s1_writeSet = s1_writeAddr(11, 9)
+  val s1_writeBank = s1_writeAddr(8, 6)
+  val s1_writeBanks = Mux(s1_writeValid, UIntToOH(s1_writeBank) & ~s1_readBanks, 0.U)
   val s1_writeFire = s1_writeBanks.orR
   io.writeReq.ready := !s1_writeValid || s1_writeFire
   when(io.writeReq.ready) { s1_writeValid := io.writeReq.valid }
@@ -249,26 +236,44 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   val s2_tagHits = VecInit(s2_hitWayOH.map(_.orR)).asUInt
   val s2_full = VecInit(s2_valids.map(_.andR)).asUInt
   val s2_readHits = s2_readBanks & s2_tagHits
+  val s2_writeHits = s2_writeBanks & s2_tagHits
   val s2_allocate = s2_writeBanks & ~s2_tagHits
   val s2_replace = s2_allocate & s2_full
   val s2_writeBit = UIntToOH(s2_writeBlock)
   val s2_writeMask = Mux(s2_allocate.orR, Fill(blocksPerPage, true.B), s2_writeBit)
 
-  // On a write miss, fill an invalid way before evicting a PLRU victim.
+  // The two diagonals are leaders. Every leader allocation votes for the other policy, including cold fills.
+  val s2_srripLeader = RegEnable(s1_writeSet === s1_writeBank, s1_writeFire)
+  val s2_brripLeader = RegEnable(s1_writeSet === ~s1_writeBank, s1_writeFire)
+  val s2_useBrrip = s2_brripLeader || (!s2_srripLeader && psel(4))
+  val nextLfsr = (brripLfsr >> 1) ^ Mux(brripLfsr(0), "hb8".U, 0.U)
+  val s2_insertRrpv = Mux(s2_useBrrip && nextLfsr(1, 0) =/= 1.U, 3.U, 2.U)
+  when(s2_allocate.orR) {
+    when(s2_srripLeader && !psel.andR) { psel := psel + 1.U }
+    when(s2_brripLeader && psel.orR) { psel := psel - 1.U }
+    when(s2_useBrrip) { brripLfsr := nextLfsr }
+  }
+
+  // On a full-set miss, choose the first maximum RRPV and age all ways before insertion.
   val s2_rows = Wire(Vec(bankCount, UInt(log2Ceil(setsPerBank * waysPerSet).W)))
   for (bank <- tables.indices) {
     val set = s2_sets(bank)
-    val victim = replacers(bank).victim(set)
-    val allocWay = Mux(s2_full(bank), victim, PriorityEncoder(~s2_valids(bank)))
+    val current = rrpv(bank)(set)
+    val victimOH = policy.get_replace_OH(current.asUInt)
+    val allocWay = Mux(s2_full(bank), OHToUInt(victimOH), PriorityEncoder(~s2_valids(bank)))
     val way = Mux(s2_tagHits(bank), OHToUInt(s2_hitWayOH(bank)), allocWay)
     s2_rows(bank) := Cat(set, way)
 
     when(s2_allocate(bank)) {
       tags(bank)(set)(allocWay) := s2_tags(bank)
       valids(bank)(set) := s2_valids(bank) | UIntToOH(allocWay, waysPerSet)
-    }
-    when(s2_writeBanks(bank) || s2_readHits(bank)) {
-      replacers(bank).access(set, way, s2_replace(bank))
+      when(s2_full(bank)) {
+        val increment = 3.U - Mux1H(victimOH, current)
+        for (i <- current.indices) { current(i) := current(i) + increment }
+      }
+      current(allocWay) := s2_insertRrpv
+    }.elsewhen(s2_readHits(bank) || s2_writeHits(bank)) {
+      current(way) := 0.U
     }
   }
 
