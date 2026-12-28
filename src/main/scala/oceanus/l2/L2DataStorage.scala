@@ -39,13 +39,13 @@ object L2DataStorage {
     val DATA     = UInt(512.W)
   }
 
-  class PathDataStorageToTSHRUOPs(implicit p: Parameters) extends Bundle {
+  class PathDataStorageToTSHRUOPs extends Bundle {
     val DSBufAheadRdArbComp = Bool()
     val DSBufAheadRdResp    = Bool()
     val DSBufRdArbComp      = Bool()
     val DSBufRdResp         = Bool()
     val DSBufWbArbComp      = Bool()
-    val DSBufWbLaunch       = Option.when(p(L2ParamsKey).enableHOHA)(Bool())  // registered grant, valid on WB data capture
+    val DSBufWbLaunch       = Bool()  // registered grant, valid on WB data capture
     val DSBufWbComp         = Bool()
   }
 
@@ -584,12 +584,13 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     t.TSHRID            := i.U
     // ArbComp: cycle N
     t.DSBufWbArbComp      := grantWb      && winWbOH(i)
-    t.DSBufWbLaunch.foreach { launch =>
-      launch := wbPending && winWbOH_r(i)
-      assert(launch === RegNext(t.DSBufWbArbComp, false.B))
-    }
     t.DSBufRdArbComp      := grantRd      && winRdOH(i)
     t.DSBufAheadRdArbComp := grantAheadRd && winAheadRdOH(i)
+
+    // Cycle N+1: select the granted TSHR's write data for capture.
+    t.DSBufWbLaunch := wbPending && winWbOH_r(i)
+    assert(t.DSBufWbLaunch === RegNext(t.DSBufWbArbComp, false.B))
+
     t.DSBufWbComp       := false.B
     t.DSBufRdResp       := false.B
     t.DSBufAheadRdResp  := false.B

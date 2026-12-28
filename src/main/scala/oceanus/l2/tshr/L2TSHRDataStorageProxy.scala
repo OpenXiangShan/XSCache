@@ -106,8 +106,8 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val wb_locked = Input(Bool())
     val wb_cancel = Input(Bool())
     val wb_aux = Input(Bool())
-    val wb_accept = Option.when(!paramL2.enableHOHA)(Output(Bool()))
-    val wb_accepted_q = Option.when(paramL2.enableHOHA)(Output(Bool()))
+    // The preceding cycle's writeback request was granted, in either mode.
+    val wb_accepted_q = Output(Bool())
     val wb_done = Output(Bool())
 
     val RXDAT_fire = Input(Bool()) // Non-discarded upstream RXDAT or downstream RXDAT
@@ -590,21 +590,21 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     state_dsWrite_next
   }
 
+  // Match the registered winner to the request and owner from the grant cycle.
+  val write_launched = io.fromDS.DSBufWbLaunch && RegNext(fromDS_en, false.B)
+  io.wb_accepted_q := write_launched && RegNext(io.toDS.DSBufWb, false.B)
+  assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
+  assert(io.wb_accepted_q === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
+
   if (paramL2.enableHOHA) {
     // Predict both outcomes from the same current state. The registered
     // WB winner selects the visible state, with no extra cycle for a grant,
     // cancellation, new dirty beat, or completion of an older write.
     val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
     val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
-    val write_launched = io.fromDS.DSBufWbLaunch.get && RegNext(fromDS_en, false.B)
     state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
-    io.wb_accepted_q.get := write_launched && RegNext(io.toDS.DSBufWb, false.B)
-
-    assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
-    assert(io.wb_accepted_q.get === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
   } else {
     state_dsWrite := RegNext(writeNext(fromDS_DSBufWbArbComp), DSWriteFSM.init)
-    io.wb_accept.get := io.toDS.DSBufWb && fromDS_DSBufWbArbComp
   }
   io.wb_done := state_dsWrite.Done
 

@@ -339,20 +339,17 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   val tshr_buffer_wen_RXDAT_0 = tshr_buffer_wen_UpRXDAT_0 || tshr_buffer_wen_DnRXDAT_0
   val tshr_buffer_wen_RXDAT_2 = tshr_buffer_wen_UpRXDAT_2 || tshr_buffer_wen_DnRXDAT_2
 
-  val tshr_buffer_commit = Wire(Bool())
+  val tshr_buffer_commit_q = Wire(Bool())
   val tshr_buffer_drop = WireInit(false.B)
 
   val tshr_buffer_halfWritten_0_q = RegInit(false.B)
   val tshr_buffer_halfWritten_2_q = RegInit(false.B)
 
+  // A registered grant clears the visible flag even if the last beat arrived
+  // in the grant cycle. Feed back the cleared value so it stays clear on idle.
   val tshr_buffer_fullModified_raw = RegInit(false.B)
-  val tshr_buffer_fullModified_q = if (paramL2.enableHOHA) {
-    // HOHA resolves the preceding commit at the registered WB launch.
-    // Carry the resolved value forward unless a new beat or drop overrides it.
-    val modified = tshr_buffer_fullModified_raw && !tshr_buffer_commit
-    tshr_buffer_fullModified_raw := modified
-    modified
-  } else tshr_buffer_fullModified_raw
+  val tshr_buffer_fullModified_q = tshr_buffer_fullModified_raw && !tshr_buffer_commit_q
+  tshr_buffer_fullModified_raw := tshr_buffer_fullModified_q
   val tshr_buffer_halfModified = tshr_buffer_halfWritten_0_q || tshr_buffer_halfWritten_2_q
   val tshr_buffer_modified = tshr_buffer_fullModified_q || tshr_buffer_halfModified
 
@@ -418,10 +415,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     }
   }
 
-  // The original arbiter clears the buffer on the grant itself. Both
-  // paths give the commit priority over a beat received in the grant cycle.
-  val clearModified = if (paramL2.enableHOHA) tshr_buffer_drop else tshr_buffer_commit || tshr_buffer_drop
-  when (clearModified) {
+  when (tshr_buffer_drop) {
     tshr_buffer_fullModified_raw := false.B
   }
 
@@ -1004,7 +998,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   vPipeREQ.io.ds_rd_done := (if (paramL2.hitFastPathDsRespFlow) proxyDS.io.rd_done_flow
                              else                               proxyDS.io.rd_done)
 
-  tshr_buffer_commit := (if (paramL2.enableHOHA) proxyDS.io.wb_accepted_q.get else proxyDS.io.wb_accept.get)
+  tshr_buffer_commit_q := proxyDS.io.wb_accepted_q
   tshr_wb_done_ds := proxyDS.io.wb_done
 
   proxyDS.io.RXDAT_fire := (io.UpRXDAT.fire && !drop_clean_snp_data) || io.DnRXDAT.fire
