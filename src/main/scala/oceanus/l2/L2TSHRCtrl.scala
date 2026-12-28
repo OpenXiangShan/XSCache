@@ -388,6 +388,66 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
   tshrAlloc.io.pfSrcID.foreach(_ := io.consts.pfSrcID)
 
+  // Read-only shadow metadata. The existing queue and allocator retain all
+  // control of REQ, its training context and both handshake boundaries.
+  withReset(controlReset) {
+    val arrival = upRxReqInput
+    val head = upRxReqEntry
+    val inDemand = arrival.bits.req.SrcID =/= io.consts.pfSrcID
+    val headDemand = head.bits.SrcID =/= io.consts.pfSrcID
+    val stalled = head.valid && !head.ready
+    val ingressDemand = arrival.valid && inDemand
+    val (tailDemand, waitCycles) = if (paramL2.upRxReqInputMode == "direct") {
+      (false.B, 0.U(32.W))
+    } else {
+      val now = RegInit(0.U(32.W))
+      now := now + 1.U
+      val headTime = RegInit(0.U(32.W))
+      val tailTime = RegInit(0.U(32.W))
+      val tailIsDemand = RegInit(false.B)
+      // Only the two-entry skid has a tail. A full skid cannot refill
+      // on a pop. A one-entry pop/refill installs the new head directly.
+      val fullSkid = (paramL2.upRxReqInputMode == "skid").B && !arrival.ready
+      when (head.fire && fullSkid) {
+        headTime := tailTime
+      }.elsewhen (arrival.fire) {
+        when (head.valid && !head.ready) {
+          tailTime := now
+          tailIsDemand := inDemand
+        }.otherwise {
+          headTime := now
+        }
+      }
+      (fullSkid && tailIsDemand, now - headTime)
+    }
+    // In direct mode the input is the head itself, never a following REQ.
+    val behind = (paramL2.upRxReqInputMode != "direct").B && (tailDemand || ingressDemand)
+    val pfBlocksDemand = stalled && !headDemand && behind
+    val demandBlocksDemand = stalled && headDemand && behind
+    XSPerfAccumulate("rxq_pf_blocks_demand", pfBlocksDemand)
+    XSPerfAccumulate("rxq_demand_blocks_demand", demandBlocksDemand)
+    XSPerfAccumulate("rxq_pf_stalled", stalled && !headDemand)
+    XSPerfAccumulate("rxq_demand_stalled", stalled && headDemand)
+    val reason = tshrAlloc.reqStall
+    Seq("quota" -> reason.quota, "lost_arb" -> reason.lostArb, "no_slot" -> reason.noSlot,
+        "req_busy" -> reason.busy, "reserved" -> reason.reserved).foreach { case (name, cause) =>
+      XSPerfAccumulate(s"rxq_stall_$name", cause)
+      XSPerfAccumulate(s"rxq_pf_blocks_demand_$name", cause && pfBlocksDemand)
+      XSPerfAccumulate(s"rxq_demand_blocks_demand_$name", cause && demandBlocksDemand)
+    }
+
+    // Sample at allocator fire. Keep timestamps live across perf clean.
+    val sample = head.fire && headDemand
+    XSPerfAccumulate("rxq_demand_in", arrival.fire && inDemand)
+    XSPerfAccumulate("rxq_demand_out", sample)
+    XSPerfAccumulate("rxq_demand_wait_sum", Mux(sample, waitCycles, 0.U))
+    val edges = Seq(0, 1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 256, 512, 1000)
+    edges.zip(edges.tail).foreach { case (lo, hi) =>
+      XSPerfAccumulate(s"rxq_wait_${lo}_${hi}", sample && waitCycles >= lo.U && waitCycles < hi.U)
+    }
+    XSPerfAccumulate("rxq_wait_ge_1000", sample && waitCycles >= 1000.U)
+  }
+
   tshrs.foreach { case t =>
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc
     tshrAlloc.io.fromTSHR(t.tshrId).valid := t.io.valid
