@@ -148,7 +148,30 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
     val queryResp = Valid(new BopQueryResp(lanes))
   })
 
-  def bankMap[T <: Data](f: Int => T): Vec[T] = VecInit((0 until bankCount).map(f))
+  class Query extends Bundle {
+    val ptr = UInt(scoreTableIdxBits.W)
+    val offsetValidMask = UInt(lanes.W)
+    val bank = Vec(lanes, UInt(log2Ceil(bankCount).W))
+    val block = Vec(lanes, UInt(log2Ceil(blocksPerPage).W))
+  }
+
+  class HistoryReplacer {
+    val plru = new PseudoLRU(waysPerSet)
+    val trees = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(plru.nBits.W))))
+    val replacementCount = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(4.W))))
+
+    def victim(set: UInt): UInt = plru.get_replace_way(trees(set))
+
+    def access(set: UInt, way: UInt, replace: Bool): Unit = {
+      val tree = trees(set)
+      val count = replacementCount(set)
+      val updated = plru.get_next_state(tree, way)
+      // PLRU16 keeps the root for the first 15 of every 16 full-set replacements.
+      val keepRoot = replace && !count.andR
+      trees(set) := Mux(keepRoot, Cat(tree.head(1), updated.tail(1)), updated)
+      when(replace) { replacementCount(set) := count + 1.U }
+    }
+  }
 
   val tables = Seq.tabulate(bankCount) { b =>
     Module(
@@ -163,42 +186,35 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
       )
     ).suggestName(s"historyBanks_${b}_bits")
   }
-  val plru = new PseudoLRU(waysPerSet)
+  val replacers = Seq.fill(bankCount)(new HistoryReplacer)
   val tags = Reg(Vec(bankCount, Vec(setsPerBank, Vec(waysPerSet, UInt(historyTagBits.W)))))
   val valids = RegInit(0.U.asTypeOf(Vec(bankCount, Vec(setsPerBank, UInt(waysPerSet.W)))))
-  val trees = RegInit(0.U.asTypeOf(Vec(bankCount, Vec(setsPerBank, UInt(plru.nBits.W)))))
-  val replacementCount = RegInit(0.U.asTypeOf(Vec(bankCount, Vec(setsPerBank, UInt(4.W)))))
 
-  // S0: X - offset spans exactly pages [page(X)-4, page(X)+3]. A lane needs only
-  // the low nine bits to identify its bank and block. Compute the page bounds just once.
-  val s0_line = io.queryReq.bits.addrNoOff
-  val s0_page = s0_line >> 6
-  val s0_pos = VecInit(io.queryReq.bits.offsets.map(d => s0_line(8, 0) - d.asUInt(8, 0)))
+  // S0: all offsets target pages in [page - 4, page + 3], one page per bank.
+  val s0_valid = io.queryReq.valid
+  val s0_addrNoOff = io.queryReq.bits.addrNoOff
+  val s0_page = s0_addrNoOff >> 6
+  val s0_query = Wire(new Query)
+  s0_query.ptr := io.queryReq.bits.ptr
+  s0_query.offsetValidMask := io.queryReq.bits.offsetValidMask
+  for ((offset, i) <- io.queryReq.bits.offsets.zipWithIndex) {
+    val addr = s0_addrNoOff(8, 0) - offset.asUInt(8, 0)
+    s0_query.bank(i) := addr(8, 6)
+    s0_query.block(i) := addr(5, 0)
+  }
 
-  // Carry-select at the page midpoint: no full-width VA increment/decrement before S1.
-  val split = s0_page.getWidth / 2
-  val s0_low = s0_page(split - 1, 0)
-  val s0_high = s0_page >> split
+  // S1: banks below the first bank wrap into the next group of eight pages.
+  val s1_valid = RegNext(s0_valid, false.B)
+  val s1_query = RegEnable(s0_query, s0_valid)
+  val s1_firstPage = RegEnable(s0_page - 4.U, s0_valid)
+  val s1_lastPage = RegEnable(s0_page + 3.U, s0_valid)
+  val s1_firstKey = pageKey(s1_firstPage)
+  val s1_lastKey = pageKey(s1_lastPage)
+  val s1_readBanks = VecInit(s1_query.bank.zipWithIndex.map { case (bank, i) =>
+    Mux(s1_valid && s1_query.offsetValidMask(i), UIntToOH(bank), 0.U)
+  }).reduceTree(_ | _)
 
-  // S1: each bank occurs once in this circular window. Banks below firstBank wrapped
-  // into the last group. Compare hashed tags only after selecting the correct group.
-  val s1_read = RegNext(io.queryReq.valid, false.B)
-  val s1_firstLow = RegEnable(s0_low -& 4.U, io.queryReq.valid)
-  val s1_lastLow = RegEnable(s0_low +& 3.U, io.queryReq.valid)
-  val s1_high = RegEnable(s0_high, io.queryReq.valid)
-  val s1_prevHigh = RegEnable(s0_high - 1.U, io.queryReq.valid)
-  val s1_nextHigh = RegEnable(s0_high + 1.U, io.queryReq.valid)
-  val s1_first = Cat(Mux(s1_firstLow(split), s1_prevHigh, s1_high), s1_firstLow(split - 1, 0))
-  val s1_last = Cat(Mux(s1_lastLow(split), s1_nextHigh, s1_high), s1_lastLow(split - 1, 0))
-  val s1_pos = RegEnable(s0_pos, io.queryReq.valid)
-  val s1_ptr = RegEnable(io.queryReq.bits.ptr, io.queryReq.valid)
-  val s1_lanes = RegEnable(io.queryReq.bits.offsetValidMask, io.queryReq.valid)
-  val s1_readBanks = bankMap { b =>
-    s1_read && s1_pos.indices.map(i => s1_lanes(i) && s1_pos(i)(8, 6) === b.U).reduce(_ || _)
-  }.asUInt
-
-  // A read reserves only its own bank. Hold a conflicting write in S1; when it
-  // advances to S2, the same register can accept the next DelayQueue entry.
+  // Reads take priority. Hold a conflicting write until its bank is free.
   val s1_writeValid = RegInit(false.B)
   val s1_writeAddr = RegEnable(io.writeReq.bits, io.writeReq.fire)
   val s1_writeBanks = Mux(s1_writeValid, UIntToOH(s1_writeAddr(8, 6)) & ~s1_readBanks, 0.U)
@@ -206,108 +222,92 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   io.writeReq.ready := !s1_writeValid || s1_writeFire
   when(io.writeReq.ready) { s1_writeValid := io.writeReq.valid }
 
-  val s1_firstKey = pageKey(s1_first)
-  val s1_lastKey = pageKey(s1_last)
-  val s1_writeKey = s1_writeAddr >> 9
-  val s1_usedBanks = s1_readBanks | s1_writeBanks
-  val s1_keys = bankMap { b =>
-    val readKey = Mux(b.U < s1_first(2, 0), s1_lastKey, s1_firstKey)
-    Mux(s1_readBanks(b), readKey, s1_writeKey)
-  }
+  val s1_keys = VecInit(tables.indices.map { bank =>
+    val readKey = Mux(bank.U < s1_firstPage(2, 0), s1_lastKey, s1_firstKey)
+    Mux(s1_readBanks(bank), readKey, s1_writeAddr >> 9)
+  })
 
-  // S2: compare the folded tags in parallel. Only a matching bank reads its SRAM.
-  val s2_read = RegNext(s1_read, false.B)
-  val s2_pos = RegEnable(s1_pos, s1_read)
-  val s2_ptr = RegEnable(s1_ptr, s1_read)
-  val s2_lanes = RegEnable(s1_lanes, s1_read)
+  // S2: compare tags and select one SRAM row per bank.
+  val s2_valid = RegNext(s1_valid, false.B)
+  val s2_query = RegEnable(s1_query, s1_valid)
   val s2_readBanks = RegNext(s1_readBanks, 0.U)
   val s2_writeBanks = RegNext(s1_writeBanks, 0.U)
-  val s2_writeBit = RegEnable(UIntToOH(s1_writeAddr(5, 0)), s1_writeFire)
-  val s2_keys = bankMap(b => RegEnable(s1_keys(b), s1_usedBanks(b)))
-  val s2_sets = VecInit(s2_keys.map(_(2, 0)))
-  val s2_tags = VecInit(s2_keys.map(_ >> 3))
-  val s2_valids = bankMap(b => valids(b)(s2_sets(b)))
-  val s2_hitOH = bankMap { b =>
-    VecInit(tags(b)(s2_sets(b)).map(_ === s2_tags(b))).asUInt & s2_valids(b)
+  val s2_writeBlock = RegEnable(s1_writeAddr(5, 0), s1_writeFire)
+  val s2_keys = VecInit(tables.indices.map { bank =>
+    RegEnable(s1_keys(bank), s1_readBanks(bank) || s1_writeBanks(bank))
+  })
+
+  // Look up all ways of the selected set in each bank.
+  val s2_sets = s2_keys.map(_(2, 0))
+  val s2_tags = s2_keys.map(_ >> 3)
+  val s2_valids = tables.indices.map(bank => valids(bank)(s2_sets(bank)))
+  val s2_hitWayOH = tables.indices.map { bank =>
+    val tagMatch = VecInit(tags(bank)(s2_sets(bank)).map(_ === s2_tags(bank))).asUInt
+    tagMatch & s2_valids(bank)
   }
-  val s2_hits = VecInit(s2_hitOH.map(_.orR)).asUInt
+
+  val s2_tagHits = VecInit(s2_hitWayOH.map(_.orR)).asUInt
   val s2_full = VecInit(s2_valids.map(_.andR)).asUInt
-  val s2_sramReads = s2_readBanks & s2_hits
-  val s2_allocate = s2_writeBanks & ~s2_hits
+  val s2_readHits = s2_readBanks & s2_tagHits
+  val s2_allocate = s2_writeBanks & ~s2_tagHits
   val s2_replace = s2_allocate & s2_full
-  val s2_access = s2_sramReads | s2_writeBanks
+  val s2_writeBit = UIntToOH(s2_writeBlock)
+  val s2_writeMask = Mux(s2_allocate.orR, Fill(blocksPerPage, true.B), s2_writeBit)
 
-  // PLRU16 rotates the victim half on every 16th full-set replacement.
-  val s2_counts = bankMap(b => replacementCount(b)(s2_sets(b)))
-  val s2_keepRoot = s2_replace & ~VecInit(s2_counts.map(_.andR)).asUInt
-  val s3_keepRoot = RegNext(s2_keepRoot, 0.U)
-  val s3_writeBanks = RegNext(s2_writeBanks, 0.U)
-  val s3_sets = bankMap(b => RegEnable(s2_sets(b), s2_access(b)))
-  val s3_ways = Reg(Vec(bankCount, UInt(log2Ceil(waysPerSet).W)))
-  val s3_nextTrees = bankMap { b =>
-    val oldTree = trees(b)(s3_sets(b))
-    val nextTree = plru.get_next_state(oldTree, s3_ways(b))
-    Mux(s3_keepRoot(b), Cat(oldTree.head(1), nextTree.tail(1)), nextTree)
-  }
+  // On a write miss, fill an invalid way before evicting a PLRU victim.
+  val s2_rows = Wire(Vec(bankCount, UInt(log2Ceil(setsPerBank * waysPerSet).W)))
+  for (bank <- tables.indices) {
+    val set = s2_sets(bank)
+    val victim = replacers(bank).victim(set)
+    val allocWay = Mux(s2_full(bank), victim, PriorityEncoder(~s2_valids(bank)))
+    val way = Mux(s2_tagHits(bank), OHToUInt(s2_hitWayOH(bank)), allocWay)
+    s2_rows(bank) := Cat(set, way)
 
-  // Only writes forward to S2. A read hit takes effect after its PLRU update is registered.
-  val s2_fillWays = bankMap { b =>
-    val forwardWrite = s3_writeBanks(b) && s3_sets(b) === s2_sets(b)
-    val victim = plru.get_replace_way(trees(b)(s2_sets(b)))
-    val replaceWay = Mux(forwardWrite, plru.get_replace_way(s3_nextTrees(b)), victim)
-    Mux(s2_full(b), replaceWay, PriorityEncoder(~s2_valids(b)))
-  }
-  val s2_ways = bankMap(b => Mux(s2_hits(b), OHToUInt(s2_hitOH(b)), s2_fillWays(b)))
-
-  when(s2_writeBanks.orR) { assert(PopCount(s2_writeBit) === 1.U) }
-  for (b <- tables.indices) {
-    val set = s2_sets(b)
-    when(s2_readBanks(b) || s2_writeBanks(b)) { assert(PopCount(s2_hitOH(b)) <= 1.U) }
-    when(s2_access(b)) { s3_ways(b) := s2_ways(b) }
-    when(s2_allocate(b)) {
-      tags(b)(set)(s2_fillWays(b)) := s2_tags(b)
-      valids(b)(set) := s2_valids(b) | UIntToOH(s2_fillWays(b), waysPerSet)
+    when(s2_allocate(bank)) {
+      tags(bank)(set)(allocWay) := s2_tags(bank)
+      valids(bank)(set) := s2_valids(bank) | UIntToOH(allocWay, waysPerSet)
     }
-    when(s2_replace(b)) { replacementCount(b)(set) := s2_counts(b) + 1.U }
+    when(s2_writeBanks(bank) || s2_readHits(bank)) {
+      replacers(bank).access(set, way, s2_replace(bank))
+    }
   }
 
-  // Set a single bit on a hit and overwrite all bits on allocation.
-  for ((table, b) <- tables.zipWithIndex) {
-    val row = Cat(s2_sets(b), s2_ways(b))
-    val writeMask = Mux(s2_hits(b), s2_writeBit, Fill(blocksPerPage, true.B))
-    table.io.r(s2_sramReads(b), row)
-    table.io.w(s2_writeBanks(b), s2_writeBit, row, 1.U(1.W), writeMask)
+  // S3: drive all SRAM inputs from registers. Only one bank writes per cycle.
+  val s3_valid = RegNext(s2_valid, false.B)
+  val s3_query = RegEnable(s2_query, s2_valid)
+  val s3_readBanks = RegNext(s2_readHits, 0.U)
+  val s3_writeBanks = RegNext(s2_writeBanks, 0.U)
+  val s3_rows = RegNext(s2_rows)
+  val s3_writeData = RegEnable(s2_writeBit, s2_writeBanks.orR)
+  val s3_writeMask = RegEnable(s2_writeMask, s2_writeBanks.orR)
+  for ((table, bank) <- tables.zipWithIndex) {
+    table.io.r(s3_readBanks(bank), s3_rows(bank))
+    table.io.w(s3_writeBanks(bank), s3_writeData, s3_rows(bank), 1.U(1.W), s3_writeMask)
   }
 
-  // Combine the requested bits of all lanes sharing a bank.
-  val s2_bits = s2_pos.map(pos => UIntToOH(pos(5, 0)))
-  val s2_masks = bankMap { b =>
-    VecInit(s2_pos.indices.map { i =>
-      Mux(s2_lanes(i) && s2_pos(i)(8, 6) === b.U, s2_bits(i), 0.U)
-    }).reduceTree(_ | _)
-  }
+  // S4: collect the raw SRAM outputs.
+  val s4_valid = RegNext(s3_valid, false.B)
+  val s4_query = RegEnable(s3_query, s3_valid)
+  val s4_readBanks = RegNext(s3_readBanks, 0.U)
+  val s4_data = VecInit(tables.map(_.io.r.resp.data.head))
 
-  // S3: promote every write and only reads that hit a requested bit.
-  val s3_readBanks = RegNext(s2_sramReads, 0.U)
-  val s3_masks = bankMap(b => RegEnable(s2_masks(b), s2_sramReads(b)))
-  val s3_data = VecInit(tables.map(_.io.r.resp.data.head))
-  val s3_bitHits = bankMap(b => (s3_data(b) & s3_masks(b)).orR).asUInt
-  val s3_touch = s3_writeBanks | (s3_readBanks & s3_bitHits)
-  for (b <- tables.indices) {
-    when(s3_touch(b)) { trees(b)(s3_sets(b)) := s3_nextTrees(b) }
-  }
+  // S5: select blocks from the registered words.
+  val s5_valid = RegNext(s4_valid, false.B)
+  val s5_query = RegEnable(s4_query, s4_valid)
+  val s5_readBanks = RegNext(s4_readBanks, 0.U)
+  val s5_words = VecInit(tables.indices.map { bank =>
+    val s5_data = RegEnable(s4_data(bank), s4_readBanks(bank))
+    Mux(s5_readBanks(bank), s5_data, 0.U)
+  })
+  val s5_hits = VecInit(s5_query.bank.indices.map { i =>
+    s5_words(s5_query.bank(i))(s5_query.block(i))
+  }).asUInt & s5_query.offsetValidMask
 
-  val s3_words = bankMap(b => Mux(s3_readBanks(b), s3_data(b), 0.U))
-  val s3_read = RegNext(s2_read, false.B)
-  val s3_pos = RegEnable(s2_pos, s2_read)
-  val s3_ptr = RegEnable(s2_ptr, s2_read)
-  val s3_lanes = RegEnable(s2_lanes, s2_read)
-  val s3_hits = VecInit(s3_pos.map(pos => s3_words(pos(8, 6))(pos(5, 0)))).asUInt & s3_lanes
-  io.queryResp.valid := RegNext(s3_read, false.B)
-  io.queryResp.bits.ptr := RegEnable(s3_ptr, s3_read)
-  io.queryResp.bits.hits := RegEnable(s3_hits, s3_read)
+  io.queryResp.valid := RegNext(s5_valid, false.B)
+  io.queryResp.bits.ptr := RegEnable(s5_query.ptr, s5_valid)
+  io.queryResp.bits.hits := RegEnable(s5_hits, s5_valid)
 
-  XSPerfAccumulate("bitmap_read", io.queryReq.valid)
+  XSPerfAccumulate("bitmap_read", s0_valid)
   XSPerfAccumulate("bitmap_write", s1_writeFire)
   XSPerfAccumulate("bitmap_parallel_read_write_cycles", s1_writeFire && s1_readBanks.orR)
   XSPerfAccumulate("bitmap_page_evictions", s2_replace.orR)
