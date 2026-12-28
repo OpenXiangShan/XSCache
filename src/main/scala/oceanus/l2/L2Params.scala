@@ -102,7 +102,7 @@ case class L2Params(
     enableReplUpdateDirectFire: Boolean = false,
     // Admit a fresh, unmerged REQ at allocation when the Directory slot is idle. Enabled by default.
     enableEarlyDirRead: Boolean = true,
-    // Use an idle DS slot in S4 for local ReadShared or data-returning ReadUnique hits.
+    // Admit local S4 hits early. HOHA also admits ReadOnce without hinting it.
     enableEarlyDSRead: Boolean = true,
     // Hold a whole CompData line across both arbitration levels.
     enablePairedUpTXDAT: Boolean = true,
@@ -111,6 +111,9 @@ case class L2Params(
     enableL1Hint: Boolean = true,
     // Probe the Directory for an incoming REQ that becomes the next SKID head.
     enableSpeculativeDirRead: Boolean = true,
+    // Hit-Oriented Hybrid Arbitration (HOHA). Disable at elaboration to use
+    // the original admission, round-robin selection and writeback paths.
+    enableHOHA: Boolean = true,
 ) {
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
       "Speculative Directory reads require a REQ SKID and early Directory admission")

@@ -84,6 +84,7 @@ Usage: Top_L2Top [<--option> <values>]
       --no-exchange-e1          use the original single DCache channel
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
+      --l2-hoha <0|1>           hit-oriented hybrid arbitration (default 1)
       --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
       --l2-speculative-dir-read <0|1>
                                 probe idle Directory slots on REQ SKID enqueue
@@ -121,6 +122,7 @@ Usage: Top_L2Top [<--option> <values>]
   var numSlices = 4
   var numTshr = 32
   var enableDRRIPReleaseUpdate = true
+  var enableHOHA = L2Params().enableHOHA
   var speculativeDirRead = Option.empty[Boolean]
   var earlyDirRead = true
   var earlyDSRead = true
@@ -141,6 +143,8 @@ Usage: Top_L2Top [<--option> <values>]
     case (Array("--tshr", value), i) => (numTshr = value.toInt, i)
     case (Array("--l2-drrip-release-update", value), i) =>
       (enableDRRIPReleaseUpdate = parseBoolean("--l2-drrip-release-update", value), i)
+    case (Array("--l2-hoha", value), i) =>
+      (enableHOHA = parseBoolean("--l2-hoha", value), i)
     case (Array("--l2-early-ds-read", value), i) =>
       (earlyDSRead = parseBoolean("--l2-early-ds-read", value), i)
     case (Array("--l2-speculative-dir-read", value), i) =>
@@ -207,6 +211,7 @@ Usage: Top_L2Top [<--option> <values>]
       hasSramCtl = false,
       dataECC = Some("secded"),
       enableDRRIPReleaseUpdate = enableDRRIPReleaseUpdate,
+      enableHOHA = enableHOHA,
       enableSpeculativeDirRead = speculativeDirRead.getOrElse(earlyDirRead),
       enableEarlyDirRead = earlyDirRead,
       enableEarlyDSRead = earlyDSRead,

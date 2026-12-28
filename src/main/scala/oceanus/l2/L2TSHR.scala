@@ -339,19 +339,20 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   val tshr_buffer_wen_RXDAT_0 = tshr_buffer_wen_UpRXDAT_0 || tshr_buffer_wen_DnRXDAT_0
   val tshr_buffer_wen_RXDAT_2 = tshr_buffer_wen_UpRXDAT_2 || tshr_buffer_wen_DnRXDAT_2
 
-  val tshr_buffer_commit_q = WireInit(false.B)
-
+  val tshr_buffer_commit = Wire(Bool())
   val tshr_buffer_drop = WireInit(false.B)
 
   val tshr_buffer_halfWritten_0_q = RegInit(false.B)
   val tshr_buffer_halfWritten_2_q = RegInit(false.B)
 
-  // WB acceptance is known at the registered SRAM launch. Mask the
-  // previous update here and carry that resolved value forward on idle.
-  // A commit still takes priority over data received in the grant cycle.
   val tshr_buffer_fullModified_raw = RegInit(false.B)
-  val tshr_buffer_fullModified_q = tshr_buffer_fullModified_raw && !tshr_buffer_commit_q
-  tshr_buffer_fullModified_raw := tshr_buffer_fullModified_q
+  val tshr_buffer_fullModified_q = if (paramL2.enableHOHA) {
+    // HOHA resolves the preceding commit at the registered WB launch.
+    // Carry the resolved value forward unless a new beat or drop overrides it.
+    val modified = tshr_buffer_fullModified_raw && !tshr_buffer_commit
+    tshr_buffer_fullModified_raw := modified
+    modified
+  } else tshr_buffer_fullModified_raw
   val tshr_buffer_halfModified = tshr_buffer_halfWritten_0_q || tshr_buffer_halfWritten_2_q
   val tshr_buffer_modified = tshr_buffer_fullModified_q || tshr_buffer_halfModified
 
@@ -417,7 +418,10 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     }
   }
 
-  when (tshr_buffer_drop) {
+  // The original arbiter clears the buffer on the grant itself. Both
+  // paths give the commit priority over a beat received in the grant cycle.
+  val clearModified = if (paramL2.enableHOHA) tshr_buffer_drop else tshr_buffer_commit || tshr_buffer_drop
+  when (clearModified) {
     tshr_buffer_fullModified_raw := false.B
   }
 
@@ -908,12 +912,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
   // Classify once at allocation for both early DS admission and hinting.
   // Any merge or reuse before the REQ issues disqualifies this lifetime.
-  val fresh_read_once = RegInit(false.B)
+  val fresh_read_once = Option.when(paramL2.enableHOHA)(RegInit(false.B))
   val fresh_read_shared = RegInit(false.B)
   val fresh_read_unique = RegInit(false.B)
   when (tshr_enter) {
     val fresh_req = io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
-    fresh_read_once := fresh_req && io.UpRXREQ.Opcode === ReadOnce.U
+    fresh_read_once.foreach(_ := fresh_req && io.UpRXREQ.Opcode === ReadOnce.U)
     fresh_read_shared := fresh_req && io.UpRXREQ.Opcode === ReadShared.U
     fresh_read_unique := fresh_req && io.UpRXREQ.Opcode === ReadUnique.U && io.UpRXREQ.ExpCompData
   }
@@ -923,7 +927,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
   io.earlyDSReadEligible.foreach { eligible =>
     // ReadOnce may start the SRAM early but still returns without a hint.
-    eligible := (fresh_read_once || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
+    eligible := (fresh_read_once.getOrElse(false.B) || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
     io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
     early_ds_read_accepted := eligible && io.earlyDSReadReady.get
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
@@ -931,7 +935,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
       assert(!tshr_dealloc)
-      assert(rbeREQ.io.out.bits.Opcode === ReadOnce.U || rbeREQ.io.out.bits.Opcode === ReadShared.U ||
+      assert((paramL2.enableHOHA.B && rbeREQ.io.out.bits.Opcode === ReadOnce.U) ||
+        rbeREQ.io.out.bits.Opcode === ReadShared.U ||
         (rbeREQ.io.out.bits.Opcode === ReadUnique.U && rbeREQ.io.out.bits.ExpCompData &&
          MetaState.atLeastU(io.fromDir.META.state)))
     }
@@ -999,8 +1004,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   vPipeREQ.io.ds_rd_done := (if (paramL2.hitFastPathDsRespFlow) proxyDS.io.rd_done_flow
                              else                               proxyDS.io.rd_done)
 
-  tshr_buffer_commit_q := proxyDS.io.wb_accepted_q
-
+  tshr_buffer_commit := (if (paramL2.enableHOHA) proxyDS.io.wb_accepted_q.get else proxyDS.io.wb_accept.get)
   tshr_wb_done_ds := proxyDS.io.wb_done
 
   proxyDS.io.RXDAT_fire := (io.UpRXDAT.fire && !drop_clean_snp_data) || io.DnRXDAT.fire

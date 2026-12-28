@@ -106,7 +106,8 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val wb_locked = Input(Bool())
     val wb_cancel = Input(Bool())
     val wb_aux = Input(Bool())
-    val wb_accepted_q = Output(Bool())
+    val wb_accept = Option.when(!paramL2.enableHOHA)(Output(Bool()))
+    val wb_accepted_q = Option.when(paramL2.enableHOHA)(Output(Bool()))
     val wb_done = Output(Bool())
 
     val RXDAT_fire = Input(Bool()) // Non-discarded upstream RXDAT or downstream RXDAT
@@ -469,9 +470,6 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
   XSPerfAccumulate(s"L2TSHR_DSReadFSM_AheadDone_metaValid_miss_noRead", io.meta_valid && state_dsRead.AheadDone && state_dsRead_next.NotYet)
 
   // Data Storage write states
-  // Predict both outcomes from the same current state. The registered
-  // WB winner selects the visible state, with no extra cycle for a grant,
-  // cancellation, new dirty beat, or completion of an older write.
   val state_dsWrite = Wire(new DSWriteFSM)
   private def writeNext(granted: Bool): DSWriteFSM = {
     val state_dsWrite_next = WireInit(state_dsWrite)
@@ -592,14 +590,22 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     state_dsWrite_next
   }
 
-  val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
-  val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
-  val write_launched = io.fromDS.DSBufWbLaunch && RegNext(fromDS_en, false.B)
-  state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
-  io.wb_accepted_q := write_launched && RegNext(io.toDS.DSBufWb, false.B)
+  if (paramL2.enableHOHA) {
+    // Predict both outcomes from the same current state. The registered
+    // WB winner selects the visible state, with no extra cycle for a grant,
+    // cancellation, new dirty beat, or completion of an older write.
+    val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
+    val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
+    val write_launched = io.fromDS.DSBufWbLaunch.get && RegNext(fromDS_en, false.B)
+    state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
+    io.wb_accepted_q.get := write_launched && RegNext(io.toDS.DSBufWb, false.B)
 
-  assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
-  assert(io.wb_accepted_q === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
+    assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
+    assert(io.wb_accepted_q.get === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
+  } else {
+    state_dsWrite := RegNext(writeNext(fromDS_DSBufWbArbComp), DSWriteFSM.init)
+    io.wb_accept.get := io.toDS.DSBufWb && fromDS_DSBufWbArbComp
+  }
   io.wb_done := state_dsWrite.Done
 
   assert(PopCount(state_dsWrite.asUInt) <= 1.U, "multiple active state in DSWriteFSM")

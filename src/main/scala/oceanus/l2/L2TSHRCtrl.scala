@@ -77,7 +77,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("tshr_allocation_order", "evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
+      case "control_reset" =>
+        val control = Seq("evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
+        if (paramL2.enableHOHA) "tshr_allocation_order" +: control else control
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -250,11 +252,11 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // One allocation order per slice. Normal Directory and DS reads and
   // direct hit returns issue at most once per lifetime. They can share
   // age even when each resource has a different set of eligible TSHRs.
-  val tshr_allocated = VecInit(tshrAlloc.io.toTSHR.map(_.alloc.asUInt.orR)).asUInt
-  val tshr_allocation_order = withReset(controlReset) {
-    L2TSHRAge.allocationOrder(tshr_allocated)
+  val tshr_allocation_order = Option.when(paramL2.enableHOHA) {
+    val tshr_allocated = VecInit(tshrAlloc.io.toTSHR.map(_.alloc.asUInt.orR)).asUInt
+    withReset(controlReset) { L2TSHRAge.allocationOrder(tshr_allocated) }
   }
-  upstreamFabric.io.allocationOrder := tshr_allocation_order
+  upstreamFabric.io.allocationOrder.foreach(_ := tshr_allocation_order.get)
 
   // Compute set parity once per incoming line, in parallel with allocation.
   // The allocator still compares true physical addresses, including EVB.
@@ -304,13 +306,17 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
   withReset(resetBranch("dn_txreq_reset")) {
     val arbOutput = Wire(Decoupled(new CHIBundleREQ))
-    // Age continuous downstream requests independently of the slot lifetime.
     val tx = tshrs.map(_.io.DnTXREQ)
-    val want = VecInit(tx.map(_.valid)).asUInt
-    val win = L2TSHRAge.oldestWaiting(want, arbOutput.ready)
-    arbOutput.valid := want.orR
-    arbOutput.bits := Mux1H(win, tx.map(_.bits))
-    tx.zipWithIndex.foreach { case (req, i) => req.ready := win(i) && arbOutput.ready }
+    if (paramL2.enableHOHA) {
+      // Age continuous downstream requests independently of the slot lifetime.
+      val want = VecInit(tx.map(_.valid)).asUInt
+      val win = L2TSHRAge.oldestWaiting(want, arbOutput.ready)
+      arbOutput.valid := want.orR
+      arbOutput.bits := Mux1H(win, tx.map(_.bits))
+      tx.zipWithIndex.foreach { case (req, i) => req.ready := win(i) && arbOutput.ready }
+    } else {
+      fastArb(tx, arbOutput, Some("TSHRsToDnTXREQ"))
+    }
     outputPipeline(arbOutput, io.DnTXREQ, paramL2.dnTxReqOutputMode, "dn_txreq_output_queue")
   }
   withReset(resetBranch("dn_txrsp_reset")) {
@@ -330,7 +336,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   val directory = withReset(resetBranch("directory_reset")) {
     Module(new Directory)
   }
-  directory.io.allocationOrder := tshr_allocation_order
+  directory.io.allocationOrder.foreach(_ := tshr_allocation_order.get)
   directory.resetRoot := resetTree.subtreeRoot("directory_internal")
 
   private val engineConfig = L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width)
@@ -377,7 +383,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
   // Every fresh REQ needs a Directory lookup. Probe only the address;
   // allocation decides ownership and the REQ vPipe checks permissions.
-  // A full SKID cannot enqueue. With one entry, a simultaneous dequeue
+  // The original policy probes only an empty SKID. HOHA also probes on
+  // simultaneous dequeue/enqueue: when there is one entry, the dequeue
   // makes the arriving request the next head. Never probe a waiting tail.
   // Directory availability never feeds back into the enqueue handshake.
   directory.io.speculativeDirRead.foreach { probe =>
@@ -387,7 +394,8 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     // Exchange uses the same local set bit as the next cycle's early read.
     // The SKID and allocator keep the physical address.
     probe.paddr := (if (affinity) indexed(addr, localBit(addr)) else addr)
-    probe.valid := (!upRxReqEntry.valid || upRxReqEntry.fire) && req.fire
+    val nextHead = if (paramL2.enableHOHA) probe.empty || upRxReqEntry.fire else probe.empty
+    probe.valid := nextHead && req.fire
 
     withReset(controlReset) {
       val previous = RegNext(req.bits)
@@ -427,7 +435,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     Module(new DataStorage)
   }
 
-  dataStorage.io.allocationOrder := tshr_allocation_order
+  dataStorage.io.allocationOrder.foreach(_ := tshr_allocation_order.get)
 
   // Qualify the Directory hit and DS slot once. Only the responding
   // TSHR can accept; a busy DS leaves its normal read request intact.
