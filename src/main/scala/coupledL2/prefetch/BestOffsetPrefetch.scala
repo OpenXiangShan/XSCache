@@ -158,7 +158,7 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
   class HistoryReplacer {
     val plru = new PseudoLRU(waysPerSet)
     val trees = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(plru.nBits.W))))
-    val replacementCount = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(4.W))))
+    val replacementCount = RegInit(VecInit(Seq.fill(setsPerBank)(0.U(6.W))))
 
     def victim(set: UInt): UInt = plru.get_replace_way(trees(set))
 
@@ -166,7 +166,7 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
       val tree = trees(set)
       val count = replacementCount(set)
       val updated = plru.get_next_state(tree, way)
-      // PLRU16 keeps the root for the first 15 of every 16 full-set replacements.
+      // PLRU64 keeps the root for the first 63 of every 64 full-set replacements.
       val keepRoot = replace && !count.andR
       trees(set) := Mux(keepRoot, Cat(tree.head(1), updated.tail(1)), updated)
       when(replace) { replacementCount(set) := count + 1.U }
