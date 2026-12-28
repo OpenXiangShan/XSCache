@@ -316,7 +316,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     bop.get.io.train <> bop_train_buf.io.deq
     bop.get.io.resp <> resp
     bop.get.io.resp.valid := resp.valid && resp.bits.isBOP
-    bop.get.io.tlb_req <> bop_tlb_req
+    bop.get.io.tlbReq <> bop_tlb_req
   }
   if (hasReceiver) {
     pfRcv.get.io.enable := pfRcv_en
