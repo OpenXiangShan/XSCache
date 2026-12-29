@@ -2440,6 +2440,128 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   assert(!(rxevb_unsatisfied_evictback && active), 
     "TSHR @ %m REQ vPipe passed unsatisfied EvictBack on active non-replace non-invalid transaction")
   // ----------------------------------------------------------------
+  // The single, non-flowing RBE has at most one successor. Its arrival
+  // timestamp must not overwrite that of the executing predecessor.
+  val observe = IO(Input(new Bundle {
+    val enter = Bool()
+    val reuseDemand = Bool()
+  }))
+  if (p(PerfCounterOptionsKey).enablePerfPrint) {
+    val now = RegInit(0.U(32.W))
+    now := now + 1.U
+    val queuedAt = RegEnable(now, observe.enter)
+    val oldAt = RegEnable(queuedAt, rxreq_fire)
+    val waiting = w_rd_dn_data0 || w_rd_dn_data2
+    val reuse = observe.reuseDemand && waiting
+    val tracked = RegInit(false.B)
+    when (observe.enter) { tracked := reuse }
+    when (rxreq_fire) { tracked := false.B }
+    val issue = tracked && rxreq_fire
+    val hit = issue && dirResult_flowable.hit
+    val stash = RegEnable(p_rxreq_stashshared, reuse)
+
+    // Observe the first send and first protocol response of this read,
+    // including RetryAck. Preserve them through retries. No-data Comp
+    // closes the wait but must never be reported as two data beats.
+    val sent = RegInit(false.B)
+    val replied = RegInit(false.B)
+    val gotData = RegInit(false.B)
+    val completeData = RegInit(false.B)
+    val sendTime = Reg(UInt(32.W))
+    val replyTime = Reg(UInt(32.W))
+    val firstTime = Reg(UInt(32.W))
+    val lastTime = Reg(UInt(32.W))
+    val beat = dn_rxdat_compdata || dn_rxdat_datasepresp
+    val response = beat || dn_rxrsp_comp || dn_rxrsp_respsepdata || dn_rxrsp_opcode.is(CHI_RetryAck)
+    when (rxreq_fire) {
+      sent := false.B
+      replied := false.B
+      gotData := false.B
+      completeData := false.B
+    }.elsewhen (waiting) {
+      when (io.DnTXREQ.fire && !txreq_pcrdreturn && !sent) {
+        sendTime := now
+        sent := true.B
+      }
+      when (response && !replied) {
+        replyTime := now
+        replied := true.B
+      }
+      when (beat && !gotData) {
+        firstTime := now
+        gotData := true.B
+      }
+      when (beat && (w_rd_dn_data0 ^ w_rd_dn_data2)) {
+        lastTime := now
+        completeData := true.B
+      }
+    }
+
+    // Partition [reuse, issue). A beat on the reuse edge is included.
+    // Give outstanding data priority over overlapping replacement work.
+    val dataCycles = RegInit(0.U(32.W))
+    val scheduleCycles = RegInit(0.U(32.W))
+    val victimCycles = RegInit(0.U(32.W))
+    val otherCycles = RegInit(0.U(32.W))
+    when (reuse) {
+      dataCycles := 1.U
+      scheduleCycles := 0.U
+      victimCycles := 0.U
+      otherCycles := 0.U
+    }.elsewhen (tracked && !rxreq_fire) {
+      when (waiting) {
+        dataCycles := dataCycles + 1.U
+      }.elsewhen (w_s_repl || s_repl) {
+        scheduleCycles := scheduleCycles + 1.U
+      }.elsewhen (w_repl) {
+        victimCycles := victimCycles + 1.U
+      }.otherwise {
+        otherCycles := otherCycles + 1.U
+      }
+    }
+    val latency = now - queuedAt
+    XSPerfAccumulate("reuse_wait_enter", reuse)
+    XSPerfAccumulate("reuse_wait_stash", reuse && p_rxreq_stashshared)
+    XSPerfAccumulate("reuse_wait_issue", issue)
+    XSPerfAccumulate("reuse_wait_hit", hit)
+    XSPerfAccumulate("reuse_wait_hit_sum", Mux(hit, latency, 0.U))
+    XSPerfAccumulate("reuse_wait_hit_ge_1000", hit && latency >= 1000.U)
+
+    // A miss has no hit edge. Follow it until the first idle REQ cycle,
+    // even if another waiting demand enters the RBE in the meantime.
+    val miss = issue && !dirResult_flowable.hit
+    val missPending = RegInit(false.B)
+    val missStart = RegEnable(queuedAt, miss)
+    val finish = missPending && !active
+    when (finish) { missPending := false.B }
+    when (miss) { missPending := true.B }
+    val finishLatency = now - missStart
+    XSPerfAccumulate("reuse_wait_miss_done", finish)
+
+    // Exact per-request samples for medians. Use the same clean boundary
+    // as XSPerf. The software joins miss completions by slot and start.
+    val slot = io.consts.tshrId
+    val slice = io.consts.sliceIdx
+    val stageValid = Cat(completeData, gotData, replied, sent)
+    val toSend = sendTime - oldAt
+    val toReply = replyTime - sendTime
+    val toFirst = firstTime - replyTime
+    val toLast = lastTime - replyTime
+    val firstAge = firstTime - queuedAt
+    XSLog.registerCaller { ctrl =>
+      def tap(x: UInt): UInt = XSLog.tapOrGet(x)
+      val measuring = RegInit(false.B)
+      when (ctrl.clean) { measuring := true.B }
+      val id = p"${tap(slice)} ${tap(slot)}"
+      XSPerfPrint(Some(this))(measuring && XSLog.tapOrGet(issue),
+        p"DUAL_I $id ${tap(queuedAt)} ${tap(hit)} ${tap(stash)} ${tap(latency)} " +
+        p"${tap(dataCycles)} ${tap(scheduleCycles)} ${tap(victimCycles)} ${tap(otherCycles)} " +
+        p"${tap(stageValid)} ${tap(toSend)} ${tap(toReply)} ${tap(toFirst)} ${tap(toLast)} ${tap(firstAge)}\n")
+      XSPerfPrint(Some(this))(measuring && XSLog.tapOrGet(finish),
+        p"DUAL_F $id ${tap(missStart)} ${tap(finishLatency)}\n")
+    }
+  }
+
   // Prefetch effectiveness boundaries (observation only). useful counts the
   // first RS/RU/MU consumption of the OLD source,
   // including permission upgrades. Late consumption is included in useful;

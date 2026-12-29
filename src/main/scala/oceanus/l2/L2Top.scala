@@ -252,6 +252,13 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }
   }
 
+  // Count simultaneous slice events once per chip cycle.
+  XSPerfAccumulate("dual_any_relieved", slices.map(_.dualPerf.relieved).reduce(_ || _))
+  XSPerfAccumulate("dual_any_blocked", slices.map(_.dualPerf.blocked).reduce(_ || _))
+  Seq("quota", "lost_arb", "no_slot", "req_busy", "reserved").zipWithIndex.foreach { case (name, i) =>
+    XSPerfAccumulate(s"dual_any_blocked_$name", slices.map(_.dualPerf.causes(i)).reduce(_ || _))
+  }
+
   // Source controls gate issue. delay_latency drives both BOP delay queues;
   // zero selects each algorithm's configured default (reference DelayQueue).
   val pfMasterEnable = if (config.pfCtrlEnable) io.pfCtrl.get.l2_pf_master_en else true.B
