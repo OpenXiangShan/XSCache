@@ -329,11 +329,31 @@ class Directory(implicit p: Parameters) extends L2Module {
     chosenOH,
     MaskToOH(freeWayMask_s3)
   )
-  val hit_s3 = Cat(hitVec).orR || req_s3.cmoAll
+
+  /* ====== Way and metadata selection ====== */
+  // Replacement way selection has a long combinational path.
+  // To improve timing, we split way and metadata selection into two paths:
+  //   1. fast selection path: selects the target way and its metadata independently of replacement logic.
+  //   2. full selection path: serves both cache hits and replacement lookups.
+  // On a hit, both paths select the same way and metadata.
+
+  // A lookup is considered a hit when the target way can be identified without replacement:
+  // - A normal lookup hits when the tag matches a valid cache line.
+  // - During a full L2 flush, SinkA explicitly specifies the set and way,
+  //   so each lookup is treated as a hit regardless of the tag match or line validity.
+  //   Directory checks line validity separately and reports invalid lines via io.cmoHitInvalid.
+  //   MainPipe skips invalid lines without issuing a release.
+  val hit_s3 = hitOH.orR || req_s3.cmoAll
+
+  // fast selection path
+  val wayOHOnHit_s3 = Mux(req_s3.cmoAll, cmoWayOH_s3, hitOH)
+  val metaOnHit_s3 = Mux1H(wayOHOnHit_s3, metaAll_s3)
+
+  // full selection path
   val wayOH_s3 = Mux(req_s3.cmoAll, cmoWayOH_s3, Mux(hit_s3, hitOH, finalReplOH))
   val way_s3 = OHToUInt(wayOH_s3)
   val meta_s3 = Mux1H(wayOH_s3, metaAll_s3)
-  val metaOnHit_s3 = Mux1H(Mux(req_s3.cmoAll, cmoWayOH_s3, hitOH), metaAll_s3) // only valid when hit
+
   val tag_s3 = Mux1H(wayOH_s3, tagAll_s3)
   val set_s3 = req_s3.set
   val replacerInfo_s3 = req_s3.replacerInfo
