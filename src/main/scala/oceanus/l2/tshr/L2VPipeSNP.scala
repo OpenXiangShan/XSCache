@@ -3,7 +3,7 @@ package oceanus.l2.tshr
 import chisel3._
 import chisel3.util._
 import oceanus.l2._
-import oceanus.compactchi.CCHIComponent
+import oceanus.compactchi._
 import oceanus.chi.CHICohResps
 import oceanus.chi.bundle._
 import oceanus.chi.opcode._
@@ -17,10 +17,21 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     with CHIRNFOpcodesREQ
     with HasL2Params {
 
+  require(log2Ceil(paramL2.mshrSize) + log2Ceil(sliceNum) <= paramCHI.rspDBIDWidth,
+    "Stash implicit read identifier exceeds SnpResp DBID width")
+
   val io = IO(new Bundle {
     val consts = Input(new L2TSHRConsts(sliceNum))
 
     val DnRXSNP = Flipped(Valid(new CHIBundleSNP))
+
+    // Prepare the implicit read before advertising DataPull: data can return
+    // immediately after SnpResp, so REQ must already own its receive state.
+    val stashAllowed = Input(Bool())
+    val stashUpgrade = Input(Bool())
+    val stashHitDecision = Flipped(Valid(Bool()))
+    val stashToREQ = Decoupled(new FlitREQStripped)
+    val stashSnpRespSent = Output(Bool())
 
     val DnTXRSP = Decoupled(new CHIBundleRSP)
     val DnTXDAT = Decoupled(new CHIBundleDAT)
@@ -46,7 +57,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
 
     val blockRBE = Output(new L2RBE.PathVPipeBlock)
     val free = Output(Bool())
-  
+
     val EVT_active = Input(Bool())
     val REQ_evict = Flipped(Valid(UInt(paramCHI.reqOpcodeWidth.W)))
   })
@@ -62,12 +73,19 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val w_snpresp0 = RegInit(false.B) // Waiting for response from Snoop Agent (DataID = 0)
   val w_snpresp2 = RegInit(false.B) // Waiting for response from Snoop Agent (DataID = 2)
   val w_ds_read = RegInit(false.B) // Waiting for Data Storage read done
-  val active = s_home_resp0 || s_home_resp2 || s_dct_resp0 || s_dct_resp2 ||
+  val w_stash_req = RegInit(false.B) // Waiting to hand the implicit Stash read to REQ
+  val w_stash_hit_lock = RegInit(false.B)
+  val p_stash_upgrade = RegInit(false.B)
+  val p_stash_pull = RegInit(false.B) // The implicit read is ready to receive data
+
+  // Keep the SNP vPipe busy through all transient request and response bookkeeping.
+  val active = w_stash_req || w_stash_hit_lock || s_home_resp0 || s_home_resp2 || s_dct_resp0 || s_dct_resp2 ||
                s_meta_write || w_ds_read || w_snpresp0 || w_snpresp2 || s_snpcompack
 
   val p_rxsnp = RegInit(0.U.asTypeOf(new CHIBundleSNP))
+  val p_rxsnp_is_stash_unique = p_rxsnp.Opcode.get === CHI_SnpStashUnique.U
   val p_rxsnp_to_invalid = RegInit(false.B)
-  val p_fwd_state = RegInit(0.U(CHICohResps.WIDTH.W))
+  val p_fwd_state_or_data_pull = RegInit(0.U(CHICohResps.WIDTH.W))
   val p_txdat_dataID = RegInit(0.U(paramCHI.datDataIDWidth.W))
   val p_home_txrsp_valid = RegInit(false.B)
   val p_home_txdat_valid = RegInit(false.B)
@@ -195,7 +213,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     false.B, io.DnRXSNP.fire
   )
   val p_rxsnp_query_class = RegEnable(rxsnp_snpQuery, false.B, io.DnRXSNP.fire)
-  val p_rxsnp_stash_resp_i_class = RegEnable(
+  val p_rxsnp_independent_stash_class = RegEnable(
     rxsnp_snpStashUnique || rxsnp_snpStashShared,
     false.B, io.DnRXSNP.fire
   )
@@ -260,7 +278,8 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   ))
   val home_resp_state = MuxCase(current_resp, Seq(
     p_rxsnp_query_class -> current_resp,
-    p_rxsnp_stash_resp_i_class -> CHICohResps.I,
+    (p_rxsnp_independent_stash_class && p_stash_upgrade && p_stash_pull) -> CHICohResps.SC,
+    p_rxsnp_independent_stash_class -> CHICohResps.I,
     commit_meta_write_invalid -> CHICohResps.I,
     commit_meta_write_shared -> make_clean_resp
   ))
@@ -289,7 +308,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val need_home_txdat = io.tshr_dirResult.state =/= L2Directory.MetaState.I && !commit_do_not_send_home_data &&
                         (p_rxsnp.RetToSrc.get.asBool || dirty_or_passdirty)
   val enter_need_dct_txdat = io.DnRXSNP.fire && rxsnp_fwd && io.tshr_dirResult.state =/= L2Directory.MetaState.I
-  val need_dct_txdat = p_rxsnp_need_dct_txdat
+  val need_dct_txdat = p_rxsnp_need_dct_txdat // direct cache transfer
   val no_tx_inflight = !p_home_txrsp_valid && !p_home_txdat_valid && !p_dct_txdat_valid
 
   val fire_home_data0 = io.DnTXDAT.fire && p_txdat_dataID === 0.U && p_home_txdat_valid
@@ -298,7 +317,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   val fire_dct_data2 = io.DnTXDAT.fire && p_txdat_dataID === 2.U && p_dct_txdat_valid
   
   val do_home_snpresp = s_home_resp0 && s_home_resp2 && !w_snpresp0 && !w_snpresp2 && !w_ds_read && 
-                        !io.EVT_active && !need_home_txdat && no_tx_inflight 
+                        !io.EVT_active && !need_home_txdat && no_tx_inflight && !w_stash_req && !w_stash_hit_lock
   val do_home_snprespdata0 = s_home_resp0 && !w_snpresp0 && !w_snpresp2 && !w_ds_read &&
                              !io.EVT_active && need_home_txdat && no_tx_inflight
   val do_dct_snprespdata0 = s_dct_resp0 && !s_home_resp0 && !s_home_resp2 &&
@@ -309,12 +328,18 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
                          s_dct_resp0 || s_dct_resp2)
 
 
-  val block_vpipe_evt = do_home_snpresp || do_home_snprespdata0 || p_home_txdat_valid || p_home_txrsp_valid || 
+  val block_vpipe_evt = do_home_snpresp || do_home_snprespdata0 || p_home_txdat_valid || p_home_txrsp_valid ||
                         do_dct_snprespdata0 || p_dct_txdat_valid
 
-  // State update
+  val enter_stash = io.stashAllowed && (rxsnp_snpStashShared || rxsnp_snpStashUnique)
+
+  // Initialize the snoop state.
   when (io.DnRXSNP.fire) {
     p_rxsnp := io.DnRXSNP.bits
+    w_stash_req := enter_stash
+    w_stash_hit_lock := false.B
+    p_stash_upgrade := enter_stash && io.stashUpgrade
+    p_stash_pull := false.B
     p_rxsnp_to_invalid := meta_write_invalid
     p_rxsnp_need_dct_txdat := enter_need_dct_txdat
     p_sa_passdirty := false.B
@@ -332,6 +357,29 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     w_snpresp2 := enter_send_sa_uop &&
                   !(io.fromSA.SnpResp || io.fromSA.SnpNone)
   }
+
+  io.stashToREQ.valid := w_stash_req
+  io.stashToREQ.bits := 0.U.asTypeOf(new FlitREQStripped)
+  io.stashToREQ.bits.Opcode := Mux(p_rxsnp_is_stash_unique,
+    CCHIOpcode.StashUnique.U, CCHIOpcode.StashShared.U)
+  io.stashToREQ.bits.Size := 6.U // One 64-byte line, no upstream completion.
+  io.stashToREQ.bits.TraceTag := p_rxsnp.TraceTag.get
+  io.stashToREQ.bits.NS := p_rxsnp.NS.get.asBool
+  // StashLPID is not consumed: this path fills the local L2 only.
+  when (io.stashToREQ.fire) {
+    w_stash_req := false.B
+    w_stash_hit_lock := p_stash_upgrade
+    p_stash_pull := !p_stash_upgrade
+  }
+  when (io.stashHitDecision.valid) {
+    assert(w_stash_hit_lock, "Unexpected Stash hit lock decision")
+    w_stash_hit_lock := false.B
+    p_stash_pull := io.stashHitDecision.bits
+  }
+  when (io.DnTXRSP.valid && p_stash_pull) {
+    assert(!w_stash_req && !w_stash_hit_lock, "DataPull advertised before REQ was prepared")
+  }
+  io.stashSnpRespSent := io.DnTXRSP.fire && p_stash_pull
 
   when (io.ds_read_done) {
     w_ds_read := false.B
@@ -389,7 +437,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   when (do_home_snpresp) {
     p_home_txrsp_valid := true.B
     p_home_txrsp_resp := home_resp_state
-    p_fwd_state := Mux(need_dct_txdat, fwd_resp_state, 0.U)
+    p_fwd_state_or_data_pull := Mux(p_stash_pull, 1.U, Mux(need_dct_txdat, fwd_resp_state, 0.U))
   }
 
   when (do_home_snprespdata0) {
@@ -397,14 +445,14 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
     p_home_txdat_valid := true.B
     p_home_txdat_resp := home_data_resp_state
     p_txdat_dataID := 0.U
-    p_fwd_state := Mux(need_dct_txdat, fwd_resp_state, 0.U)
+    p_fwd_state_or_data_pull := Mux(need_dct_txdat, fwd_resp_state, 0.U)
   }
 
   when (do_dct_snprespdata0) {
     p_dct_txdat_valid := true.B
-    p_dct_txdat_resp := p_fwd_state
+    p_dct_txdat_resp := p_fwd_state_or_data_pull
     p_txdat_dataID := 0.U
-    p_fwd_state := 0.U
+    p_fwd_state_or_data_pull := 0.U
   }
   // ---------------------------------------------------------
 
@@ -465,10 +513,12 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   io.DnTXRSP.bits.Opcode.get := Mux(need_dct_txdat, CHI_SnpRespFwded.U, CHI_SnpResp.U)
   io.DnTXRSP.bits.RespErr.get := 0.U
   io.DnTXRSP.bits.Resp.get := p_home_txrsp_resp
-  io.DnTXRSP.bits.FwdState(p_fwd_state)
-  // io.DnTXRSP.bits.DataPull(0.U)
+  io.DnTXRSP.bits.FwdState(p_fwd_state_or_data_pull)
   io.DnTXRSP.bits.CBusy.foreach(_ := 0.U)
-  io.DnTXRSP.bits.DBID_PGroupID_StashGroupID_TagGroupID.foreach(_ := 0.U)
+  // DBID identifies the RN implicit read; TxnID above still identifies the Home snoop.
+  val stashReadTxnID = Wire(UInt(paramCHI.rspDBIDWidth.W))
+  stashReadTxnID := (io.consts.tshrId << log2Ceil(sliceNum)) | io.consts.sliceIdx
+  io.DnTXRSP.bits.DBID(Mux(p_stash_pull, stashReadTxnID, 0.U(paramCHI.rspDBIDWidth.W)))
   io.DnTXRSP.bits.PCrdType.get := 0.U
   io.DnTXRSP.bits.TagOp.foreach(_ := 0.U)
   io.DnTXRSP.bits.TraceTag.get := p_rxsnp.TraceTag.get
@@ -486,7 +536,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   io.DnTXDAT.bits.Opcode.get := Mux(p_dct_txdat_valid, CHI_CompData.U, Mux(need_dct_txdat, CHI_SnpRespDataFwded.U, CHI_SnpRespData.U))
   io.DnTXDAT.bits.RespErr.get := 0.U
   io.DnTXDAT.bits.Resp.get := Mux(p_dct_txdat_valid, p_dct_txdat_resp, p_home_txdat_resp)
-  io.DnTXDAT.bits.FwdState(p_fwd_state)
+  io.DnTXDAT.bits.FwdState(p_fwd_state_or_data_pull)
   // io.DnTXDAT.bits.DataPull(0.U)
   // io.DnTXDAT.bits.DataSource(0.U)
   io.DnTXDAT.bits.CBusy.foreach(_ := 0.U)
@@ -718,7 +768,7 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
              (rxsnp_snpCleanFwd || rxsnp_snpSharedFwd || rxsnp_snpNotSharedDirtyFwd) &&
            p_rxsnp_fwd_resp_unique_class === (rxsnp_snpUniqueFwd || rxsnp_snpPreferUniqueFwd) &&
            p_rxsnp_query_class === rxsnp_snpQuery &&
-           p_rxsnp_stash_resp_i_class === (rxsnp_snpStashUnique || rxsnp_snpStashShared),
+           p_rxsnp_independent_stash_class === (rxsnp_snpStashUnique || rxsnp_snpStashShared),
       "TSHR @ %m SNP vPipe entrance response decode does not match the active request")
   }
   when (p_home_txdat_valid) {
@@ -759,8 +809,13 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
            io.DnTXRSP.bits.RespErr.get === 0.U &&
            io.DnTXRSP.bits.TraceTag.get === p_rxsnp.TraceTag.get,
       "TSHR @ %m SNP vPipe emitted incorrect Home TXRSP routing or control fields")
-    assert(need_dct_txdat || io.DnTXRSP.bits.FwdState_DataPull.get === 0.U,
-      "TSHR @ %m SNP vPipe drove FwdState/DataPull on a non-Fwd Home TXRSP")
+    assert(need_dct_txdat || p_stash_pull || io.DnTXRSP.bits.FwdState_DataPull.get === 0.U,
+      "TSHR @ %m SNP vPipe drove FwdState/DataPull outside Fwd or accepted Stash")
+    when (p_stash_pull) {
+      assert((rxsnp_snpStashShared || rxsnp_snpStashUnique) &&
+        io.DnTXRSP.bits.DBID.get === stashReadTxnID,
+        "TSHR @ %m SNP vPipe emitted an invalid Stash implicit-read identifier")
+    }
   }
   when (io.DnTXDAT.valid) {
     assert(io.DnTXDAT.bits.QoS.get === p_rxsnp.QoS.get &&
@@ -879,15 +934,15 @@ class L2VPipeSNP(clientComponents: Seq[CCHIComponent], val sliceNum: Int)(implic
   when (active && (rxsnp_snpStashUnique || rxsnp_snpStashShared)) {
     assert(!w_snpresp0 && !w_snpresp2 && !w_ds_read && !s_meta_write &&
            !s_dct_resp0 && !s_dct_resp2 && !io.DnTXDAT.valid,
-      "TSHR @ %m SNP vPipe performed SA, DS, meta, data, or DCT work on an ignored Stash snoop")
+      "TSHR @ %m SNP vPipe performed SA, DS, meta, data, or DCT work on a Stash snoop")
   }
   when (io.DnTXRSP.valid && rxsnp_stash) {
-    assert(io.DnTXRSP.bits.FwdState_DataPull.get === 0.U,
-      "TSHR @ %m SNP vPipe requested DataPull on a no-DataPull Stash path")
+    assert(io.DnTXRSP.bits.FwdState_DataPull.get === Mux(p_stash_pull, 1.U, 0.U),
+      "TSHR @ %m SNP vPipe DataPull disagrees with the REQ reservation")
     when (rxsnp_snpStashUnique || rxsnp_snpStashShared) {
       assert(io.DnTXRSP.bits.Opcode.get === CHI_SnpResp.U &&
-             io.DnTXRSP.bits.Resp.get === CHICohResps.I,
-        "TSHR @ %m SNP vPipe emitted a non-I response on an ignored Stash snoop")
+             io.DnTXRSP.bits.Resp.get === Mux(p_stash_upgrade && p_stash_pull, CHICohResps.SC, CHICohResps.I),
+        "TSHR @ %m SNP vPipe emitted an unexpected Stash response state")
     }
   }
   when (io.DnTXDAT.valid && rxsnp_stash) {
