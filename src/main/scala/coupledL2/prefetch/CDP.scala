@@ -1531,12 +1531,51 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
   // Degreed Buffer
   val degreeBufSeq = Seq.fill(detectPipeNum)(Module(new MIMOQueue(new CDPPrefetchReq, 8, degree, 1)))
   val degreeBufArb = Module(new RRArbiterInit(new CDPPrefetchReq, detectPipeNum))
+  // 2D Congestion x Accuracy Dynamic Gating for L2 CDP (D8/D8+: hierarchical synergy with L1 C-DDP)
+  val cdpGateOn = RegInit(true.B)
+  val cdpSentCur = io.pfStat.pfSentVec(PfSource.CDP.id)
+  val cdpHitCur  = io.pfStat.pfHitVec(PfSource.CDP.id)
+  val cdpSentPrev = RegNext(cdpSentCur, 0.U)
+  val cdpHitPrev  = RegNext(cdpHitCur, 0.U)
+  val cdpSentDelta = cdpSentCur - cdpSentPrev
+  val cdpHitDelta  = cdpHitCur - cdpHitPrev
+  val cpuRefillNow = PopCount(io.l2DetectTriggers.map(tr =>
+    tr.valid && !tr.bits.isHit && tr.bits.pfSource === PfSource.NoWhere.id.U
+  ))
+  val cdpCycCnt = RegInit(0.U(13.W))
+  val cdpCpuRefillCnt = RegInit(0.U(12.W))
+  val cdpEpochSent = RegInit(0.U(14.W))
+  val cdpEpochHit  = RegInit(0.U(14.W))
+  val nextCpuRefill = Mux(cdpCpuRefillCnt + cpuRefillNow > 4095.U, 4095.U, cdpCpuRefillCnt + cpuRefillNow)
+  val nextEpochSent = Mux(cdpEpochSent + cdpSentDelta(11, 0) > 16383.U, 16383.U, cdpEpochSent + cdpSentDelta(11, 0))
+  val nextEpochHit  = Mux(cdpEpochHit  + cdpHitDelta(11, 0)  > 16383.U, 16383.U, cdpEpochHit  + cdpHitDelta(11, 0))
+  when (cdpCycCnt === 8191.U) {
+    val highCongestion = nextCpuRefill >= 115.U
+    val lowAccuracy = (nextEpochSent >= 64.U) && (nextEpochHit * 20.U < nextEpochSent)
+    val probeGood = (nextEpochSent >= 16.U) && (nextEpochHit * 16.U >= nextEpochSent)
+    cdpGateOn := Mux(cdpGateOn, !(highCongestion && lowAccuracy), !highCongestion || probeGood)
+    cdpCycCnt := 0.U
+    cdpCpuRefillCnt := 0.U
+    cdpEpochSent := 0.U
+    cdpEpochHit  := 0.U
+  }.otherwise {
+    cdpCycCnt := cdpCycCnt + 1.U
+    cdpCpuRefillCnt := nextCpuRefill
+    cdpEpochSent := nextEpochSent
+    cdpEpochHit  := nextEpochHit
+  }
+  XSPerfAccumulate("cdp_dyn_gate_on", enable && cdpGateOn)
+  XSPerfAccumulate("cdp_dyn_gate_off", enable && !cdpGateOn)
+
   for (i <- 0 until detectPipeNum) {
     val buf = degreeBufSeq(i)
     val req = detectPipeSeq(i).io.pftReq
     buf.io.flush := reset.asBool
+    val cdpProbeCnt = RegInit(0.U(4.W))
+    when (req.valid) { cdpProbeCnt := cdpProbeCnt + 1.U }
+    val gatedDegree = Mux(cdpGateOn, issueDegree, Mux(cdpProbeCnt === 0.U, 1.U, 0.U))
     for (j <- 0 until degree) {
-      buf.io.enq(j).valid := req.valid && j.U < issueDegree
+      buf.io.enq(j).valid := req.valid && j.U < gatedDegree
       buf.io.enq(j).bits := req.bits
 
       if (j > 0) {
