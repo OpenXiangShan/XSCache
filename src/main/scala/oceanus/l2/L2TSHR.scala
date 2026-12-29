@@ -906,12 +906,12 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
   // Classify once at allocation for both early DS admission and hinting.
   // Any merge or reuse before the REQ issues disqualifies this lifetime.
-  val fresh_read_once = Option.when(paramL2.enableHOHA)(RegInit(false.B))
+  val fresh_read_once = RegInit(false.B)
   val fresh_read_shared = RegInit(false.B)
   val fresh_read_unique = RegInit(false.B)
   when (tshr_enter) {
     val fresh_req = io.fromAlloc.alloc.REQ && !tshr_enter_EVT && !tshr_enter_SNP && !tshr_enter_EVB
-    fresh_read_once.foreach(_ := fresh_req && io.UpRXREQ.Opcode === ReadOnce.U)
+    fresh_read_once := fresh_req && io.UpRXREQ.Opcode === ReadOnce.U
     fresh_read_shared := fresh_req && io.UpRXREQ.Opcode === ReadShared.U
     fresh_read_unique := fresh_req && io.UpRXREQ.Opcode === ReadUnique.U && io.UpRXREQ.ExpCompData
   }
@@ -921,7 +921,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
   io.earlyDSReadEligible.foreach { eligible =>
     // ReadOnce may start the SRAM early but still returns without a hint.
-    eligible := (fresh_read_once.getOrElse(false.B) || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
+    eligible := (fresh_read_once || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
     io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
     early_ds_read_accepted := eligible && io.earlyDSReadReady.get
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
@@ -929,8 +929,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
       assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
       assert(!tshr_dealloc)
-      assert((paramL2.enableHOHA.B && rbeREQ.io.out.bits.Opcode === ReadOnce.U) ||
-        rbeREQ.io.out.bits.Opcode === ReadShared.U ||
+      assert(rbeREQ.io.out.bits.Opcode === ReadOnce.U || rbeREQ.io.out.bits.Opcode === ReadShared.U ||
         (rbeREQ.io.out.bits.Opcode === ReadUnique.U && rbeREQ.io.out.bits.ExpCompData &&
          MetaState.atLeastU(io.fromDir.META.state)))
     }

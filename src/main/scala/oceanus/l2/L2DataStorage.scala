@@ -248,8 +248,7 @@ class DataStorageSRAM(implicit val p: Parameters) extends Module with HasL2Param
 // HOHA gives open slots to registered reads. A WB can use an SRAM launch
 // cycle, but only once while a read waits. A fresh S4 hit can take an
 // open slot before a WB if neither registered read class is waiting.
-// Ordinary and ahead reads alternate when both remain pending. With HOHA
-// disabled, WB wins until a read reaches its starvation threshold.
+// Ordinary and ahead reads alternate when both remain pending.
 //
 // MCP2 read flow:
 //   cycle N:   grant → capture issuedReq_r and assert ArbComp
@@ -271,7 +270,7 @@ class DataStorageSRAM(implicit val p: Parameters) extends Module with HasL2Param
 class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
 
   val io = IO(new Bundle {
-    val allocationOrder = Option.when(paramL2.enableHOHA)(Input(L2TSHRAge.matrix(nMSHR)))
+    val allocationOrder = Input(L2TSHRAge.matrix(nMSHR))
     val fromTSHR = Input(Vec(nMSHR, new L2DataStorage.PathTSHRToDataStorage))
     val earlyRead = Option.when(paramL2.enableEarlyDSRead)(Flipped(Decoupled(new L2DataStorage.EarlyRead)))
     val toTSHR   = Output(Vec(nMSHR, new L2DataStorage.PathDataStorageToTSHR))
@@ -321,125 +320,52 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   val anyLevel2  = anyRd || anyAheadRd
 
   // ── Class arbitration ─────────────────────────────────────────────
-  // The S4 hit can pass an unaccepted WB only with HOHA. Neither policy
-  // may displace a registered read or change the SRAM launch cadence.
+  // A fresh S4 hit can pass an unaccepted WB. Its SRAM launch leaves
+  // the next arbitration slot available to the waiting writer.
   io.earlyRead.foreach { early =>
-    val slotOpen = canIssue && !anyLevel2
-    early.ready := (if (paramL2.enableHOHA) slotOpen else slotOpen && !anyWb)
+    early.ready := canIssue && !anyLevel2
   }
   val grantEarlyRd = io.earlyRead.map(_.fire).getOrElse(false.B)
-  val grantWb = Wire(Bool())
-  val grantRd = Wire(Bool())
-  val grantAheadRd = Wire(Bool())
   val rawAnyRd = rawRdMask.orR
   val rawAnyAheadRd = rawAheadRdMask.orR
-  val rawLevel2WinIsRd = Wire(Bool())
 
-  if (paramL2.enableHOHA) {
-    // Read requests are masked during an SRAM launch, but a WB can be
-    // accepted there. Count that bypass using the raw read requests so a
-    // train of writes cannot keep all future read slots masked.
-    val rawReadPending = rawAnyRd || rawAnyAheadRd
-    val ds_read_owed = RegInit(false.B)
-    val ds_ahead_turn = RegInit(false.B)
+  // Read requests are masked during an SRAM launch, but a WB can be
+  // accepted there. Count that bypass using the raw read requests so a
+  // train of writes cannot keep all future read slots masked.
+  val rawReadPending = rawAnyRd || rawAnyAheadRd
+  val ds_read_owed = RegInit(false.B)
+  val ds_ahead_turn = RegInit(false.B)
 
-    val wbWins = anyWb && !grantEarlyRd && (!rawReadPending || (sramEn_r && !ds_read_owed))
+  val grantWb = anyWb && !grantEarlyRd && (!rawReadPending || (sramEn_r && !ds_read_owed))
 
-    // Select the read payload in parallel with the SRAM eligibility check.
-    rawLevel2WinIsRd := rawAnyRd && (!rawAnyAheadRd || !ds_ahead_turn)
+  // Select the read payload in parallel with the SRAM eligibility check.
+  val rawLevel2WinIsRd = rawAnyRd && (!rawAnyAheadRd || !ds_ahead_turn)
 
-    grantWb := wbWins
-    grantRd := anyRd && (!anyAheadRd || !ds_ahead_turn)
-    grantAheadRd := anyAheadRd && (!anyRd || ds_ahead_turn)
-    when (!rawReadPending || grantRd || grantAheadRd) {
-      ds_read_owed := false.B
-    }.elsewhen (grantWb) {
-      ds_read_owed := true.B
-    }
-    when (grantRd || grantAheadRd) {
-      ds_ahead_turn := grantRd
-    }
-
-    when (RegNext(grantEarlyRd && anyWb, false.B)) {
-      assert(!anyWb || grantWb, "DataStorage: early read delayed a waiting WB twice")
-    }
-    assert(!(grantWb && rawReadPending && ds_read_owed),
-      "DataStorage: second WB bypass while a read is owed")
-    assert(!(canIssue && rawReadPending && !(grantRd || grantAheadRd)),
-      "DataStorage: missed a free read slot")
-
-    XSPerfAccumulate("ds_wb_bypass", grantWb && rawReadPending)
-    XSPerfAccumulate("ds_read_owed", ds_read_owed && rawReadPending)
-  } else {
-    val MAX_AGE = 15.U(4.W)
-    // ── Starvation counters ───────────────────────────────────────────
-    val ageRd      = RegInit(0.U(4.W))
-    val ageAheadRd = RegInit(0.U(4.W))
-
-    val rdStarved      = anyRd      && (ageRd      === MAX_AGE)
-    val aheadRdStarved = anyAheadRd && (ageAheadRd === MAX_AGE)
-    val anyStarved     = rdStarved || aheadRdStarved
-
-    val bothStarvedToggle = RegInit(false.B)
-    when(rdStarved && aheadRdStarved) { bothStarvedToggle := !bothStarvedToggle }
-
-    // ── Level-2 winner selection ──────────────────────────────────────
-    val rdWinsAge     = anyRd && (!anyAheadRd || (ageRd >= ageAheadRd))
-    val level2WinIsRd = Mux(rdStarved && aheadRdStarved,
-      bothStarvedToggle,
-      Mux(anyStarved, rdStarved, rdWinsAge))
-
-    val rawRdStarved  = rawAnyRd && (ageRd === MAX_AGE)
-    val rawAheadRdStarved = rawAnyAheadRd && (ageAheadRd === MAX_AGE)
-    val rawAnyStarved = rawRdStarved || rawAheadRdStarved
-    val rawRdWinsAge  = rawAnyRd && (!rawAnyAheadRd || (ageRd >= ageAheadRd))
-    // This choice is relevant only on a real read launch, where raw and gated
-    // request presence are identical. It keeps launch eligibility out of the mux.
-    rawLevel2WinIsRd := Mux(rawRdStarved && rawAheadRdStarved,
-      bothStarvedToggle,
-      Mux(rawAnyStarved, rawRdStarved, rawRdWinsAge))
-
-    // ── Level-1 vs Level-2 ───────────────────────────────────────────
-    val wbWins = anyWb && !anyStarved
-
-    grantWb := canIssueWb &&  wbWins && anyWb
-    grantRd := canIssue && !wbWins && anyLevel2 &&  level2WinIsRd && anyRd
-    grantAheadRd := canIssue && !wbWins && anyLevel2 && !level2WinIsRd && anyAheadRd
-
-    // ── Update starvation counters ────────────────────────────────────
-    def incrCapped(x: UInt, cond: Bool): UInt =
-      Mux(cond && (x < MAX_AGE), x + 1.U, x)
-
-    when(grantWb) {
-      ageRd      := incrCapped(ageRd,      anyRd)
-      ageAheadRd := incrCapped(ageAheadRd, anyAheadRd)
-    }.elsewhen(grantRd) {
-      ageRd      := 0.U
-      ageAheadRd := incrCapped(ageAheadRd, anyAheadRd)
-    }.elsewhen(grantAheadRd) {
-      ageAheadRd := 0.U
-      ageRd      := incrCapped(ageRd, anyRd)
-    }.otherwise {
-      ageRd      := incrCapped(ageRd,      anyRd)
-      ageAheadRd := incrCapped(ageAheadRd, anyAheadRd)
-    }
-
-    assert(!(grantWb && ageRd      === MAX_AGE && anyRd),
-      "DataStorage: DSBufRd starved beyond MAX_AGE")
-    assert(!(grantWb && ageAheadRd === MAX_AGE && anyAheadRd),
-      "DataStorage: DSBufAheadRd starved beyond MAX_AGE")
-    assert(!(grantRd && ageAheadRd === MAX_AGE && anyAheadRd),
-      "DataStorage: DSBufAheadRd starved beyond MAX_AGE (behind Rd)")
-
-    XSPerfAccumulate("ds_starve_rd",       rdStarved)
-    XSPerfAccumulate("ds_starve_aheadRd",  aheadRdStarved)
-    XSPerfAccumulate("ds_age_rd_max",      anyRd      && ageRd      === MAX_AGE)
-    XSPerfAccumulate("ds_age_aheadRd_max", anyAheadRd && ageAheadRd === MAX_AGE)
+  val grantRd = anyRd && (!anyAheadRd || !ds_ahead_turn)
+  val grantAheadRd = anyAheadRd && (!anyRd || ds_ahead_turn)
+  when (!rawReadPending || grantRd || grantAheadRd) {
+    ds_read_owed := false.B
+  }.elsewhen (grantWb) {
+    ds_read_owed := true.B
+  }
+  when (grantRd || grantAheadRd) {
+    ds_ahead_turn := grantRd
   }
 
+  when (RegNext(grantEarlyRd && anyWb, false.B)) {
+    assert(!anyWb || grantWb, "DataStorage: early read delayed a waiting WB twice")
+  }
+  assert(!(grantWb && rawReadPending && ds_read_owed),
+    "DataStorage: second WB bypass while a read is owed")
+  assert(!(canIssue && rawReadPending && !(grantRd || grantAheadRd)),
+    "DataStorage: missed a free read slot")
+
+  XSPerfAccumulate("ds_wb_bypass", grantWb && rawReadPending)
+  XSPerfAccumulate("ds_read_owed", ds_read_owed && rawReadPending)
+
   // ── Within-class arbitration ──────────────────────────────────────
-  // Writes and ahead reads always rotate on grant. Ordinary reads use
-  // either the slice allocation order or their own round-robin arbiter.
+  // Writes and ahead reads rotate on grant. Ordinary reads use the
+  // slice allocation order.
   private def roundRobin(mask: UInt, grant: Bool, name: String) = {
     val arb = Module(new HierarchicalFastArbiter(UInt(1.W), nMSHR, groupSize = 8, rotateOnBlock = false))
     arb.suggestName(name)
@@ -452,13 +378,12 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   }
   val wbRR = roundRobin(rawWbMask, grantWb, "dsWbRR")
   val aheadRdRR = roundRobin(rawAheadRdMask, grantAheadRd, "dsAheadRdRR")
-  val rdRR = Option.when(!paramL2.enableHOHA)(roundRobin(rawRdMask, grantRd, "dsRdRR"))
   val rrAheadRdDebug = RegInit(0.U(log2Ceil(nMSHR).W))
   val winWbOH = wbRR.io.chosenOH
-  val winRdOH = rdRR.map(_.io.chosenOH).getOrElse(L2TSHRAge.oldest(rawRdMask, io.allocationOrder.get))
+  val winRdOH = L2TSHRAge.oldest(rawRdMask, io.allocationOrder)
   val winAheadRdOH = aheadRdRR.io.chosenOH
   val winWb = wbRR.io.chosen
-  val winRd = rdRR.map(_.io.chosen).getOrElse(OHToUInt(winRdOH))
+  val winRd = OHToUInt(winRdOH)
   val winAheadRd = aheadRdRR.io.chosen
 
   anyGrant := grantWb || grantRd || grantAheadRd || grantEarlyRd
@@ -469,11 +394,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   // Capture the RR choice independently of the late early-read veto.
   // Only wbPending qualifies the captured winner in the following cycle.
   val winWbOH_r = RegInit(0.U(nMSHR.W))
-  if (paramL2.enableHOHA) {
-    winWbOH_r := winWbOH
-  } else {
-    when (grantWb) { winWbOH_r := winWbOH }
-  }
+  winWbOH_r := winWbOH
 
   val readLaunchWinnerOH = Mux(rawLevel2WinIsRd, winRdOH, winAheadRdOH)
   val launchWinnerOH = Mux(wbPending, winWbOH_r, readLaunchWinnerOH)

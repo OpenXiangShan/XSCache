@@ -23,8 +23,8 @@ class L2DataOffer(implicit val p: Parameters) extends Bundle with HasCCHIParamet
 class L2DataSchedule(implicit p: Parameters) extends Bundle {
   val ordinary = Valid(new L2DataOffer)
   val direct = Valid(new L2DataOffer)
-  val preferOrdinary = Option.when(p(L2ParamsKey).enableHOHA)(Output(Bool()))
-  val directPressure = Option.when(p(L2ParamsKey).enableHOHA)(Output(Bool()))
+  val preferOrdinary = Output(Bool())
+  val directPressure = Output(Bool())
   val bookDirect = Input(Bool())
   val bookOrdinary = Input(Bool())
 }
@@ -98,7 +98,7 @@ object L2UpTXDAT {
 // DCache and Type-4 traffic. A booking retains the TSHR, not a copy of its data.
 class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
-    val allocationOrder = Option.when(p(L2ParamsKey).enableHOHA)(Input(L2TSHRAge.matrix(numTSHRs)))
+    val allocationOrder = Input(L2TSHRAge.matrix(numTSHRs))
     val tshr = Vec(numTSHRs, new L2UpTXDATLane)
     val schedule = new L2DataSchedule
     val UpTXDAT = Decoupled(new FlitDnDAT)
@@ -123,16 +123,7 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
   val ordinary_owner_oh = RegInit(0.U(numTSHRs.W))
   // Charge service at nomination. A held offer keeps its owner while
   // other candidates age, even if the global scheduler is backpressured.
-  val ordinary_select_oh = if (p(L2ParamsKey).enableHOHA) {
-    L2TSHRAge.oldestWaiting(ordinary_candidates, !ordinary_owner_oh.orR)
-  } else {
-    val ordinary_rr_mask = RegInit(0.U(numTSHRs.W))
-    val selected = L2UpTXDAT.select(ordinary_candidates, ordinary_rr_mask)
-    when (!ordinary_owner_oh.orR && ordinary_candidates.orR) {
-      ordinary_rr_mask := L2UpTXDAT.nextMask(selected)
-    }
-    selected
-  }
+  val ordinary_select_oh = L2TSHRAge.oldestWaiting(ordinary_candidates, !ordinary_owner_oh.orR)
   val ordinary_fire = io.UpTXDAT.fire && !beat_upper_owner_oh.orR && !reservation_s3_oh.orR
 
   when (io.schedule.bookOrdinary || ordinary_fire) {
@@ -151,16 +142,7 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
   val direct_has_backlog = RegNext(direct_candidates.orR, false.B)
   val direct_bypass = !direct_has_backlog && (direct_eligible & direct_launch_oh).orR
   val direct_pending_oh = RegInit(0.U(numTSHRs.W))
-  val direct_select_oh = if (p(L2ParamsKey).enableHOHA) {
-    L2TSHRAge.oldest(direct_candidates, io.allocationOrder.get)
-  } else {
-    val direct_rr_mask = RegInit(0.U(numTSHRs.W))
-    val selected = L2UpTXDAT.select(direct_candidates, direct_rr_mask)
-    when (!direct_pending_oh.orR && direct_candidates.orR && !direct_bypass) {
-      direct_rr_mask := L2UpTXDAT.nextMask(selected)
-    }
-    selected
-  }
+  val direct_select_oh = L2TSHRAge.oldest(direct_candidates, io.allocationOrder)
   val direct_owner_oh = Mux(direct_pending_oh.orR, direct_pending_oh, direct_launch_oh)
 
   when (io.schedule.bookDirect) {
@@ -184,7 +166,7 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
     Mux1H(owner, cycles)
   }
 
-  if (p(L2ParamsKey).enableHOHA && precise) {
+  if (precise) {
     // Only two decisions cross the slice boundary. Counts and ages refer
     // to the same preceding cycle. A launch bypass has no prior backlog,
     // hence age zero; keep the DS launch out of the score comparison.
@@ -203,11 +185,11 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
     }
     val ordinary_load = registeredLoad(ordinary_candidates)
     val direct_load = registeredLoad(direct_candidates)
-    io.schedule.preferOrdinary.get := (ordinary_age +& ordinary_load) >= (direct_age +& direct_load)
-    io.schedule.directPressure.get := direct_load >= 8.U
+    io.schedule.preferOrdinary := (ordinary_age +& ordinary_load) >= (direct_age +& direct_load)
+    io.schedule.directPressure := direct_load >= 8.U
   } else {
-    io.schedule.preferOrdinary.foreach(_ := false.B)
-    io.schedule.directPressure.foreach(_ := false.B)
+    io.schedule.preferOrdinary := false.B
+    io.schedule.directPressure := false.B
   }
 
   // -- Slice nominations and global booking feedback ------------------
@@ -307,14 +289,12 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
   // -- Per-slice class selection and fairness -------------------------
   // Ordinary pairs normally transmit immediately. If a reservation blocks
   // the next start, or a blocked pair has waited eight cycles, allow it to
-  // compete for H+3. Both policies cap ordinary streaks at two. HOHA
-  // also compares the class scores and caps direct streaks at four.
-  // A lost arbitration retries the same class.
+  // compete for H+3. Break a tie in favor of the urgent ordinary pair.
+  // Under competition, cap streaks at four direct or two ordinary
+  // bookings. A lost arbitration retries the same class.
   if (precise) {
     val slice_wait_count = RegInit(VecInit(Seq.fill(numSlices)(0.U(4.W))))
-    val slice_direct_streak = Option.when(p(L2ParamsKey).enableHOHA) {
-      RegInit(VecInit(Seq.fill(numSlices)(0.U(3.W))))
-    }
+    val slice_direct_streak = RegInit(VecInit(Seq.fill(numSlices)(0.U(3.W))))
     val slice_ordinary_streak = RegInit(VecInit(Seq.fill(numSlices)(0.U(2.W))))
     val slice_retry = RegInit(VecInit(Seq.fill(numSlices)(false.B)))
     val slice_retry_ordinary = Reg(Vec(numSlices, Bool()))
@@ -328,9 +308,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
           port_reservation_s2_oh(j).orR || port_reservation_s3_oh(j).orR)
       }.reduce(_ || _)
       val urgent = link.ordinary.valid && (next_busy || (slice_wait_count(s)(3) && unavailable))
-      val allow_ordinary = if (p(L2ParamsKey).enableHOHA) {
-        !slice_ordinary_streak(s)(1) && (link.preferOrdinary.get || slice_direct_streak.get(s)(2))
-      } else !slice_ordinary_streak(s)(1)
+      val allow_ordinary = !slice_ordinary_streak(s)(1) && (link.preferOrdinary || slice_direct_streak(s)(2))
       slice_use_ordinary(s) := Mux(slice_retry(s), slice_retry_ordinary(s),
         urgent && (allow_ordinary || !link.direct.valid))
       slice_retry(s) := (slice_use_ordinary(s) || link.direct.valid) && !slice_booked(s)
@@ -339,13 +317,11 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
       val immediate = io.slice(s).ready && !io.slice(s).bits.DataID.orR && !slice_busy_s3(s)
       when (immediate || link.bookOrdinary || !link.ordinary.valid) {
         slice_wait_count(s) := 0.U
-        slice_direct_streak.foreach(_(s) := 0.U)
+        slice_direct_streak(s) := 0.U
       }.otherwise {
         when (!slice_wait_count(s)(3)) { slice_wait_count(s) := slice_wait_count(s) + 1.U }
-        slice_direct_streak.foreach { streak =>
-          when (link.bookDirect && !streak(s)(2)) {
-            streak(s) := streak(s) + 1.U
-          }
+        when (link.bookDirect && !slice_direct_streak(s)(2)) {
+          slice_direct_streak(s) := slice_direct_streak(s) + 1.U
         }
       }
       when (link.bookDirect || !link.direct.valid) {
@@ -384,10 +360,10 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
     }).asUInt
     val book = booking_candidates.orR && !port_reservation_s1_oh(j).orR
     val booking_rr_oh = L2UpTXDAT.select(booking_candidates, port_booking_rr_mask(j))
-    val booking_select_oh = if (p(L2ParamsKey).enableHOHA && precise && numSlices == 2 && numPorts == 1) {
+    val booking_select_oh = if (precise && numSlices == 2 && numPorts == 1) {
       // Two homes share one DCache. A uniquely congested home can take
       // two extra bookings before the other home gets its normal turn.
-      val pressure = VecInit(io.schedule.map(_.directPressure.get)).asUInt
+      val pressure = VecInit(io.schedule.map(_.directPressure)).asUInt
       val extra = RegInit(0.U(2.W))
       val override_rr = booking_candidates.andR && pressure.xorR && !(pressure & booking_rr_oh).orR && extra < 2.U
       when (book) { extra := Mux(override_rr, extra + 1.U, 0.U) }
@@ -465,7 +441,7 @@ class L2UpTXDATGlobal(numSlices: Int, portNIDs: Seq[Int], numHintPorts: Int, pre
 class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int)
                          (implicit p: Parameters) extends Module {
   val io = IO(new Bundle {
-    val allocationOrder = Option.when(p(L2ParamsKey).enableHOHA)(Input(L2TSHRAge.matrix(numTSHRs)))
+    val allocationOrder = Input(L2TSHRAge.matrix(numTSHRs))
     val tshr = Vec(numTSHRs, new L2TSHRReturnPort(layout.paired))
     val out = new L2SliceReturnPort(layout)
   })
@@ -480,21 +456,21 @@ class L2SliceReturnFabric(layout: L2UpstreamLayout, sliceIdx: Int, numTSHRs: Int
     fastArb(io.tshr.map(_.beat.get), io.out.primary.data, Some("TSHRsToUpTXDAT"))
   } else if (!layout.affinity) {
     val sharedScheduler = Module(new L2UpTXDATLocal(numTSHRs, layout.enableL1Hint))
-    sharedScheduler.io.allocationOrder.foreach(_ := io.allocationOrder.get)
+    sharedScheduler.io.allocationOrder := io.allocationOrder
     sharedScheduler.io.tshr.zip(io.tshr).foreach { case (input, port) => input <> port.lane.get }
     io.out.primary.data <> sharedScheduler.io.UpTXDAT
     io.out.primary.schedule.get <> sharedScheduler.io.schedule
   } else {
     // -- Independent local schedulers -----------------------------------
     val dcScheduler = Module(new L2UpTXDATLocal(numTSHRs, layout.enableL1Hint))
-    dcScheduler.io.allocationOrder.foreach(_ := io.allocationOrder.get)
+    dcScheduler.io.allocationOrder := io.allocationOrder
     io.out.primary.data <> dcScheduler.io.UpTXDAT
     io.out.primary.schedule.get <> dcScheduler.io.schedule
 
     val type4Scheduler = Option.when(layout.separateType4)(Module(new L2UpTXDATLocal(numTSHRs, precise = false)))
     type4Scheduler.foreach { scheduler =>
       // The Type-4 lane never nominates a direct hit.
-      scheduler.io.allocationOrder.foreach(_ := 0.U)
+      scheduler.io.allocationOrder := 0.U
       io.out.type4.get.data <> scheduler.io.UpTXDAT
       io.out.type4.get.schedule.get <> scheduler.io.schedule
     }

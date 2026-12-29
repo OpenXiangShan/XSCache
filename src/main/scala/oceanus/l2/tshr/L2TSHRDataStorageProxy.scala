@@ -106,7 +106,7 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val wb_locked = Input(Bool())
     val wb_cancel = Input(Bool())
     val wb_aux = Input(Bool())
-    // The preceding cycle's writeback request was granted, in either mode.
+    // The preceding cycle's writeback request was granted.
     val wb_accepted_q = Output(Bool())
     val wb_done = Output(Bool())
 
@@ -596,16 +596,12 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
   assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
   assert(io.wb_accepted_q === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
 
-  if (paramL2.enableHOHA) {
-    // Predict both outcomes from the same current state. The registered
-    // WB winner selects the visible state, with no extra cycle for a grant,
-    // cancellation, new dirty beat, or completion of an older write.
-    val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
-    val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
-    state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
-  } else {
-    state_dsWrite := RegNext(writeNext(fromDS_DSBufWbArbComp), DSWriteFSM.init)
-  }
+  // Predict both outcomes from the same current state. The registered
+  // WB winner selects the visible state, with no extra cycle for a grant,
+  // cancellation, new dirty beat, or completion of an older write.
+  val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
+  val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
+  state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
   io.wb_done := state_dsWrite.Done
 
   assert(PopCount(state_dsWrite.asUInt) <= 1.U, "multiple active state in DSWriteFSM")

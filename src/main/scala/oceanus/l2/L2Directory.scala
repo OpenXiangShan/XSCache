@@ -295,7 +295,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
 
   val io = IO(new Bundle {
-    val allocationOrder = Option.when(paramL2.enableHOHA)(Input(L2TSHRAge.matrix(nMSHR)))
+    val allocationOrder = Input(L2TSHRAge.matrix(nMSHR))
     val toDir   = Input(Vec(nMSHR, new L2Directory.PathToDirectory))
     val fromDir = Output(Vec(nMSHR, new L2Directory.PathFromDirectory))
     val tshrIdle = Input(Vec(nMSHR, Bool()))
@@ -438,51 +438,30 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val anyDirWb = dirWbVec.asUInt.orR && !initActive
   val grantReplRd = req.fire
   val normalSlot = io.initialized && !grantReplRd
-  val grantDirWb = Wire(Bool())
-  val grantDirRd = Wire(Bool())
 
-  if (paramL2.enableHOHA) {
-    // Reserve a normal slot after seven replacement bypasses. A stalled
-    // head stays in its queue; ready depends only on registered state.
-    val dir_repl_bypasses = RegInit(0.U(3.W))
-    val dir_normal_turn = dir_repl_bypasses.andR
-    req.ready := io.initialized && !dir_normal_turn
-    when (grantReplRd && (anyDirRd || anyDirWb)) {
-      dir_repl_bypasses := dir_repl_bypasses + 1.U
-    }.otherwise {
-      dir_repl_bypasses := 0.U
-    }
-
-    // Read first on a new conflict. Repay the bypassed write on the next
-    // normal slot. A replacement read neither consumes nor clears this turn.
-    val dir_wb_owed = RegInit(false.B)
-    grantDirWb := normalSlot && anyDirWb && (!anyDirRd || dir_wb_owed)
-    grantDirRd := normalSlot && anyDirRd && (!anyDirWb || !dir_wb_owed)
-    when (grantDirRd || grantDirWb) {
-      dir_wb_owed := grantDirRd && anyDirWb
-    }
-    assert(!(dir_wb_owed && anyDirWb && grantDirRd), "Directory: write bypassed twice")
-
-    XSPerfAccumulate("dir_wb_bypass", grantDirRd && anyDirWb)
-    XSPerfAccumulate("dir_wb_repaid", grantDirWb && dir_wb_owed)
-  } else {
-    // Replacement always wins. Writes precede reads unless only the read
-    // has reached the original starvation threshold.
-    req.ready := io.initialized
-    val MAX_AGE = 15.U(4.W)
-    val ageWb = RegInit(0.U(4.W))
-    val ageRd = RegInit(0.U(4.W))
-    val wbStarved = anyDirWb && ageWb === MAX_AGE
-    val rdStarved = anyDirRd && ageRd === MAX_AGE
-    grantDirWb := normalSlot && anyDirWb && (!rdStarved || wbStarved)
-    grantDirRd := normalSlot && anyDirRd && !grantDirWb
-
-    def incrCapped(x: UInt, cond: Bool): UInt = Mux(cond && (x < MAX_AGE), x + 1.U, x)
-    ageWb := Mux(grantDirWb, 0.U, incrCapped(ageWb, anyDirWb))
-    ageRd := Mux(grantDirRd, 0.U, incrCapped(ageRd, anyDirRd))
-    XSPerfAccumulate("starve_wb", wbStarved)
-    XSPerfAccumulate("starve_rd", rdStarved)
+  // Reserve a normal slot after seven replacement bypasses. A stalled
+  // head stays in its queue; ready depends only on registered state.
+  val dir_repl_bypasses = RegInit(0.U(3.W))
+  val dir_normal_turn = dir_repl_bypasses.andR
+  req.ready := io.initialized && !dir_normal_turn
+  when (grantReplRd && (anyDirRd || anyDirWb)) {
+    dir_repl_bypasses := dir_repl_bypasses + 1.U
+  }.otherwise {
+    dir_repl_bypasses := 0.U
   }
+
+  // Read first on a new conflict. Repay the bypassed write on the next
+  // normal slot. A replacement read neither consumes nor clears this turn.
+  val dir_wb_owed = RegInit(false.B)
+  val grantDirWb = normalSlot && anyDirWb && (!anyDirRd || dir_wb_owed)
+  val grantDirRd = normalSlot && anyDirRd && (!anyDirWb || !dir_wb_owed)
+  when (grantDirRd || grantDirWb) {
+    dir_wb_owed := grantDirRd && anyDirWb
+  }
+  assert(!(dir_wb_owed && anyDirWb && grantDirRd), "Directory: write bypassed twice")
+
+  XSPerfAccumulate("dir_wb_bypass", grantDirRd && anyDirWb)
+  XSPerfAccumulate("dir_wb_repaid", grantDirWb && dir_wb_owed)
 
   val idleSlot = normalSlot && !anyDirWb && !anyDirRd
 
@@ -490,15 +469,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // borrows S1. Without that probe, keep S1 for the head's own early read.
   // Use the same choice for both grant and address, even on a merge.
   val s2_probe = if (paramL2.enableSpeculativeDirRead) RegInit(false.B) else false.B
-  def probeAddress(empty: Bool): Bool = if (paramL2.enableHOHA) empty || s2_probe else empty
+  def probeAddress(empty: Bool): Bool = empty || s2_probe
   val grantProbe = io.speculativeDirRead.map { probe =>
     val early = io.earlyDirRead.get
     assert(!probe.empty || !early.valid)
-    if (paramL2.enableHOHA) probe.valid && idleSlot && probeAddress(probe.empty)
-    else {
-      assert(!probe.valid || probe.empty)
-      probe.valid && idleSlot
-    }
+    probe.valid && idleSlot && probeAddress(probe.empty)
   }.getOrElse(false.B)
   if (paramL2.enableSpeculativeDirRead) s2_probe := grantProbe
 
@@ -527,14 +502,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
 
   val winDirWbOH = hierarchicalRoundRobinOneHot(rrDirWbUpper, dirWbVec.asUInt, nMSHR)
-  val winDirRdOH = if (paramL2.enableHOHA) {
-    L2TSHRAge.oldest(dirRdVec.asUInt, io.allocationOrder.get)
-  } else {
-    val rrDirRdUpper = RegInit(0.U(idxW.W))
-    val winner = hierarchicalRoundRobinOneHot(rrDirRdUpper, dirRdVec.asUInt, nMSHR)
-    when (grantDirRd) { rrDirRdUpper := oneHotToIndex(winner, nMSHR) }
-    winner
-  }
+  val winDirRdOH = L2TSHRAge.oldest(dirRdVec.asUInt, io.allocationOrder)
   val winDirWb = oneHotToIndex(winDirWbOH, nMSHR)
   val winDirRd = oneHotToIndex(winDirRdOH, nMSHR)
   when(grantDirWb)  { rrDirWbUpper := winDirWb }
@@ -626,7 +594,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // The engine freezes the hint one cycle before S1. A same-set replacement
   // in S2..S4 or publishing on that freeze edge can supersede it. A held
   // head can outlive this window, so always refresh it from the S3 row.
-  val dir_repl_held = if (paramL2.enableHOHA) RegNext(req.valid && !req.ready, false.B) else false.B
+  val dir_repl_held = RegNext(req.valid && !req.ready, false.B)
   val previousCommit = RegNext(s4_isRepl, false.B)
   val lastSet = payloadNext(s4_set)
   val mayChange = dir_repl_held || (s2_isRepl && s2_set === req.bits.set) ||
@@ -704,8 +672,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   assert(!(s2_valid && (tagWriteValidLaunch_s1 || metaWriteValidLaunch_s1)))
   if (paramL2.enableSpeculativeDirRead) {
     when (grantProbe) {
-      val canOverlap = if (paramL2.enableHOHA) bindProbe else false.B
-      assert((!anyGrant || canOverlap) && io.initialized)
+      assert((!anyGrant || bindProbe) && io.initialized)
     }
     when (s2_probe) { assert(s2_valid && !s2_isRepl) }
     when (bindProbe && grantDirWb) {
