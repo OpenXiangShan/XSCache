@@ -75,7 +75,6 @@ Usage: TestTop_L2Top [<--option> <values>]
   })
   varArgs.trimToSize()
 
-  val grhsimAssertionMessageFallback = varArgs.contains("--l2-grhsim-assertion-fallback")
   varArgs = varArgs.filterNot(_ == "--l2-grhsim-assertion-fallback")
 
   require(numSlices >= 1 && numSlices <= 4, s"Unsupported slice count $numSlices under eSAM")
@@ -89,8 +88,7 @@ Usage: TestTop_L2Top [<--option> <values>]
   val config = new Config((_, _, _) => {
     case L2ParamsKey => L2Params (
       physicalAddrWidth = 48,
-      mshrSize = 8,
-      grhsimAssertionMessageFallback = grhsimAssertionMessageFallback
+      mshrSize = 8
     )
     case CHIParametersKey => CHIParameters (
       issue = EnumCHIIssue.E,
