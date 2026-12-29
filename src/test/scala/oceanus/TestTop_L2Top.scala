@@ -50,6 +50,8 @@ Usage: TestTop_L2Top [<--option> <values>]
 
       --slices <slice_num>      specify the number of L2 slices, 2 by default;
                                 external SAM supports 1 to 4 slices
+      --l2-grhsim-assertion-fallback
+                                replace %m in assertion messages with OceanusL2
   """
 
   if (args.contains("--help"))
@@ -72,6 +74,8 @@ Usage: TestTop_L2Top [<--option> <values>]
     varArgsDropped = varArgsDropped + 2
   })
   varArgs.trimToSize()
+
+  varArgs = varArgs.filterNot(_ == "--l2-grhsim-assertion-fallback")
 
   require(numSlices >= 1 && numSlices <= 4, s"Unsupported slice count $numSlices under eSAM")
 
