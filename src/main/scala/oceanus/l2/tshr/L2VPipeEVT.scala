@@ -262,5 +262,5 @@ class L2VPipeEVT(
   } .otherwise {
     stallCycles := 0.U
   }
-  assert(stallCycles < 64.U, "EVT vPipe @ %m commit starved by peer meta writes")
+  assert(stallCycles < 64.U, l2AssertionMessage("EVT vPipe @ %m commit starved by peer meta writes"))
 }

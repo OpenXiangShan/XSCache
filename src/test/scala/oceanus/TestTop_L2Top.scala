@@ -50,6 +50,8 @@ Usage: TestTop_L2Top [<--option> <values>]
 
       --slices <slice_num>      specify the number of L2 slices, 2 by default;
                                 external SAM supports 1 to 4 slices
+      --l2-grhsim-assertion-fallback
+                                replace %m in assertion messages with OceanusL2
   """
 
   if (args.contains("--help"))
@@ -73,6 +75,9 @@ Usage: TestTop_L2Top [<--option> <values>]
   })
   varArgs.trimToSize()
 
+  val grhsimAssertionMessageFallback = varArgs.contains("--l2-grhsim-assertion-fallback")
+  varArgs = varArgs.filterNot(_ == "--l2-grhsim-assertion-fallback")
+
   require(numSlices >= 1 && numSlices <= 4, s"Unsupported slice count $numSlices under eSAM")
 
   val l2cfg = new L2Configuration(
@@ -84,7 +89,8 @@ Usage: TestTop_L2Top [<--option> <values>]
   val config = new Config((_, _, _) => {
     case L2ParamsKey => L2Params (
       physicalAddrWidth = 48,
-      mshrSize = 8
+      mshrSize = 8,
+      grhsimAssertionMessageFallback = grhsimAssertionMessageFallback
     )
     case CHIParametersKey => CHIParameters (
       issue = EnumCHIIssue.E,

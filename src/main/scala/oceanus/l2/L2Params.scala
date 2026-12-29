@@ -61,6 +61,9 @@ import utility.Code
   * Payload pruning only removes reset from Directory/DataStorage data qualified
   * by resettable valid state.
   *
+  * grhsimAssertionMessageFallback replaces %m in assertion messages with a
+  * static OceanusL2 label. It defaults false and does not change assertion predicates.
+  *
   * These are case-class defaults, not the release-top overrides. Top_L2Top uses
   * 8 ways, 1024 sets, 32 TSHRs by default, ECC enabled, and MBIST enabled.
   */
@@ -111,6 +114,7 @@ case class L2Params(
     enableL1Hint: Boolean = true,
     // Probe the Directory for an incoming REQ that becomes the next SKID head.
     enableSpeculativeDirRead: Boolean = true,
+    grhsimAssertionMessageFallback: Boolean = false,
 ) {
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
       "Speculative Directory reads require a REQ SKID and early Directory admission")
@@ -151,6 +155,8 @@ trait HasL2Params extends HasCHIParameters {
     def encDataPadBits = 0
     def cacheParams = paramL2
     def enableDataECC = paramL2.enableDataECC
+    def l2AssertionMessage(message: String): String =
+      if (paramL2.grhsimAssertionMessageFallback) message.replace("%m", "OceanusL2") else message
 
     require(paramCHI.dataWidth == 256, "L2 requires CHI data width to be 256 bits")
 }

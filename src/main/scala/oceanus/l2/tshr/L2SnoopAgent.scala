@@ -381,45 +381,45 @@ class L2SnoopAgent(val sliceNum: Int)(implicit val p: Parameters) extends Module
 
   when (acceptSNP) {
     assert(!slotSNPValid,
-      s"L2SnoopAgent @ %m: SNP slot accepted a new uop while occupied")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: SNP slot accepted a new uop while occupied"))
     assert(PopCount(uopBits(io.uopFromSNP.bits)) === 1.U,
-      s"L2SnoopAgent @ %m: accepted invalid or multi-hot SNP uop")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: accepted invalid or multi-hot SNP uop"))
   }
   when (acceptREQ) {
     assert(!slotREQValid,
-      s"L2SnoopAgent @ %m: REQ slot accepted a new uop while occupied")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: REQ slot accepted a new uop while occupied"))
     assert(PopCount(uopBits(io.uopFromREQ.bits)) === 1.U,
-      s"L2SnoopAgent @ %m: accepted invalid or multi-hot REQ uop")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: accepted invalid or multi-hot REQ uop"))
   }
   when (startService) {
     assert(io.tshr_dirResult.state === L2Directory.MetaState.I ||
            io.tshr_dirResult.state === L2Directory.MetaState.S ||
            io.tshr_dirResult.state === L2Directory.MetaState.US ||
            io.tshr_dirResult.state === L2Directory.MetaState.UU,
-      s"L2SnoopAgent @ %m: started service with illegal directory state")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: started service with illegal directory state"))
     assert(io.tshr_dirResult.hit || !startNeedSnoop,
-      s"L2SnoopAgent @ %m: missed directory line requested an upstream snoop")
+      l2AssertionMessage(s"L2SnoopAgent @ %m: missed directory line requested an upstream snoop"))
   }
 
   assert(!(rspMatch && datMatch),
-    s"L2SnoopAgent @ %m: matched dataless and data response in the same cycle")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: matched dataless and data response in the same cycle"))
 
   assert(!(serviceOpcode === CCHIOpcode.SnpMakeInvalid.U && (datBeat0 || datBeat2)),
-    s"L2SnoopAgent @ %m: received SnpRespData for an L2-emitted SnpMakeInvalid; a MakeInvalid snoop must never return data")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: received SnpRespData for an L2-emitted SnpMakeInvalid; a MakeInvalid snoop must never return data"))
   assert(PopCount(Seq(serviceFromSNP, serviceFromREQ)) <= 1.U,
-    s"L2SnoopAgent @ %m: service latched multiple sources")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: service latched multiple sources"))
   assert(!busy || PopCount(Seq(serviceFromSNP, serviceFromREQ)) === 1.U,
-    s"L2SnoopAgent @ %m: service did not retain its source")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: service did not retain its source"))
   assert(!(datBeat0 && seenData0),
-    s"L2SnoopAgent @ %m: duplicated SnpRespData DataID 0")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: duplicated SnpRespData DataID 0"))
   assert(!(datBeat2 && seenData2),
-    s"L2SnoopAgent @ %m: duplicated SnpRespData DataID 2")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: duplicated SnpRespData DataID 2"))
   assert(!(((datBeat0 && seenData2) || (datBeat2 && seenData0)) &&
            passDirtyReg =/= io.UpRXDAT.bits.Resp(2)),
     "L2SnoopAgent: SnpRespData PassDirty changed between data beats")
   assert(!(io.uopFromSNP.valid && !armedSNP && holdCountSNP >= 4.U),
-    s"L2SnoopAgent @ %m: SNP uop input valid stayed high after acceptance; deassert before reusing the request")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: SNP uop input valid stayed high after acceptance; deassert before reusing the request"))
   assert(!(io.uopFromREQ.valid && !armedREQ && holdCountREQ >= 4.U),
-    s"L2SnoopAgent @ %m: REQ uop input valid stayed high after acceptance; deassert before reusing the request")
+    l2AssertionMessage(s"L2SnoopAgent @ %m: REQ uop input valid stayed high after acceptance; deassert before reusing the request"))
 
 }

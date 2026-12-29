@@ -221,7 +221,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // CCHI Stash is supported only as a fire-and-forget prefetch hint: with ExpCompStash=1 the
   // completer owes the requester a CompStash on DnRSP, which this vPipe never issues.
   assert(!(rxreq_fire && (rxreq_stashshared || rxreq_stashunique) && rxreq.ExpCompStash),
-    "TSHR @ %m REQ vPipe received StashShared/StashUnique with ExpCompStash=1 (CompStash response unsupported)")
+    l2AssertionMessage("TSHR @ %m REQ vPipe received StashShared/StashUnique with ExpCompStash=1 (CompStash response unsupported)"))
 
   val rxevb = io.UpRXEVB.bits
   val rxevb_evictback = io.UpRXEVB.fire
@@ -454,9 +454,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
 
   // TODO: more state bits here
 
-  assert(!(rxreq_fire && w_snpresp0), "RXREQ fired on valid 'w_snpresp0' in TSHR @ %m REQ vPipe")
-  assert(!(rxreq_fire && w_snpresp2), "RXREQ fired on valid 'w_snpresp2' in TSHR @ %m REQ vPipe")
-  assert(!(rxreq_fire && s_snpcompack), "RXREQ fired on valid 's_snpcompack' in TSHR @ %m REQ vPipe")
+  assert(!(rxreq_fire && w_snpresp0), l2AssertionMessage("RXREQ fired on valid 'w_snpresp0' in TSHR @ %m REQ vPipe"))
+  assert(!(rxreq_fire && w_snpresp2), l2AssertionMessage("RXREQ fired on valid 'w_snpresp2' in TSHR @ %m REQ vPipe"))
+  assert(!(rxreq_fire && s_snpcompack), l2AssertionMessage("RXREQ fired on valid 's_snpcompack' in TSHR @ %m REQ vPipe"))
   // ----------------------------------------------------------------
 
   // -- State enchantment signals
@@ -507,10 +507,10 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   }
 
   assert(!(io.fromSA.SnpResp && io.fromSA.SnpNone),
-    "TSHR @ %m REQ vPipe received SnpResp and SnpNone together")
+    l2AssertionMessage("TSHR @ %m REQ vPipe received SnpResp and SnpNone together"))
   assert(!(io.fromSA.SnpNone &&
            (io.fromSA.SnpRespData0 || io.fromSA.SnpRespData2)),
-    "TSHR @ %m REQ vPipe received SnpNone and SnpRespData together")
+    l2AssertionMessage("TSHR @ %m REQ vPipe received SnpNone and SnpRespData together"))
 
   val sa_resp_last = sa_snpresp ||
                      sa_snprespdata0 && w_snpresp0 && !w_snpresp2 ||
@@ -674,7 +674,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.toPCreditPool.bits.pCrdType := p_retryack_pcrdtype
   io.toPCreditPool.bits.srcId := p_retryack_srcid
 
-  assert(!(io.fromPCreditPool && !w_dn_pcrdgrant), "P-Credit granted on non-retry state in TSHR @ %m REQ vPipe")
+  assert(!(io.fromPCreditPool && !w_dn_pcrdgrant), l2AssertionMessage("P-Credit granted on non-retry state in TSHR @ %m REQ vPipe"))
   // ----------------------------------------------------------------
 
   // -- Interactions with downstream CHI TXREQ channel
@@ -885,9 +885,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.DnTXREQ.bits.Opcode.get := txreq_opcode
   io.DnTXREQ.bits.Size.get := Mux(txreq_pcrdreturn, 0.U, txreq_size)
   assert(!(io.DnTXREQ.fire && io.DnTXREQ.bits.Opcode.get =/= CHI_PCrdReturn.U && io.DnTXREQ.bits.Size.get === 0.U),
-    "TSHR @ %m REQ vPipe issuing non-PCrdReturn TXREQ with Size=0")
+    l2AssertionMessage("TSHR @ %m REQ vPipe issuing non-PCrdReturn TXREQ with Size=0"))
   assert(!(io.DnTXREQ.fire && txreq_pcrdreturn && io.DnTXREQ.bits.TgtID.get =/= p_retryack_srcid),
-    "TSHR @ %m REQ vPipe issued PCrdReturn to a non-credit-provider target")
+    l2AssertionMessage("TSHR @ %m REQ vPipe issued PCrdReturn to a non-credit-provider target"))
   io.DnTXREQ.bits.Addr.get := Mux(txreq_pcrdreturn, 0.U, io.tshr_paddr)
   io.DnTXREQ.bits.NS.get := 0.U // TODO: confirm default NS value or NS mechanism
   io.DnTXREQ.bits.LikelyShared.get := Mux(txreq_pcrdreturn, 0.U, txreq_likelyshared)
@@ -1167,7 +1167,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     w_rd_up_compack := false.B
   }
 
-  assert(!(up_rxrsp_compack && !w_rd_up_compack), "Receiving upstream RXRSP CompAck on non-valid 'w_rd_up_compack' in TSHR @ %m REQ vPipe")
+  assert(!(up_rxrsp_compack && !w_rd_up_compack), l2AssertionMessage("Receiving upstream RXRSP CompAck on non-valid 'w_rd_up_compack' in TSHR @ %m REQ vPipe"))
 
   // T1-d (hitFastPathEarlyInactive): exact one-cycle-ahead free prediction: if
   // no bit is set the vPipe is free already; if the sole remaining bit is
@@ -1176,9 +1176,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // unpredicted timing.
   io.free_next := !active || (!active_tailless && w_rd_up_compack && up_rxrsp_compack)
   assert(!(dn_rxrsp_comp && !(w_rd_dn_comp || w_evict_dn_comp || w_evict_dn_compdbid)),
-    "TSHR @ %m REQ vPipe received downstream Comp on non-valid expectation")
+    l2AssertionMessage("TSHR @ %m REQ vPipe received downstream Comp on non-valid expectation"))
   assert(!(dn_rxdat_compdata && !(w_rd_dn_data0 || w_rd_dn_data2)),
-    "TSHR @ %m REQ vPipe received downstream CompData with no data expectation (mesh/protocol anomaly)")
+    l2AssertionMessage("TSHR @ %m REQ vPipe received downstream CompData with no data expectation (mesh/protocol anomaly)"))
   // ----------------------------------------------------------------
 
   // -- Interactions with TSHR local meta
@@ -2215,12 +2215,12 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   assert(!(rxevb_prefill_hit_need_data &&
            (evictback_peer_unlock_dir_immediate ||
             evictback_peer_unlock_ds_immediate)),
-    "TSHR @ %m conflict-hit EVB released peer locks before preserving data")
+    l2AssertionMessage("TSHR @ %m conflict-hit EVB released peer locks before preserving data"))
 
   assert(!((evictback_peer_unlock_dir_late ||
             evictback_peer_unlock_ds_late) &&
            p_prefill_hit && !prefill_hit_data_ready),
-    "TSHR @ %m conflict-hit EVB unlocked peer with incomplete preserved data")
+    l2AssertionMessage("TSHR @ %m conflict-hit EVB unlocked peer with incomplete preserved data"))
 
   if (configNonAgedDirArb) {
     // -- EVB Directory commit acknowledgement (non-aged Directory arbitration)
@@ -2236,7 +2236,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
       w_evict_peer_commit_dir := false.B
     }
     assert(!(io.self_unlock_dir_ack && !w_evict_peer_commit_dir),
-      "TSHR @ %m REQ vPipe received Directory commit ack while no EVB was waiting for it")
+      l2AssertionMessage("TSHR @ %m REQ vPipe received Directory commit ack while no EVB was waiting for it"))
 
     // Refiller side: a peer EVB host unlocked our refill commit; acknowledge once the
     // tag+meta commit lands in the Directory.
@@ -2290,6 +2290,6 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   io.blockRBE.REQ := active
 
   assert(!(rxevb_unsatisfied_evictback && active), 
-    "TSHR @ %m REQ vPipe passed unsatisfied EvictBack on active non-replace non-invalid transaction")
+    l2AssertionMessage("TSHR @ %m REQ vPipe passed unsatisfied EvictBack on active non-replace non-invalid transaction"))
   // ----------------------------------------------------------------
 }

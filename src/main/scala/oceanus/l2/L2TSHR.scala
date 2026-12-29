@@ -309,18 +309,18 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     local_peer_writes && meta_write_EVT_mask.state,
     local_peer_writes && meta_write_SNP_mask.state,
     local_req_writes && meta_write_REQ_mask.state
-  )) <= 1.U, "TSHR @ %m multiple active local writes on meta.state")
+  )) <= 1.U, l2AssertionMessage("TSHR @ %m multiple active local writes on meta.state"))
   assert(PopCount(Seq(
     local_peer_writes && meta_write_SA_mask.dirty,
     local_peer_writes && meta_write_EVT_mask.dirty,
     local_peer_writes && meta_write_SNP_mask.dirty,
     local_req_writes && meta_write_REQ_mask.dirty
-  )) <= 1.U, "TSHR @ %m multiple active local writes on meta.dirty")
+  )) <= 1.U, l2AssertionMessage("TSHR @ %m multiple active local writes on meta.dirty"))
 
-  assert(!(tshr_dealloc && meta_modified.asUInt.orR), "TSHR @ %m deallocated with un-committed modified meta")
+  assert(!(tshr_dealloc && meta_modified.asUInt.orR), l2AssertionMessage("TSHR @ %m deallocated with un-committed modified meta"))
 
   assert(!(meta_valid && meta.state =/= L2Directory.MetaState.I && !meta.hit),
-    "TSHR @ %m tracked state with stale miss hit-flag")
+    l2AssertionMessage("TSHR @ %m tracked state with stale miss hit-flag"))
 
   
   // TSHR Buffer
@@ -376,7 +376,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     tshr_buffer_2 := io.fromDS.DATA(511, 256)
   }
 
-  assert(!(tshr_dealloc && tshr_buffer_modified), "TSHR @ %m deallocated with un-committed modified data")
+  assert(!(tshr_dealloc && tshr_buffer_modified), l2AssertionMessage("TSHR @ %m deallocated with un-committed modified data"))
 
   when (tshr_buffer_wen_UpRXDAT_0) { tshr_buffer_0 := io.UpRXDAT.bits.Data }
   when (tshr_buffer_wen_UpRXDAT_2) { tshr_buffer_2 := io.UpRXDAT.bits.Data }
