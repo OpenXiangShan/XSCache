@@ -13,7 +13,7 @@ import oceanus.l2.L2Directory.MetaState
 import oceanus.chi.field.CHIFieldSize._
 import oceanus.chi.field.CHIFieldOrder._
 import oceanus.chi.field.CHIFieldMemAttr._
-import oceanus.chi.field.CHIFieldResp
+import oceanus.chi.field.{CHIFieldResp, CHIFieldRespErr}
 import xscache.oceanus.compactchi.HasCCHIParameters
 
 object L2VPipeREQ {
@@ -56,6 +56,7 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
     val UpTXDAT = Decoupled(new FlitDnDAT)
     val UpTXDAT_pair = Output(Bool())
     val UpTXDAT_prepare = Output(Bool())
+    val UpTXDAT_refill = Output(Bool())
 
     val UpTXEVB = Decoupled(new L2VPipeREQ.FlitEVB)
     val evb_retry = Input(Bool())
@@ -917,6 +918,25 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   val dn_rxdat_compdata_first = dn_rxdat_compdata && w_rd_dn_data0 && w_rd_dn_data2
   val dn_rxdat_datasepresp = dn_rxdat_opcode.is(CHI_DataSepResp)
   val dn_rxdat_datasepresp_first = dn_rxdat_datasepresp && w_rd_dn_data0 && w_rd_dn_data2
+
+  // The slice has already registered RXDAT. Exactly one wait bit remains
+  // when the complementary beat arrives, including back-to-back DataID 2,0.
+  // Keep only a usable first response; split, partial and errored data must
+  // take the normal path. Never predict the second half from the first.
+  io.UpTXDAT_refill := false.B
+  if (paramL2.enableL1Hint && paramL2.enableDnRxInputPipeline) {
+    val dat = io.DnRXDAT.bits
+    val resp = dat.Resp.get
+    val permission = resp === CHIFieldResp.CompData_UC.U || resp === CHIFieldResp.CompData_UD_PD.U ||
+      (p_rxreq_readshared && resp === CHIFieldResp.CompData_SC.U)
+    val complete = dn_rxdat_compdata && CHIFieldRespErr.isOK(dat.RespErr.get) &&
+      dat.BE.get.andR && !dat.DataID.get(0)
+    val first_resp = RegEnable(Mux(complete && permission, resp, CHIFieldResp.CompData_I.U),
+      io.DnRXDAT.fire && w_rd_dn_data0 && w_rd_dn_data2)
+    val last = (w_rd_dn_data0 ^ w_rd_dn_data2) && dat.DataID.get(1) === w_rd_dn_data2
+    io.UpTXDAT_refill := complete && last && first_resp.orR && first_resp === resp &&
+      !w_snpresp0 && !w_snpresp2 && !w_ds_resp
+  }
 
   val dn_rxrsp_comp = dn_rxrsp_opcode.is(CHI_Comp)
   val dn_rxrsp_respsepdata = dn_rxrsp_opcode.is(CHI_RespSepData)
