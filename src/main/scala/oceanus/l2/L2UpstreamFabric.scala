@@ -234,6 +234,7 @@ class L2SliceUpstreamFabric(layout: L2UpstreamLayout, sliceIdx: Int)
     val UpTXSNP = Flipped(Vec(nMSHR, Decoupled(new FlitSNP)))
     val UpTXRSP = Flipped(Vec(nMSHR, Decoupled(new FlitDnRSP)))
     val UpTXDAT = Vec(nMSHR, new L2TSHRReturnPort(layout.paired))
+    val allocationOrder = Input(L2TSHRAge.matrix(nMSHR))
 
     // The module reset is the control leaf. TX arbiters retain their own
     // leaves so this boundary adds no reset stages or independent roots.
@@ -268,6 +269,7 @@ class L2SliceUpstreamFabric(layout: L2UpstreamLayout, sliceIdx: Int)
   val returnFabric = withReset(io.datReset) {
     Module(new L2SliceReturnFabric(layout, sliceIdx, nMSHR))
   }
+  returnFabric.io.allocationOrder := io.allocationOrder
   returnFabric.io.tshr <> io.UpTXDAT
   io.upstream.UpTXDAT <> returnFabric.io.out
 }

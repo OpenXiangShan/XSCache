@@ -106,7 +106,8 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
     val wb_locked = Input(Bool())
     val wb_cancel = Input(Bool())
     val wb_aux = Input(Bool())
-    val wb_accept = Output(Bool())
+    // The preceding cycle's writeback request was granted.
+    val wb_accepted_q = Output(Bool())
     val wb_done = Output(Bool())
 
     val RXDAT_fire = Input(Bool()) // Non-discarded upstream RXDAT or downstream RXDAT
@@ -469,126 +470,138 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
   XSPerfAccumulate(s"L2TSHR_DSReadFSM_AheadDone_metaValid_miss_noRead", io.meta_valid && state_dsRead.AheadDone && state_dsRead_next.NotYet)
 
   // Data Storage write states
-  val state_dsWrite = RegInit(new DSWriteFSM, DSWriteFSM.init)
-  val state_dsWrite_next = WireInit(state_dsWrite)
+  val state_dsWrite = Wire(new DSWriteFSM)
+  private def writeNext(granted: Bool): DSWriteFSM = {
+    val state_dsWrite_next = WireInit(state_dsWrite)
 
-  state_dsWrite := state_dsWrite_next
+    when (state_dsWrite.NotYet) {
 
-  when (state_dsWrite.NotYet) {
-
-    /*
-    1.
-    */
-    when (io.wb_cancel) {
-      // 1. [] -> DSWrite_Done
-      state_dsWrite_next.Done := true.B
-    }.elsewhen (tbuf_valid_wen_last || tbuf_valid_wb_aux) {
-      // 2. [] -> DSWrite_PreArb
-      state_dsWrite_next.PreArb := true.B
-    }.elsewhen (io.tshr_valid && tshr_inactive && !tbuf_valid_modified) {
-      // 3. [] -> DSWrite_Done
-      state_dsWrite_next.Done := true.B
-    }
-  }
-
-  when (state_dsWrite.PreArb) {
-
-    /*
-    1. 
-    */
-    when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
-      when (fromDS_DSBufWbArbComp && fromDS_DSBufWbComp) {
-        // 1.1. DSWrite_PreArb -> DSWrite_PreArb
-      }.elsewhen (fromDS_DSBufWbArbComp) {
-        // 2. DSWrite_PreArb -> DSWrite_PreArb_PostArb
-        state_dsWrite_next.PreArb := false.B
-        state_dsWrite_next.PreArb_PostArb := true.B
-      }.otherwise {
-        // 1.2. DSWrite_PreArb -> DSWrite_PreArb
-      }
-    }.elsewhen (fromDS_DSBufWbArbComp && fromDS_DSBufWbComp) {
-      // 3. DSWrite_PreArb -> DSWrite_Done
-      state_dsWrite_next.PreArb := false.B
-      state_dsWrite_next.Done := true.B
-    }.elsewhen (fromDS_DSBufWbArbComp) {
-      // 4. DSWrite_PreArb -> DSWrite_PostArb
-      state_dsWrite_next.PreArb := false.B
-      state_dsWrite_next.PostArb := true.B
-    }.elsewhen (io.wb_cancel) {
-      // 5. DSWrite_PreArb -> DSWrite_Done
-      state_dsWrite_next.PreArb := false.B
-      state_dsWrite_next.Done := true.B
-    }
-  }
-
-  when (state_dsWrite.PostArb) {
-
-    /*
-    1. 
-    */
-    when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
-      when (fromDS_DSBufWbComp) {
-        // 1. DSWrite_PostArb -> DSWrite_PreArb
-        state_dsWrite_next.PostArb := false.B
-        state_dsWrite_next.PreArb := true.B
-      }.otherwise {
-        // 2. DSWrite_PostArb -> DSWrite_PreArb_PostArb
-        state_dsWrite_next.PostArb := false.B
-        state_dsWrite_next.PreArb_PostArb := true.B
-      }
-    }.elsewhen (fromDS_DSBufWbComp) {
-      // 3. DSWrite_PostArb -> DSWrite_Done
-      state_dsWrite_next.PostArb := false.B
-      state_dsWrite_next.Done := true.B
-    }
-  }
-
-  when (state_dsWrite.PreArb_PostArb) {
-
-    /*
-    1.
-    */
-    when (fromDS_DSBufWbArbComp && fromDS_DSBufWbComp) {
-      // *NOTICE: Redundant transition when DSBufWb not asserted on PreArb_PostArb
-      // 1. DSWrite_PreArb_PostArb -> DSWrite_PostArb
-      state_dsWrite_next.PreArb_PostArb := false.B
-      state_dsWrite_next.PostArb := true.B
-    }.elsewhen (fromDS_DSBufWbComp) {
+      /*
+      1.
+      */
       when (io.wb_cancel) {
-        // 2. DSWrite_PreArb_PostArb -> DSWrite_Done
-        state_dsWrite_next.PreArb_PostArb := false.B
+        // 1. [] -> DSWrite_Done
         state_dsWrite_next.Done := true.B
-      }.otherwise {
-        // 3. DSWrite_PreArb_PostArb -> DSWrite_PreArb
+      }.elsewhen (tbuf_valid_wen_last || tbuf_valid_wb_aux) {
+        // 2. [] -> DSWrite_PreArb
+        state_dsWrite_next.PreArb := true.B
+      }.elsewhen (io.tshr_valid && tshr_inactive && !tbuf_valid_modified) {
+        // 3. [] -> DSWrite_Done
+        state_dsWrite_next.Done := true.B
+      }
+    }
+
+    when (state_dsWrite.PreArb) {
+
+      /*
+      1.
+      */
+      when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
+        when (granted && fromDS_DSBufWbComp) {
+          // 1.1. DSWrite_PreArb -> DSWrite_PreArb
+        }.elsewhen (granted) {
+          // 2. DSWrite_PreArb -> DSWrite_PreArb_PostArb
+          state_dsWrite_next.PreArb := false.B
+          state_dsWrite_next.PreArb_PostArb := true.B
+        }.otherwise {
+          // 1.2. DSWrite_PreArb -> DSWrite_PreArb
+        }
+      }.elsewhen (granted && fromDS_DSBufWbComp) {
+        // 3. DSWrite_PreArb -> DSWrite_Done
+        state_dsWrite_next.PreArb := false.B
+        state_dsWrite_next.Done := true.B
+      }.elsewhen (granted) {
+        // 4. DSWrite_PreArb -> DSWrite_PostArb
+        state_dsWrite_next.PreArb := false.B
+        state_dsWrite_next.PostArb := true.B
+      }.elsewhen (io.wb_cancel) {
+        // 5. DSWrite_PreArb -> DSWrite_Done
+        state_dsWrite_next.PreArb := false.B
+        state_dsWrite_next.Done := true.B
+      }
+    }
+
+    when (state_dsWrite.PostArb) {
+
+      /*
+      1.
+      */
+      when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
+        when (fromDS_DSBufWbComp) {
+          // 1. DSWrite_PostArb -> DSWrite_PreArb
+          state_dsWrite_next.PostArb := false.B
+          state_dsWrite_next.PreArb := true.B
+        }.otherwise {
+          // 2. DSWrite_PostArb -> DSWrite_PreArb_PostArb
+          state_dsWrite_next.PostArb := false.B
+          state_dsWrite_next.PreArb_PostArb := true.B
+        }
+      }.elsewhen (fromDS_DSBufWbComp) {
+        // 3. DSWrite_PostArb -> DSWrite_Done
+        state_dsWrite_next.PostArb := false.B
+        state_dsWrite_next.Done := true.B
+      }
+    }
+
+    when (state_dsWrite.PreArb_PostArb) {
+
+      /*
+      1.
+      */
+      when (granted && fromDS_DSBufWbComp) {
+        // *NOTICE: Redundant transition when DSBufWb not asserted on PreArb_PostArb
+        // 1. DSWrite_PreArb_PostArb -> DSWrite_PostArb
         state_dsWrite_next.PreArb_PostArb := false.B
+        state_dsWrite_next.PostArb := true.B
+      }.elsewhen (fromDS_DSBufWbComp) {
+        when (io.wb_cancel) {
+          // 2. DSWrite_PreArb_PostArb -> DSWrite_Done
+          state_dsWrite_next.PreArb_PostArb := false.B
+          state_dsWrite_next.Done := true.B
+        }.otherwise {
+          // 3. DSWrite_PreArb_PostArb -> DSWrite_PreArb
+          state_dsWrite_next.PreArb_PostArb := false.B
+          state_dsWrite_next.PreArb := true.B
+        }
+      }.elsewhen (io.wb_cancel) {
+        // 4. DSWrite_PreArb_PostArb -> DSWrite_PostArb
+        state_dsWrite_next.PreArb_PostArb := false.B
+        state_dsWrite_next.PostArb := true.B
+      }.elsewhen (tbuf_valid_wen_last || tbuf_valid_wb_aux) {
+        // 5. DSWrite_PreArb_PostArb -> DSWrite_PreArb_PostArb
+      }
+    }
+
+    when (state_dsWrite.Done) {
+
+      /*
+      1.
+      */
+      when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
+        // . DSWrite_Done -> DSWrite_PreArb
+        state_dsWrite_next.Done := false.B
         state_dsWrite_next.PreArb := true.B
       }
-    }.elsewhen (io.wb_cancel) {
-      // 4. DSWrite_PreArb_PostArb -> DSWrite_PostArb
-      state_dsWrite_next.PreArb_PostArb := false.B
-      state_dsWrite_next.PostArb := true.B
-    }.elsewhen (tbuf_valid_wen_last || tbuf_valid_wb_aux) {
-      // 5. DSWrite_PreArb_PostArb -> DSWrite_PreArb_PostArb
     }
-  }
 
-  when (state_dsWrite.Done) {
-
-    /*
-    1.
-    */
-    when ((tbuf_valid_wen_last || tbuf_valid_wb_aux) && !io.wb_cancel) {
-      // . DSWrite_Done -> DSWrite_PreArb
-      state_dsWrite_next.Done := false.B
-      state_dsWrite_next.PreArb := true.B
+    when (io.tshr_dealloc) {
+      state_dsWrite_next := DSWriteFSM.init
     }
+    state_dsWrite_next
   }
 
-  when (io.tshr_dealloc) {
-    state_dsWrite_next := DSWriteFSM.init
-  }
+  // Match the registered winner to the request and owner from the grant cycle.
+  val write_launched = io.fromDS.DSBufWbLaunch && RegNext(fromDS_en, false.B)
+  io.wb_accepted_q := write_launched && RegNext(io.toDS.DSBufWb, false.B)
+  assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
+  assert(io.wb_accepted_q === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
 
-  io.wb_accept := io.toDS.DSBufWb && fromDS_DSBufWbArbComp
+  // Predict both outcomes from the same current state. The registered
+  // WB winner selects the visible state, with no extra cycle for a grant,
+  // cancellation, new dirty beat, or completion of an older write.
+  val write_wait_q = RegNext(writeNext(false.B), DSWriteFSM.init)
+  val write_grant_q = RegNext(writeNext(true.B), DSWriteFSM.init)
+  state_dsWrite := Mux(write_launched, write_grant_q, write_wait_q)
   io.wb_done := state_dsWrite.Done
 
   assert(PopCount(state_dsWrite.asUInt) <= 1.U, "multiple active state in DSWriteFSM")

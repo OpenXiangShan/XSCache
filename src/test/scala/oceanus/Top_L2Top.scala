@@ -84,7 +84,7 @@ Usage: Top_L2Top [<--option> <values>]
       --no-exchange-e1          use the original single DCache channel
       --l2-drrip-release-update <0|1>
                                 enable DRRIP updates on EVT release (1, default)
-      --l2-early-ds-read <0|1>  admit local ReadShared hits on idle DS slots (default 1)
+      --l2-early-ds-read <0|1>  admit eligible local hits early in DS (default 1)
       --l2-speculative-dir-read <0|1>
                                 probe idle Directory slots on REQ SKID enqueue
                                 (defaults to --l2-early-dir-read, normally 1)

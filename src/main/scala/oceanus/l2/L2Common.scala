@@ -13,6 +13,58 @@ import utility.XSPerfAccumulate
 import utility.XSPerfHistogram
 import utility.{FastArbiter, FastArbiterBase, MaskToOH}
 
+// One bit per unordered pair of TSHRs, packed by the higher slot index.
+// Row j contains j bits: bit i (i < j) means j precedes i. A zero bit
+// favors i, so a cleared matrix gives lower IDs priority on ties.
+object L2TSHRAge {
+  private def offset(j: Int): Int = j * (j - 1) / 2
+  def matrix(n: Int): UInt = UInt(offset(n).W)
+
+  // Fresh owners go behind all survivors. If i and j are both allocated
+  // on this edge, j loses the tie. Reusing an active slot is not a birth.
+  def allocationOrder(allocated: UInt): UInt = {
+    val rows = (1 until allocated.getWidth).map { j =>
+      val older = RegInit(0.U(j.W))
+      older := Mux(allocated(j), 0.U, older | allocated(j - 1, 0))
+      older
+    }
+    Cat(rows.reverse)
+  }
+
+  // A reused TSHR can return multiple ordinary lines. Rank these by the
+  // time each line has waited on this lane, not the lifetime of its slot.
+  // A selected or withdrawn request forfeits its position. Only surviving
+  // waiters retain their relative order ahead of next cycle's arrivals.
+  def oldestWaiting(requests: UInt, take: Bool): UInt = {
+    val winner = Wire(UInt(requests.getWidth.W))
+    val held = requests & ~Mux(take, winner, 0.U)
+    val rows = (1 until requests.getWidth).map { j =>
+      val older = RegInit(0.U(j.W))
+      older := Mux(held(j), older | ~held(j - 1, 0), 0.U)
+      older
+    }
+    winner := oldest(requests, Cat(rows.reverse))
+    winner
+  }
+
+  // Each port masks the registered order with its own eligible requests.
+  // Never wait for an older slot that is not requesting this resource.
+  def oldest(requests: UInt, order: UInt): UInt = {
+    val n = requests.getWidth
+    require(n > 1 && order.getWidth == offset(n))
+    val winner = VecInit((0 until n).map { i =>
+      val predecessors = VecInit((0 until n).map { j =>
+        if (i == j) false.B
+        else if (i < j) order(offset(j) + i)
+        else !order(offset(i) + j)
+      }).asUInt
+      requests(i) && !(requests & predecessors).orR
+    }).asUInt
+    assert(PopCount(winner) === requests.orR.asUInt, "Expected exactly one oldest requester when nonempty")
+    winner
+  }
+}
+
 class HierarchicalFastArbiter[T <: Data](gen: T, n: Int, groupSize: Int = 8, rotateOnBlock: Boolean = false,
   optimization: Int = 2) extends FastArbiterBase[T](gen, n) {
   require(n > 0, "HierarchicalFastArbiter requires at least one requester")
