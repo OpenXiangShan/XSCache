@@ -78,6 +78,8 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     // semantics on the individual TSHR port, including in legacy mode.
     val UpTXDAT_lower   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
     val UpTXDAT_upper   = Option.when(paramL2.enablePairedUpTXDAT)(Output(UInt(256.W)))
+    val UpTXDAT_refill = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
+    val UpTXDAT_refill_book = Option.when(paramL2.enablePairedUpTXDAT)(Input(Bool()))
     val UpTXDAT_prepare = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val UpTXDAT_launch  = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
     val UpTXDAT_pair    = Option.when(paramL2.enablePairedUpTXDAT)(Output(Bool()))
@@ -929,6 +931,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     }
   }
 
+  io.UpTXDAT_refill.foreach(_ := false.B)
   if (paramL2.enableL1Hint) {
     // A client-free hit must already have the required permission. A busy
     // DS may defer the grant, but the line still qualifies for a precise hint.
@@ -954,6 +957,37 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
       when (snoopAgent.io.fromSAForREQ.SnpNone) { txdat_no_snoop := true.B }
     }
     txdat_protect := txdat_direct
+
+    // Only fresh, data-returning DCache misses on the dedicated return path.
+    // A nested transaction before the final beat cancels this opportunity.
+    // Losing the one-shot offer leaves the ordinary prepare path untouched.
+    if (affinity && paramL2.enableDnRxInputPipeline) {
+      val refill_armed = RegInit(false.B)
+      when (rbeREQ.io.out.fire) {
+        refill_armed := local_read && (fresh_read_shared || fresh_read_unique) && !dirResult_flowable.hit
+      }.elsewhen (tshr_enter || tshr_dealloc || txdat_done) {
+        refill_armed := false.B
+      }
+      val refill_quiet = !tshr_enter && !rbeSNP.io.valid && !rbeEVT.io.valid &&
+        vPipeEVT.io.free && vPipeSNP.io.free && !snoopAgent.io.snoop_active
+      io.UpTXDAT_refill.get := refill_armed && refill_quiet && vPipeREQ.io.UpTXDAT_refill
+
+      // A winning reservation owns both buffer halves through D1. Do not
+      // admit EVT/SNP writers or nominate the same pair as ordinary data.
+      val refill_locked = RegInit(false.B)
+      when (io.UpTXDAT_refill_book.get) {
+        assert(io.UpTXDAT_refill.get && !txdat_direct && !refill_locked && !txdat_done)
+        refill_locked := true.B
+      }.elsewhen (txdat_done) {
+        refill_locked := false.B
+      }
+      when (refill_locked) {
+        assert(!tshr_dealloc && !rbeREQ.io.out.fire && !tshr_buffer_wen_DS)
+        assert(!tshr_buffer_wen_RXDAT_0 && !tshr_buffer_wen_RXDAT_2)
+      }
+      txdat_protect := txdat_direct || refill_locked
+    }
+
     val txdat_confirmed = txdat_no_snoop || snoopAgent.io.fromSAForREQ.SnpNone
     val txdat_ready = if (paramL2.hitFastPathDsRespFlow && paramL2.hitFastPathDsRespIssue) {
       txdat_granted && txdat_confirmed
