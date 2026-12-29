@@ -311,6 +311,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
       val paddr = UInt(paramL2.physicalAddrWidth.W)
       val ownerOH = UInt(nMSHR.W)
     })))
+    val retryLocked = Output(UInt(nMSHR.W))
+    val retryRelease = Valid(UInt(setBits.W))
     val replRead = Flipped(Decoupled(new L2DRRIPRSQReplDirectoryRead(config)))
     val replReadResp = Decoupled(new L2DRRIPRSQReplDirectoryReadResp(config))
     val replReadS3 = Output(Valid(UInt(idxW.W)))
@@ -925,6 +927,18 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
       lock.set === requestSet(req) && (lock.wayOH & UIntToOH(req.REPL_LOCK_WAY, ways)).orR
   })
   val dirWbHitLockRelease = grantDirWb && Mux1H(winDirWbOH, dirWbHitLockReleaseVec)
+
+  // Export ownership by lane, including the pending refill bypass. A release
+  // is a scan hint only: the queue always resamples actual occupancy, even
+  // on a same-slot handoff or a suppressed unlock during fault injection.
+  io.retryLocked := VecInit(effectiveLockTable.map(_.valid)).asUInt
+  io.retryRelease.valid := RegNext(dirWbUnlock || dirWbHitLockRelease, false.B)
+  io.retryRelease.bits := payloadNext(reqSet)
+  for (i <- 0 until nMSHR) {
+    when (effectiveLockTable(i).valid) {
+      assert(effectiveLockTable(i).set === requestSet(io.toDir(i)), "Retry lock owner changed set")
+    }
+  }
 
   when (grantDirWb && winReq.REPL_LOCK_RELEASE) {
     assert(dirWbHitLockRelease, "Directory: ReplLock release without matching hit-hold ownership")

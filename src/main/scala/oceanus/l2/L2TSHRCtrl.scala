@@ -77,7 +77,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   private val resetBranchDepth = if (paramL2.resetInputPipelineStages == 0) 0 else 1
   private def resetBranch(name: String): Reset = {
     val consumers = name match {
-      case "control_reset" => Seq("tshr_allocation_order", "evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
+      case "control_reset" => Seq("replacement_allow_queue", "tshr_allocation_order", "evb_queue", "request_entry_pipelines", "dn_rx_input_pipeline", "up_rx_input_pipeline", "evb_retry", "evbBlockedLen")
       case "tshr_alloc_reset" => Seq("L2TSHRAlloc")
       case "up_txevb_reset" => Seq("TSHRsToUpTXEVB")
       case "up_txsnp_reset" => Seq("TSHRsToUpTXSNP")
@@ -346,9 +346,31 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   replacement.io.directoryInitialized := directory.io.initialized
   replacement.io.debug.readValid := false.B
   replacement.io.debug.readSet := 0.U
+
+  // Only block the replacement admission handshake. In particular, leave
+  // hit/release training and the fixed S4 return path independent of parking.
+  val replacement_allow = {
+    val queue = withReset(controlReset) {
+      Module(new L2ReplacementRetryQueue(paramL2.mshrSize, paramL2.sets, paramL2.ways))
+    }
+    val requests = tshrs.map(_.io.replacement.req)
+    queue.io.order := tshr_allocation_order
+    queue.io.live := VecInit(tshrs.map(_.io.valid)).asUInt
+    queue.io.set := VecInit(requests.map(_.rd.bits.paddr(offsetBits + setBits - 1, offsetBits)))
+    queue.io.request := VecInit(requests.map(_.rd.valid)).asUInt
+    queue.io.accepted := VecInit(requests.map(r => r.rd.fire && !r.retry)).asUInt
+    queue.io.returned := VecInit(requests.map(_.resp.fire)).asUInt
+    queue.io.retry := VecInit(requests.map(r => r.resp.fire && r.resp.bits.retry)).asUInt
+    queue.io.locked := directory.io.retryLocked
+    queue.io.release := directory.io.retryRelease
+    queue.io.allow
+  }
+
   for ((t, i) <- tshrs.zipWithIndex) {
     val port = t.io.replacement
-    replacement.io.replRd(i) <> port.req.rd
+    replacement.io.replRd(i).bits := port.req.rd.bits
+    replacement.io.replRd(i).valid := port.req.rd.valid && replacement_allow(i)
+    port.req.rd.ready := replacement.io.replRd(i).ready && replacement_allow(i)
     port.req.retry := replacement.io.replRdRetry(i)
     port.req.resp <> replacement.io.replResp(i)
     if (affinity) {
@@ -504,4 +526,122 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   // ----------------------------------------------------------------
 
   println(resetTree.graphString)
+}
+
+// The REQ vPipe already retains s_repl and the entire request while rd.ready is
+// low. Park just its lane here, outside the engine's active dependency graph.
+// A permit grants an attempt, never a way: S4 remains the only lock authority.
+class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
+  private val setBits = log2Ceil(sets)
+  private def mask(bits: Seq[Bool]): UInt = VecInit(bits).asUInt
+  private def matches(set: UInt): UInt = mask(io.set.map(_ === set))
+
+  val io = IO(new Bundle {
+    val order = Input(L2TSHRAge.matrix(n))
+    val set = Input(Vec(n, UInt(setBits.W)))
+    val live = Input(UInt(n.W))
+    val request = Input(UInt(n.W))
+    val accepted = Input(UInt(n.W))
+    val returned = Input(UInt(n.W))
+    val retry = Input(UInt(n.W))
+    val locked = Input(UInt(n.W))
+    val release = Flipped(Valid(UInt(setBits.W)))
+    val allow = Output(UInt(n.W))
+  })
+
+  // Keep the permit through tracker backpressure. Count an accepted attempt
+  // through the response handshake; the lock and its owner count only once.
+  val retry_wait = RegInit(0.U(n.W))
+  val retry_permit = RegInit(0.U(n.W))
+  val retry_flight = RegInit(0.U(n.W))
+  val retry_pending = RegInit(0.U(n.W))
+  val retry_wake = Wire(UInt(n.W))
+  retry_flight := (retry_flight & ~io.returned) | io.accepted
+  retry_permit := (retry_permit & ~io.accepted) | retry_wake
+
+  // A stream of fresh arrivals must not repeatedly steal the last free way.
+  // Every 32 clocks promote surviving retry owners. Protect the oldest such
+  // owner through all its attempts, including a rejected tracker allocation.
+  val retry_epoch = RegInit(0.U(5.W))
+  val retry_sample = RegInit(0.U(n.W))
+  val retry_overdue = RegInit(0.U(n.W))
+  val retry_done = io.returned & ~io.retry
+  retry_epoch := retry_epoch + 1.U
+  retry_sample := Mux(retry_epoch.andR, retry_pending, retry_sample) & ~retry_done
+  retry_overdue := (retry_overdue | Mux(retry_epoch.andR, retry_sample, 0.U)) & ~retry_done
+  val retry_protect = RegInit(0.U(n.W))
+  retry_protect := L2TSHRAge.oldest(retry_overdue, io.order)
+  val retry_guard_valid = RegNext((retry_protect & retry_overdue).orR, false.B)
+  val retry_guard_set = RegNext(Mux1H(retry_protect, io.set))
+  val retry_guard = RegInit(0.U(n.W))
+  retry_guard := matches(retry_guard_set) & Fill(n, retry_guard_valid)
+
+  // Learn up to four congested sets. Hold a key until its final retry
+  // completes. A full filter falls back to ordinary retry enrollment;
+  // no transaction depends on a key being present. Qualify before rd.fire.
+  val retry_keys = 4
+  val retry_key_valid = RegInit(0.U(retry_keys.W))
+  val retry_key_set = Reg(Vec(retry_keys, UInt(setBits.W)))
+  val retry_failed = RegNext(io.retry.orR, false.B)
+  val retry_failed_set = RegNext(Mux1H(io.retry, io.set))
+  val retry_known = (mask(retry_key_set.map(_ === retry_failed_set)) & retry_key_valid).orR
+  val retry_insert = PriorityEncoderOH(~retry_key_valid) & Fill(retry_keys, retry_failed && !retry_known)
+  val retry_members = retry_key_set.map(matches)
+  val retry_keep = mask(retry_members.map(m => (m & retry_pending).orR))
+  retry_key_valid := (retry_key_valid & retry_keep) | retry_insert
+  for (i <- 0 until retry_keys) {
+    when (retry_insert(i)) { retry_key_set(i) := retry_failed_set }
+  }
+  val retry_filter = RegInit(0.U(n.W))
+  retry_filter := (0 until retry_keys).map(i => retry_members(i) & Fill(n, retry_key_valid(i))).reduce(_ | _)
+  val retry_block = retry_guard | retry_filter
+  assert(PopCount(io.retry) <= 1.U)
+  val retry_join = io.request & ~retry_pending & retry_block
+  io.allow := retry_permit | ~(retry_wait | retry_block)
+  retry_pending := (retry_pending & ~retry_done) | io.retry | retry_join
+  retry_wait := (retry_wait & ~retry_wake) | io.retry | retry_join
+
+  // W0: alternate release hints with a rotating level check. A lost hint,
+  // an unlock before enrollment, or a stale S2 snapshot cannot strand a lane.
+  val retry_rotate = RegInit(0.U(n.W))
+  val retry_upper = retry_wait & retry_rotate
+  val retry_scan = PriorityEncoderOH(Mux(retry_upper.orR, retry_upper, retry_wait))
+  val retry_prefer_scan = RegInit(false.B)
+  val retry_event = io.release.valid && !retry_prefer_scan
+  retry_prefer_scan := retry_event
+  when (!retry_event && retry_wait.orR) {
+    retry_rotate := Cat((1 until n).reverse.map(i => retry_scan(i - 1, 0).orR) :+ false.B)
+  }
+  val retry_query = RegNext(Mux(retry_event, io.release.bits, Mux1H(retry_scan, io.set)))
+  val retry_query_valid = RegNext(retry_wait.orR, false.B)
+
+  // W1: a lock's set is its owner's stable, slice-local array index. One
+  // comparison per TSHR covers both the effective lock and a replay permit.
+  val retry_match = matches(retry_query) & Fill(n, retry_query_valid)
+  val retry_candidates = RegInit(0.U(n.W))
+  retry_candidates := retry_match & retry_wait
+  val retry_used = RegInit(0.U(n.W))
+  retry_used := retry_match & (io.locked | retry_flight | retry_permit | io.accepted)
+
+  // W2: the preceding wake was still waiting at the W1 sample edge. Charge
+  // that permit here and exclude it from the current oldest selection.
+  val retry_previous = RegInit(0.U(n.W))
+  retry_previous := retry_wake
+  val retry_overlap = (retry_candidates & retry_previous).orR
+  val retry_count = PopCount(retry_used)
+  val retry_capacity = Mux(retry_overlap, retry_count < (ways - 1).U, retry_count < ways.U)
+  val retry_eligible = retry_candidates & retry_wait
+  val retry_oldest = L2TSHRAge.oldest(retry_eligible, io.order)
+  retry_wake := retry_oldest & Fill(n, retry_capacity)
+
+  // Only one S4 result per cycle. The local protocol always accepts a held
+  // result, and no REQ may retire or be recycled with an outstanding permit.
+  assert(!(io.retry & ~io.returned).orR && !(io.returned & ~retry_flight).orR)
+  assert(!(io.accepted & (~io.request | ~io.allow | retry_flight)).orR)
+  assert(!((retry_pending | retry_flight) & ~io.live).orR)
+  assert(!((retry_wait | retry_permit) & ~io.request).orR)
+  assert(!(retry_wait & retry_permit).orR && !((retry_wait | retry_permit) & retry_flight).orR)
+  assert(!((retry_wait | retry_permit) & ~retry_pending).orR)
+  assert(!(retry_pending & ~(retry_wait | retry_permit | retry_flight)).orR)
+  assert(PopCount(retry_wake) <= 1.U && !(retry_wake & ~retry_wait).orR)
 }
