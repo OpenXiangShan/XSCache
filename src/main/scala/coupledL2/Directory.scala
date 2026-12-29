@@ -333,7 +333,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   val wayOH_s3 = Mux(req_s3.cmoAll, cmoWayOH_s3, Mux(hit_s3, hitOH, finalReplOH))
   val way_s3 = OHToUInt(wayOH_s3)
   val meta_s3 = Mux1H(wayOH_s3, metaAll_s3)
-  val metaOnHit_s3 = Mux1H(hitOH, metaAll_s3) // only valid when hit
+  val metaOnHit_s3 = Mux1H(Mux(req_s3.cmoAll, cmoWayOH_s3, hitOH), metaAll_s3) // only valid when hit
   val tag_s3 = Mux1H(wayOH_s3, tagAll_s3)
   val set_s3 = req_s3.set
   val replacerInfo_s3 = req_s3.replacerInfo
