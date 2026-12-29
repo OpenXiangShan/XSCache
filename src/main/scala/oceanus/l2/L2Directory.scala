@@ -175,6 +175,13 @@ object L2Directory {
     }
   }
 
+  // The queued REQ is stable by S3, including a probe bound in S2.
+  class EarlyDSReadContext(implicit val p: Parameters) extends Bundle with HasCCHIParameters {
+    val readOnce = Bool()
+    val needsUnique = Bool()
+    val alias = UInt(paramCCHI.TagAlias_Width.W)
+  }
+
   // Meta: coherence state (NO tag — tag is internal to Directory)
   class Meta(implicit val p: Parameters) extends Bundle with HasL2Params with HasCCHIParameters {
     val state = MetaState()
@@ -182,6 +189,13 @@ object L2Directory {
     val clients = Vec(1, Bool()) // TODO: parameterize with coherent l2 client count
     val alias = UInt(paramCCHI.TagAlias_Width.W)
     val prefetch = Bool()
+
+    // On a hit, only a shared client is guaranteed not to have newer data.
+    // ReadOnce does not change the client's alias. A DCache alias change
+    // requires back-invalidation and must retain ordinary response scheduling.
+    def localDSRead(readOnce: Bool, requestAlias: UInt): Bool =
+      !clients.asUInt.orR || ((state === MetaState.S || state === MetaState.US) &&
+        (readOnce || alias === requestAlias))
   }
 
   class MetaReadResult(implicit override val p: Parameters) extends Meta with HasL2Params {
@@ -301,7 +315,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val tshrIdle = Input(Vec(nMSHR, Bool()))
     val initialized = Output(Bool())
     val earlyDSRead = Option.when(paramL2.enableEarlyDSRead)(Valid(new L2DataStorage.EarlyRead))
-    val earlyDSReadUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+    val earlyDSReadContext = Option.when(paramL2.enableEarlyDSRead)(Input(Vec(nMSHR, new L2Directory.EarlyDSReadContext)))
     val speculativeDirRead = Option.when(paramL2.enableSpeculativeDirRead)(Input(new Bundle {
       val empty = Bool()
       val valid = Bool()
@@ -584,10 +598,11 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val s4_isDirRd = s4_valid && !s4_isRepl
   // Allocation coincides with S2 for a probe. Reuse the same registered
   // one-hot owner and encoder one stage later; replacement always uses s3_tshr.
-  val s4_tshr = payloadNext(io.speculativeDirRead.map { _ =>
+  val s3_response_tshr = io.speculativeDirRead.map { _ =>
     val s3_bound = RegNext(bindProbe, false.B)
     Mux(s3_bound, earlyOwner.get, s3_tshr)
-  }.getOrElse(s3_tshr))
+  }.getOrElse(s3_tshr)
+  val s4_tshr = payloadNext(s3_response_tshr)
   val s4_set = payloadNext(s3_set)
   val s4_tag = payloadNext(s3_tag)
 
@@ -697,16 +712,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val hit_s4   = hitVec.asUInt.orR
   val hitWay   = PriorityEncoder(hitVec)
 
-  // Forward the single S4 address without dispatching it through all TSHRs.
-  // A client may have newer data, so keep those hits on the normal path.
+  // Select the owner's request in S3. In S4, check permission and alias
+  // per way in parallel with tag matching, before the metadata fanout.
   io.earlyDSRead.foreach { early =>
+    val req_s4 = payloadNext(io.earlyDSReadContext.get(s3_response_tshr))
     val localHit = hitVec.zip(dirData_s4).map { case (hit, entry) =>
-      hit && !entry.meta.clients.asUInt.orR
-    }.reduce(_ || _)
-    // Check unique permission in parallel with the local hit, before
-    // dispatching the selected metadata to the individual TSHRs.
-    io.earlyDSReadUnique.get := hitVec.zip(dirData_s4).map { case (hit, entry) =>
-      hit && L2Directory.MetaState.atLeastU(entry.meta.state)
+      val permitted = !req_s4.needsUnique || L2Directory.MetaState.atLeastU(entry.meta.state)
+      hit && permitted && entry.meta.localDSRead(req_s4.readOnce, req_s4.alias)
     }.reduce(_ || _)
     early.valid := s4_isDirRd && localHit
     early.bits.owner := s4_tshr

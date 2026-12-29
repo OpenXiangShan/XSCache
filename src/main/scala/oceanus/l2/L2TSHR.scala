@@ -52,7 +52,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     val toDS = Output(new L2DataStorage.PathTSHRToDataStorage)
     val fromDS = Input(new L2DataStorage.PathDataStorageToTSHR)
     val earlyDSReadEligible = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
-    val earlyDSReadNeedsUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+    val earlyDSReadContext = Option.when(paramL2.enableEarlyDSRead)(Output(new L2Directory.EarlyDSReadContext))
     val earlyDSReadReady = Option.when(paramL2.enableEarlyDSRead)(Input(Bool()))
 
     val toAlloc = Output(new L2TSHRAlloc.PathFromTSHR)
@@ -924,12 +924,19 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   io.earlyDSReadEligible.foreach { eligible =>
     // ReadOnce may start the SRAM early but still returns without a hint.
     eligible := (fresh_read_once || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
-    io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
+    val context = io.earlyDSReadContext.get
+    context.readOnce := fresh_read_once
+    context.needsUnique := fresh_read_unique
+    context.alias := rbeREQ.io.out.bits.TagAlias
     early_ds_read_accepted := eligible && io.earlyDSReadReady.get
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
     when (early_ds_read_accepted) {
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)
-      assert(io.fromDir.META.hit && !io.fromDir.META.clients.asUInt.orR)
+      assert(io.fromDir.META.hit)
+      when (io.fromDir.META.clients.asUInt.orR) {
+        assert(io.fromDir.META.state === MetaState.S || io.fromDir.META.state === MetaState.US)
+        assert(rbeREQ.io.out.bits.Opcode === ReadOnce.U || io.fromDir.META.alias === rbeREQ.io.out.bits.TagAlias)
+      }
       assert(!tshr_dealloc)
       assert(rbeREQ.io.out.bits.Opcode === ReadOnce.U || rbeREQ.io.out.bits.Opcode === ReadShared.U ||
         (rbeREQ.io.out.bits.Opcode === ReadUnique.U && rbeREQ.io.out.bits.ExpCompData &&
@@ -939,12 +946,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
   io.UpTXDAT_refill.foreach(_ := false.B)
   if (paramL2.enableL1Hint) {
-    // A client-free hit must already have the required permission. A busy
-    // DS may defer the grant, but the line still qualifies for a precise hint.
+    // Both DCache ports represent one coherent client. A same-alias shared
+    // copy can be excluded from the snoop. Still require SnpNone and an
+    // actual DS grant before offering the line, even on the ordinary path.
     val txdat_satisfied = (fresh_read_shared && MetaState.atLeastS(dirResult_flowable.state)) ||
                           (fresh_read_unique && MetaState.atLeastU(dirResult_flowable.state))
     val txdat_start = local_read && txdat_satisfied && dirResult_flowable.hit &&
-      !dirResult_flowable.clients.asUInt.orR && vPipeREQ.io.ds_rd_en
+      dirResult_flowable.localDSRead(false.B, rbeREQ.io.out.bits.TagAlias) && vPipeREQ.io.ds_rd_en
     val txdat_direct = RegInit(false.B)
     val txdat_granted = RegInit(false.B)
     val txdat_no_snoop = RegInit(false.B)
