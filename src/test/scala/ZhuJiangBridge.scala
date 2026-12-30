@@ -3,12 +3,17 @@ package zhujiang
 import chisel3._
 import chisel3.util.Cat
 import freechips.rocketchip.amba.axi4.AXI4Bundle
+import freechips.rocketchip.util.{BundleField, ControlKey}
 import org.chipsalliance.cde.config.Parameters
 import xijiang.{Node, NodeType}
 import xscache.chi.{CHIDAT, CHIREQ, CHIRSP, CHISNP, DecoupledPortIO, MemAttr}
 import zhujiang.axi.ExtAxiBundle
 import zhujiang.chi.{DataFlit, ReqFlit, RespFlit, SnoopFlit}
 import zhujiang.device.socket.{SocketDevSide, SocketIcnSideBundle}
+
+// A request field, not an echo field: AXI4UserYanker must not remove it.
+case object PrefetchTgtKey extends ControlKey[Bool]("prefetchTgt")
+case class PrefetchTgtField() extends BundleField[Bool](PrefetchTgtKey, Output(Bool()), x => x := false.B)
 
 trait HasZhuJiangAXI4Bridge {
   protected def connectZJToAXI4(zjAxi: ExtAxiBundle, axi: AXI4Bundle): Unit = {
@@ -33,7 +38,10 @@ trait HasZhuJiangAXI4Bridge {
     axi.aw.bits.cache := zjAxi.awcache
     axi.aw.bits.prot := zjAxi.awprot
     axi.aw.bits.qos := zjAxi.awqos
-    axi.aw.bits.user := DontCare
+    axi.aw.bits.user := 0.U.asTypeOf(axi.aw.bits.user)
+    axi.aw.bits.user.lift(PrefetchTgtKey).foreach { marker =>
+      marker := (if (zjAxi.params.userBits > 0) zjAxi.awuser(0) else false.B)
+    }
     axi.aw.bits.echo := DontCare
 
     axi.ar.valid := zjAxi.arvalid
@@ -47,7 +55,7 @@ trait HasZhuJiangAXI4Bridge {
     axi.ar.bits.cache := zjAxi.arcache
     axi.ar.bits.prot := zjAxi.arprot
     axi.ar.bits.qos := zjAxi.arqos
-    axi.ar.bits.user := DontCare
+    axi.ar.bits.user := 0.U.asTypeOf(axi.ar.bits.user)
     axi.ar.bits.echo := DontCare
 
     axi.w.valid := zjAxi.wvalid
@@ -55,7 +63,7 @@ trait HasZhuJiangAXI4Bridge {
     axi.w.bits.data := zjAxi.wdata
     axi.w.bits.strb := zjAxi.wstrb
     axi.w.bits.last := zjAxi.wlast.asBool
-    axi.w.bits.user := DontCare
+    axi.w.bits.user := 0.U.asTypeOf(axi.w.bits.user)
 
     zjAxi.bvalid := axi.b.valid
     axi.b.ready := zjAxi.bready
@@ -227,7 +235,11 @@ trait HasCHIToZhuJiangBridge {
     dst.opcode := src.Opcode
     dst.respErr := src.RespErr
     dst.resp := src.Resp
-    dst.dataSource := src.DataSource
+    // Preserve FwdState for snoop opcodes, but reject unknown refill encodings
+    // before narrowing ZhuJiang's eight-bit field to the CHI issue width.
+    dst.dataSource := Mux(src.Opcode === zhujiang.chi.DatOpcode.CompData ||
+      src.Opcode === zhujiang.chi.DatOpcode.DataSepResp,
+      zhujiang.chi.ReturnDataSource.canonical(src.DataSource), src.DataSource)
     dst.cBusy.foreach(_ := src.CBusy)
     dst.dbID := src.DBID
     dst.ccID := 0.U

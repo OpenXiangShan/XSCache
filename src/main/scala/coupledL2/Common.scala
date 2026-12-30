@@ -299,6 +299,7 @@ class RespInfoBundle(implicit p: Parameters) extends L2Bundle
   val resp = chiOpt.map(_ => UInt(RESP_WIDTH.W))
   val pCrdType = chiOpt.map(_ => UInt(PCRDTYPE_WIDTH.W))
   val respErr = chiOpt.map(_ => UInt(RESPERR_WIDTH.W))
+  val dataSource = chiOpt.map(_ => UInt(DATASOURCE_WIDTH.W))
   val traceTag = chiOpt.map(_ => Bool())
 }
 
@@ -387,6 +388,8 @@ class NestedWriteback(implicit p: Parameters) extends L2Bundle {
 }
 
 class PrefetchCtrlFromCore extends Bundle {
+  val snPrefetchRetryPending = Bool()
+  val snPrefetchRetryGenerated = Bool()
   val l2_pf_master_en = Bool()
   val l2_pf_recv_en = Bool()
   val l2_pbop_en = Bool()
@@ -396,11 +399,28 @@ class PrefetchCtrlFromCore extends Bundle {
   val l2_pf_delay_latency = UInt(10.W)
 }
 
+class HermesRequest extends Bundle {
+  val addr = UInt(64.W)
+  val pc = UInt(64.W)
+  val source = UInt(MemReqSource.reqSourceBits.W)
+}
+
 class PrefetchRecv extends Bundle {
   val addr = UInt(64.W)
+  val pc = UInt(64.W)
   val pf_source = UInt(MemReqSource.reqSourceBits.W)
   val addr_valid = Bool()
   val pf_en = Bool()
+  val hermes = Bool()
+}
+
+// Completion feedback for the L1 Hermes predictor.  The address is a cache
+// line address and the off-chip bit comes from known return provenance.
+// Unknown or erroneous completions do not produce training feedback.
+class HermesFeedback extends Bundle {
+  val addr = UInt(64.W)
+  val offchip = Bool()
+  val merged = Bool()
 }
 
 class L2PrefetchRecv extends PrefetchRecv {
@@ -413,6 +433,11 @@ class L2ToL1PfCtrl extends Bundle {
   val strideDegree = UInt(2.W)
   val bertiDegree = UInt(2.W)
   val smsDegree = UInt(2.W)
+  val snPrefetchBlocked = Bool()
+  val snPrefetchRetry = Bool()
+  val snPrefetchRetryStream = Bool()
+  val snPrefetchRetryEpoch = Bool()
+  val hermesFeedback = Valid(new HermesFeedback)
 }
 
 object L2ToL1PfCtrl {
@@ -422,6 +447,12 @@ object L2ToL1PfCtrl {
     ctrl.strideDegree := 1.U
     ctrl.bertiDegree := 1.U
     ctrl.smsDegree := 1.U
+    ctrl.snPrefetchBlocked := false.B
+    ctrl.snPrefetchRetry := false.B
+    ctrl.snPrefetchRetryStream := false.B
+    ctrl.snPrefetchRetryEpoch := false.B
+    ctrl.hermesFeedback.valid := false.B
+    ctrl.hermesFeedback.bits := 0.U.asTypeOf(new HermesFeedback)
     ctrl
   }
 }

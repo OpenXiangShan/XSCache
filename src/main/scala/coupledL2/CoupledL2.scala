@@ -344,6 +344,8 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
 
   val pf_recv_node: Option[BundleBridgeSink[L2PrefetchRecv]] =
     if(hasReceiver) Some(BundleBridgeSink(Some(() => new L2PrefetchRecv))) else None
+  val hermes_recv_node: Option[BundleBridgeSink[DecoupledIO[HermesRequest]]] =
+    if (hasReceiver) Some(BundleBridgeSink(Some(() => Decoupled(new HermesRequest)))) else None
   val l3_pf_recv_node: Option[BundleBridgeSink[PrefetchRecv]] =
     if(hasReceiver && enableL3Prefetch) Some(BundleBridgeSink(Some(() => new PrefetchRecv))) else None
 
@@ -538,6 +540,14 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     val prefetchTrains = prefetchOpt.map(_ => Wire(Vec(banks, DecoupledIO(new PrefetchTrain()(pftParams)))))
     val prefetchResps = prefetchOpt.map(_ => Wire(Vec(banks, DecoupledIO(new PrefetchResp()(pftParams)))))
     val prefetchReqsReady = WireInit(VecInit(Seq.fill(banks)(false.B)))
+    prefetcher.foreach { pf =>
+      hermes_recv_node match {
+        case Some(recv) => pf.io.l1Hermes <> recv.in.head._1
+        case None =>
+          pf.io.l1Hermes.valid := false.B
+          pf.io.l1Hermes.bits := 0.U.asTypeOf(new HermesRequest)
+      }
+    }
     io.l2_tlb_req <> DontCare // TODO: l2_tlb_req should be Option
     prefetchOpt.foreach {
       _ =>
@@ -598,6 +608,12 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
 
     val stashPrefetchIdBits = TXNID_WIDTH - bankBits - 2
     require(stashPrefetchIdBits > 0)
+
+    // Reserve top-bit=0, all other bits=1 for no-response hints. Normal requests have
+    // stashFlag=0; MMIO has top-bit=1; stash uses slice=0, entries 0..15. With one bank,
+    // CHI's >=8-bit TxnID still leaves unused stash entries above 15.
+    require(banks > 1 || stashPrefetchIdBits > 4)
+    val hermesTxnID = ((BigInt(1) << (TXNID_WIDTH - 1)) - 1).U(TXNID_WIDTH.W)
 
     def setSliceID(txnID: UInt, sliceID: UInt, mmioReq: Bool): UInt = {
       val entryID = txnID(stashPrefetchIdBits - 1, 0)
@@ -741,22 +757,29 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       pf.io.stash_txreq.ready := req.ready
       req
     }
+    val hermesTxReqOpt = prefetcher.map { pf =>
+      val req = Wire(DecoupledIO(new CHIREQ))
+      req <> pf.io.hermes_txreq
+      req.bits.txnID := hermesTxnID
+      req
+    }
+    // Preserve the original normal/MMIO/stash arbiter size and RR state.
     val txreqArbInputs = slices.map(_.io.out.tx.req) ++ Seq(mmio.io.tx.req) ++ stashTxReqOpt.toSeq
     val mmioTxReqIndex = slices.size
     val stashTxReqIndex = slices.size + 1
     val txreq_arb = Module(new TwoLevelRRArbiter(new CHIREQ, txreqArbInputs.size))
     ArbPerf(txreq_arb, "txreq_arb")
-    val txreq = Wire(DecoupledIO(new CHIREQ))
+    val rewrittenTxreq = Wire(DecoupledIO(new CHIREQ))
     txreqArbInputs.zip(txreq_arb.io.in).foreach { case (req, in) => in <> req }
-    txreq <> txreq_arb.io.out
+    rewrittenTxreq <> txreq_arb.io.out
     val txreqFromMMIO = txreq_arb.io.chosen === mmioTxReqIndex.U
     val txreqFromStashPrefetch = prefetchOpt.map(_ => txreq_arb.io.chosen === stashTxReqIndex.U).getOrElse(false.B)
-    txreq.bits.txnID := Mux(
+    rewrittenTxreq.bits.txnID := Mux(
       txreqFromStashPrefetch,
       txreq_arb.io.out.bits.txnID,
       setSliceID(txreq_arb.io.out.bits.txnID, txreq_arb.io.chosen, txreqFromMMIO)
     )
-    when(txreq.valid && !txreqFromStashPrefetch && !txreqFromMMIO) {
+    when(rewrittenTxreq.valid && !txreqFromStashPrefetch && !txreqFromMMIO) {
       assert(
         txreq_arb.io.out.bits.txnID < (1 << stashPrefetchIdBits).U,
         "normal TxnID %d exceeds stash prefetch ID space (2^%d)",
@@ -764,6 +787,8 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
         stashPrefetchIdBits.U
       )
     }
+    val txreq = TXREQMerge(rewrittenTxreq, hermesTxReqOpt)
+    prefetcher.foreach(_.io.txreqHardStall := txreq.valid && !txreq.ready)
     val txrsp = Wire(DecoupledIO(new CHIRSP))
     fastArb(slices.map(_.io.out.tx.rsp), txrsp, Some("txrsp"))
 
@@ -779,7 +804,22 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
     rxsnp.ready := Cat(slices.zipWithIndex.map { case (s, i) => s.io.out.rx.snp.ready && rxsnpSliceID === i.U }).orR
 
     val rxrsp = Wire(DecoupledIO(new CHIRSP))
+    val hnCBusy = RegInit(VecInit(Seq.fill(banks)(0.U(3.W))))
+    val snCBusy = RegInit(0.U(3.W))
+    val snCBusyIdle = RegInit(0.U(10.W))
+    val hnNodeIds = cacheParams.hnNodeIds
+    val snNodeIds = cacheParams.snNodeIds
+    def cBusyFromHn(srcID: UInt): Bool = {
+      if (hnNodeIds.isEmpty) true.B
+      else VecInit(hnNodeIds.map(_.U === srcID)).asUInt.orR
+    }
+    def cBusyFromSn(srcID: UInt): Bool = {
+      if (snNodeIds.isEmpty) false.B
+      else VecInit(snNodeIds.map(_.U === srcID)).asUInt.orR
+    }
     val rxrspIsStashPrefetch = isStashPrefetchID(rxrsp.bits.txnID)
+    assert(!rxrsp.valid || rxrsp.bits.opcode === PCrdGrant || rxrsp.bits.txnID =/= hermesTxnID,
+      "Hermes PrefetchTgt must not receive RXRSP")
     val rxrspIsMMIO = rxrsp.bits.txnID.head(1).asBool && !rxrspIsStashPrefetch
     val isPCrdGrant = rxrsp.valid && rxrsp.bits.opcode === PCrdGrant
 
@@ -859,6 +899,8 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
 
     val rxdat = Wire(DecoupledIO(new CHIDAT))
     val rxdatIsStashPrefetch = isStashPrefetchID(rxdat.bits.txnID)
+    assert(!rxdat.valid || rxdat.bits.txnID =/= hermesTxnID,
+      "Hermes PrefetchTgt must not receive RXDAT")
     val rxdatIsMMIO = rxdat.bits.txnID.head(1).asBool && !rxdatIsStashPrefetch
     val rxdatSliceID = getSliceID(rxdat.bits.txnID)
     assert(!rxdat.valid || !rxdatIsStashPrefetch, "Stash prefetch should not receive RXDAT")
@@ -909,6 +951,69 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       linkMonitor.io.exitco.foreach { _ :=
         Cat(slices.zipWithIndex.map { case (s, i) => s.io.l2FlushDone.getOrElse(false.B)}).andR && io.cpu_wfi.getOrElse(false.B)
       }
+    }
+
+    // Decode actual completer IDs, not the destination L2 slice encoded in txnID.
+    val cbusyCompleters = (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct
+    prefetcher.foreach { pf =>
+      Seq(
+        (rxrsp.fire && !rxrspIsMMIO, rxrsp.bits.srcID, rxrsp.bits.cBusy),
+        (rxdat.fire && !rxdatIsMMIO, rxdat.bits.srcID, rxdat.bits.cBusy)
+      ).zipWithIndex.foreach { case ((fire, src, busy), lane) =>
+        val matches = cbusyCompleters.map(id => src === id.U)
+        pf.io.cbusySamples(lane).valid :=
+          fire && busy.isDefined.B && (if (matches.nonEmpty) VecInit(matches).asUInt.orR else false.B)
+        pf.io.cbusySamples(lane).bits.endpoint :=
+          (if (matches.nonEmpty) OHToUInt(VecInit(matches)) else 0.U)
+        pf.io.cbusySamples(lane).bits.busy := busy.getOrElse(0.U)
+      }
+    }
+
+    val rspFromSn = rxrsp.fire && !rxrspIsMMIO && cBusyFromSn(rxrsp.bits.srcID)
+    val datFromSn = rxdat.fire && !rxdatIsMMIO && cBusyFromSn(rxdat.bits.srcID)
+    when(rxrsp.fire && !rxrspIsMMIO) {
+      val rspCBusy = rxrsp.bits.cBusy.getOrElse(0.U(3.W))
+      when(cBusyFromSn(rxrsp.bits.srcID)) {
+        snCBusy := rspCBusy
+      }.elsewhen(cBusyFromHn(rxrsp.bits.srcID)) {
+        hnCBusy(rxrspSliceID) := rspCBusy
+      }
+    }
+    when(rxdat.fire && !rxdatIsMMIO) {
+      val datCBusy = rxdat.bits.cBusy.getOrElse(0.U(3.W))
+      when(cBusyFromSn(rxdat.bits.srcID)) {
+        snCBusy := datCBusy
+      }.elsewhen(cBusyFromHn(rxdat.bits.srcID)) {
+        hnCBusy(rxdatSliceID) := datCBusy
+      }
+    }
+    when(rspFromSn || datFromSn) {
+      snCBusyIdle := 0.U
+    }.elsewhen(snCBusy(1, 0) =/= 0.U) {
+      // DMT CompData may never return to this RN. Decay a stale SN hint so
+      // already-accepted CHI prefetch can drain and demand cannot deadlock.
+      when(snCBusyIdle === 1023.U) {
+        snCBusy := 0.U
+        snCBusyIdle := 0.U
+      }.otherwise {
+        snCBusyIdle := snCBusyIdle + 1.U
+      }
+    }
+
+    XSPerfAccumulate("cbusy_from_sn", rspFromSn || datFromSn)
+    val cBusyFromHnRsp = rxrsp.fire && !rxrspIsMMIO && cBusyFromHn(rxrsp.bits.srcID)
+    val cBusyFromHnDat = rxdat.fire && !rxdatIsMMIO && cBusyFromHn(rxdat.bits.srcID)
+    XSPerfAccumulate("cbusy_from_hn", cBusyFromHnRsp || cBusyFromHnDat)
+    XSPerfAccumulate("cbusy_sn_hot", snCBusy(1, 0) >= 2.U)
+    XSPerfAccumulate("cbusy_sn_decay", snCBusyIdle === 1023.U && snCBusy(1, 0) =/= 0.U)
+    XSPerfAccumulate("cbusy_hn_hot", PopCount(VecInit(hnCBusy.map(_(1, 0) >= 2.U))))
+    val snHotPrev = RegNext(snCBusy(1, 0) >= 2.U, false.B)
+    XSPerfAccumulate("cbusy_sn_release", snHotPrev && snCBusy(1, 0) < 2.U)
+    XSPerfAccumulate("cbusy_sn_release_txreq", snHotPrev && snCBusy(1, 0) < 2.U && txreq.fire)
+
+    prefetcher.foreach { pf =>
+      pf.io.hnCBusy := hnCBusy
+      pf.io.snCBusy := snCBusy
     }
 
     XSPerfAccumulate("pcrd_count", pCrdQueue_s2.io.enq.fire)

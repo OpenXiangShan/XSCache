@@ -80,6 +80,7 @@ class RXDAT(implicit p: Parameters) extends CoupledL2Module {
   io.in.respInfo.resp.get         := io.out.bits.resp
   io.in.respInfo.pCrdType.get     := DontCare // RXDAT Channel does not have a pCrdType field
   io.in.respInfo.respErr.get      := io.out.bits.respErr
+  io.in.respInfo.dataSource.get   := io.out.bits.dataSource
   io.in.respInfo.traceTag.get     := io.out.bits.traceTag
   io.in.respInfo.denied           := io.out.bits.respErr === RespErrEncodings.NDERR
   io.in.respInfo.corrupt          := io.out.bits.respErr === RespErrEncodings.DERR || io.out.bits.respErr === RespErrEncodings.NDERR || dataCheck || poison

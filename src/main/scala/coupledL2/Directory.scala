@@ -88,6 +88,8 @@ class DirRead(implicit p: Parameters) extends L2Bundle {
 
 class DirResult(implicit p: Parameters) extends L2Bundle {
   val hit = Bool()
+  // Unlike tag (the selected victim on a miss), this is always the lookup request tag.
+  val lookupTag = UInt(tagBits.W)
   val tag = UInt(tagBits.W)
   val set = UInt(setBits.W)
   val way = UInt(wayBits.W)  // hit way or victim way
@@ -355,6 +357,7 @@ class Directory(implicit p: Parameters) extends L2Module {
   io.resp.bits.meta  := meta_s3
   io.metaOnHit := metaOnHit_s3
   io.resp.bits.tag   := tag_s3
+  io.resp.bits.lookupTag := req_s3.tag
   io.resp.bits.set   := set_s3
   io.resp.bits.error := error_s3  // depends on ECC
   io.errOnSnp := errorOnSNP_s3

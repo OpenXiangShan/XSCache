@@ -1187,6 +1187,27 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.dataRefill.bits.pfReqSrc := req.reqSource
   io.dataRefill.bits.addr := Cat(req.tag, req.set, 0.U(offsetBits.W))
   io.dataRefill.bits.latency := timer
+  val refillSource = Module(new xscache.coupledL2.prefetch.HermesRefillSource(DATASOURCE_WIDTH))
+  refillSource.io.clear := io.alloc.valid
+  val sourceRspError = RegInit(false.B)
+  when(io.alloc.valid) {
+    sourceRspError := false.B
+  }.elsewhen(rxrsp.valid && rxrsp.bits.respErr.get(1)) {
+    sourceRspError := true.B
+  }
+  refillSource.io.priorError := denied || corrupt || sourceRspError ||
+    (rxrsp.valid && rxrsp.bits.respErr.get(1))
+  // Late split completions cannot retroactively validate data-only feedback.
+  // Keep the ordinary refill event unchanged and conservatively skip its label.
+  refillSource.io.responseComplete := rxdat.bits.chiOpcode.get === CompData || state.w_grant ||
+    (rxrsp.valid && rxrsp.bits.chiOpcode.get === RespSepData)
+  refillSource.io.beat.valid := rxdat.valid &&
+    (rxdat.bits.chiOpcode.get === CompData || rxdat.bits.chiOpcode.get === DataSepResp)
+  refillSource.io.beat.bits.source := rxdat.bits.dataSource.get
+  refillSource.io.beat.bits.last := rxdatLastValid
+  refillSource.io.beat.bits.error := rxdat.bits.denied || rxdat.bits.corrupt || rxdat.bits.respErr.get(1)
+  io.dataRefill.bits.sourceKnown := refillSource.io.result.valid
+  io.dataRefill.bits.fromMemory := refillSource.io.result.bits
 
   // RXRSP
   when (rxrsp.valid) {

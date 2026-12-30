@@ -29,6 +29,9 @@ class PfStatInMSHRBundle()(implicit p: Parameters) extends L2Bundle {
   val pfLateReqSrc = UInt(MemReqSource.reqSourceBits.W)
   val pfLateHitReqSrc = UInt(MemReqSource.reqSourceBits.W)
 
+  // Accepted CPU demand merge: a non-offchip L2 service outcome for Hermes.
+  val hermesMerge = Valid(UInt(addressBits.W))
+
   val hitPf = Bool()
   val hitPfReqSrc = UInt(MemReqSource.reqSourceBits.W)
   val hitPfLatency = UInt(timestampBits.W)

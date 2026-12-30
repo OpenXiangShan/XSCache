@@ -23,6 +23,24 @@ import utility._
 import org.chipsalliance.cde.config.Parameters
 import xscache.chi.{CHIREQ, SAM}
 
+/** Keep the original normal arbiter and pipeline unchanged. A best-effort hint
+  * uses only an idle normal TXREQ cycle. This is Decoupled (not AXI irrevocable):
+  * LinkLayer captures a physical flit only on fire, so no extra output queue is
+  * needed to retain a hint while link credits are unavailable.
+  */
+object TXREQMerge {
+  def apply[T <: Data](normal: DecoupledIO[T], hint: Option[DecoupledIO[T]]): DecoupledIO[T] = {
+    hint.map { h =>
+      val out = Wire(Decoupled(chiselTypeOf(normal.bits)))
+      out.valid := normal.valid || h.valid
+      out.bits := Mux(normal.valid, normal.bits, h.bits)
+      normal.ready := out.ready
+      h.ready := out.ready && !normal.valid
+      out
+    }.getOrElse(normal)
+  }
+}
+
 class TXBlockBundle(implicit p: Parameters) extends CoupledL2Bundle {
   // val blockSinkBReqEntrance = Bool()
   val blockMSHRReqEntrance = Bool()

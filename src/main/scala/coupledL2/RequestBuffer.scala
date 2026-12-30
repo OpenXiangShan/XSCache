@@ -218,6 +218,8 @@ class RequestBuffer(flow: Boolean = true, entries: Int = 4)(implicit p: Paramete
   io.pfStatInMSHR.pfLate := io.in.valid && dup
   io.pfStatInMSHR.pfLateReqSrc := io.in.bits.reqSource
   io.pfStatInMSHR.pfLateHitReqSrc := dupHitSrc
+  io.pfStatInMSHR.hermesMerge.valid := io.in.fire && mergeA && MemReqSource.isCPUReq(in.reqSource)
+  io.pfStatInMSHR.hermesMerge.bits := Cat(in.tag, in.set, 0.U(offsetBits.W))
   io.hasMergeA := mergeA && io.in.valid && !sameAddr(in, RegNext(in))
 
   //!! TODO: we can also remove those that duplicate with mainPipe

@@ -26,6 +26,26 @@ import xscache.coupledL2._
 import xscache.coupledL2.utils._
 import xscache.chi.{CHIREQ, CHIRSP, HasCHIOpcodes, MPAM, MemAttr, OrderEncodings, SAM}
 
+class DecoupledBusyGate[T <: Data](gen: T) extends Module {
+  val io = IO(new Bundle {
+    val in = Flipped(Decoupled(gen.cloneType))
+    val out = Decoupled(gen.cloneType)
+    val busy = Input(Bool())
+  })
+
+  private val presented = RegInit(false.B)
+  private val enabled = !io.busy || presented
+  io.out.valid := io.in.valid && enabled
+  io.out.bits := io.in.bits
+  io.in.ready := io.out.ready && enabled
+
+  when(io.out.fire) {
+    presented := false.B
+  }.elsewhen(io.out.valid) {
+    presented := true.B
+  }
+}
+
 /* virtual address */
 trait HasPrefetcherHelper extends HasCircularQueuePtrHelper with HasCoupledL2Parameters with HasPrefetchParameters {
   // filter
@@ -207,6 +227,13 @@ class PrefetchTopIO(implicit p: Parameters) extends PrefetchBundle {
   val train = Vec(banks, Flipped(DecoupledIO(new PrefetchTrain)))
   val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
   val req = Vec(banks, DecoupledIO(new PrefetchReq))
+  val hermes_txreq = DecoupledIO(new CHIREQ)
+  val l1Hermes = Flipped(Decoupled(new HermesRequest))
+  val hnCBusy = Input(Vec(1 << bankBits, UInt(3.W)))
+  val snCBusy = Input(UInt(3.W))
+  val cbusySamples = Flipped(Vec(2, Valid(new utility.CBusySample(
+    math.max(1, (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct.size)))))
+  val txreqHardStall = Input(Bool())
   val stash_txreq = DecoupledIO(new CHIREQ)
   val stash_rxrsp = Flipped(DecoupledIO(new CHIRSP))
   val resp = Vec(banks, Flipped(DecoupledIO(new PrefetchResp)))
@@ -242,6 +269,66 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val pbopDegree = prefetchController.io.l2PfFbCtrl.pbopDegree
   val tpDegree = prefetchController.io.l2PfFbCtrl.tpDegree
 
+  // CHI E.b CBusy[1:0]: 00 <50%, 01 >50%, 10 >75%, 11 >90%.
+  // HN hint is per-bank; SN hint is global because DMT CompData comes from SN.
+  val bankCBusy = io.hnCBusy.map(_(1, 0))
+  private val completers = (cacheParams.hnNodeIds ++ cacheParams.snNodeIds).distinct
+  private val pressureMode = utility.CBusyRuntimeConfig.mode(
+    s"prefetchCBusyMode${cacheParams.hartId}", if (completers.nonEmpty) 2 else 0
+  )
+  private val snStopEnable = Constantin.createRecord(s"snPrefetchPressureEnable${cacheParams.hartId}", initValue = true)
+  private val hermesCBusyGateEnable = Constantin.createRecord("hermesCBusyGateEnable", initValue = true)
+  private val ddrPressureEnable = snStopEnable && hermesCBusyGateEnable.orR
+  private val pressurePredictor = Module(new utility.CBusyPredictor(math.max(1, completers.size)))
+  utility.CBusyRuntimeConfig.connect(pressurePredictor.io.config, "bopCbusy", cacheParams.hartId.toString)
+  pressurePredictor.io.samples := io.cbusySamples
+  for (lane <- 0 until 2) {
+    pressurePredictor.io.samples(lane).valid := io.cbusySamples(lane).valid &&
+      (pressureMode === 2.U || ddrPressureEnable)
+  }
+  if (completers.isEmpty) {
+    assert(pressureMode =/= 2.U, "Predictive CBusy requires explicit completer node IDs")
+  }
+  private val predictedPressure = utility.CBusyPolicy.max(pressurePredictor.io.state.toSeq)
+  private val predictedSnPressure = utility.CBusyPolicy.max(completers.zipWithIndex.collect {
+    case (id, i) if cacheParams.snNodeIds.contains(id) => pressurePredictor.io.state(i)
+  })
+  private val snPressure = utility.CBusyPolicy.select(pressureMode, io.snCBusy, predictedSnPressure)
+  private val predictedHnPressure = utility.CBusyPolicy.max(completers.zipWithIndex.collect {
+    case (id, i) if cacheParams.hnNodeIds.contains(id) => pressurePredictor.io.state(i)
+  })
+  private val ddrPressure = Module(new utility.DdrPrefetchPressure(
+    math.max(1, completers.size), cacheParams.snNodeIds.distinct.map(completers.indexOf)
+  ))
+  ddrPressure.io.samples := io.cbusySamples
+  ddrPressure.io.hnLevel := predictedHnPressure
+  private val snPrefetchBlocked = ddrPressureEnable && ddrPressure.io.blocked
+  l2ToL1PfCtrl.snPrefetchBlocked := snPrefetchBlocked
+  // High SN samples or HN level three must never be bypassed by a retry token.
+  l2ToL1PfCtrl.snPrefetchRetry := false.B
+  l2ToL1PfCtrl.snPrefetchRetryStream := false.B
+  l2ToL1PfCtrl.snPrefetchRetryEpoch := false.B
+  private val snBlockedPrev = RegNext(snPrefetchBlocked, false.B)
+  XSPerfAccumulate("sn_prefetch_high_samples", ddrPressure.io.highSamples)
+  XSPerfAccumulate("sn_prefetch_low_samples", ddrPressure.io.lowSamples)
+  XSPerfAccumulate("sn_prefetch_blocked_cycles", snPrefetchBlocked)
+  XSPerfAccumulate("sn_prefetch_stop_events", snPrefetchBlocked && !snBlockedPrev)
+  XSPerfAccumulate("sn_prefetch_resume_events", !snPrefetchBlocked && snBlockedPrev)
+  XSPerfAccumulate("ddr_prefetch_sn_high_cycles", ddrPressureEnable && ddrPressure.io.snBlocked)
+  XSPerfAccumulate("ddr_prefetch_hn_high_cycles", ddrPressureEnable && ddrPressure.io.hnBlocked)
+  val bankFarOff = RegInit(VecInit(Seq.fill(banks)(false.B)))
+  val snFarOff = RegInit(false.B)
+  for (i <- 0 until banks) {
+    val raw = Mux(bankCBusy(i) > io.snCBusy(1, 0), bankCBusy(i), io.snCBusy(1, 0))
+    val pressure = utility.CBusyPolicy.select(pressureMode, Cat(0.U(1.W), raw), predictedPressure)
+    bankFarOff(i) := pressure >= 2.U
+  }
+  snFarOff := snPressure >= 2.U
+  private val ordinaryCBusyGateEnable = Constantin.createRecord(
+    s"l2PrefetchCBusyGateEnable${cacheParams.hartId}", initValue = false
+  )
+  private val stashFarOff = VecInit(bankFarOff.map(_ || snFarOff))
+  val pftFarOff = VecInit(stashFarOff.map(off => ordinaryCBusyGateEnable && off))
   l2ToL1PfCtrl.streamDegree := streamDegree
   l2ToL1PfCtrl.strideDegree := strideDegree
   l2ToL1PfCtrl.bertiDegree := bertiDegree
@@ -282,7 +369,16 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   io.tlb_req.resp.ready := true.B
 
   val stashPrefetcher = Module(new StashPrefetcher)
+  val stashCBusyGateEnable = Constantin.createRecord(s"stashCBusyGateEnable${cacheParams.hartId}", initValue = false)
+  val stashTxreqGateEnable = Constantin.createRecord(s"stashTxreqGateEnable${cacheParams.hartId}", initValue = false)
+  val l2HardCnt = RegInit(0.U(3.W))
+  when(io.txreqHardStall) {
+    l2HardCnt := Mux(l2HardCnt === 7.U, l2HardCnt, l2HardCnt + 1.U)
+  }.otherwise { l2HardCnt := 0.U }
+  val l2Hard = l2HardCnt >= 2.U
   stashPrefetcher.io.recv := io.l3_recv
+  stashPrefetcher.io.allow := VecInit(stashFarOff.map(off =>
+    (!stashCBusyGateEnable || !off) && (!stashTxreqGateEnable || !l2Hard)))
   io.stash_txreq <> stashPrefetcher.io.txreq
   stashPrefetcher.io.rxrsp <> io.stash_rxrsp
 
@@ -495,9 +591,17 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     selectOH(i) := VecInit(PriorityEncoderOH(select(i).asUInt).asBools)
     pftQueue(i).io.enq.valid := select(i).asUInt.orR
     pftQueue(i).io.enq.bits := ParallelPriorityMux(select(i).asUInt, reqsBits)
-    pipe(i).io.in <> pftQueue(i).io.deq
+    pipe(i).io.in.valid := pftQueue(i).io.deq.valid && !pftFarOff(i)
+    pipe(i).io.in.bits := pftQueue(i).io.deq.bits
+    pftQueue(i).io.deq.ready := pipe(i).io.in.ready && !pftFarOff(i)
     io.req(i) <> pipe(i).io.out
   }
+
+  val pftqHold = VecInit((0 until banks).map(i => pftQueue(i).io.deq.valid && pftFarOff(i)))
+  XSPerfAccumulate("pftq_deq_hold", PopCount(pftqHold))
+  XSPerfAccumulate("pftq_full", PopCount(VecInit(pftQueue.map(_.io.full))))
+  XSPerfAccumulate("pftq_overwrite", PopCount(VecInit(pftQueue.map(_.io.overwrite))))
+  XSPerfAccumulate("pftq_issue_fire", PopCount(VecInit(pipe.map(_.io.in.fire))))
 
   for ((reqOpt, j) <- reqs.zipWithIndex) {
     reqOpt.foreach { req =>
@@ -506,6 +610,135 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   }
 
   val reqsFire = reqs.map(_.map(_.fire).getOrElse(false.B))
+
+  // Match the old L2 Hermes demand-miss injection, without inserting observation copies
+  // into ordinary prefetch arbitration. Both train.ready and ordinary req.ready stay unchanged.
+  val hermesEnable = Constantin.createRecord(s"hermesL2Enable${cacheParams.hartId}", initValue = 0).orR
+  val hermesContextBits = math.max(32, pcBitOpt.getOrElse(32))
+  val hermes = Module(new HermesL2Filter(fullAddressBits, banks * 3, hermesContextBits))
+  hermes.io.enable := hermesEnable
+  hermes.io.issueBlocked := snPrefetchBlocked
+  hermes.io.activation := Constantin.createRecord(
+    s"hermesL2ActivationThreshold${cacheParams.hartId}", initValue = (1 << 10) - 18
+  )(9, 0).asSInt
+  hermes.io.trainingNegative := Constantin.createRecord(
+    s"hermesL2TrainingNegative${cacheParams.hartId}", initValue = (1 << 10) - 35
+  )(9, 0).asSInt
+  hermes.io.trainingPositive := Constantin.createRecord(
+    s"hermesL2TrainingPositive${cacheParams.hartId}", initValue = 40
+  )(9, 0).asSInt
+  val hermesDemandMiss = hermesEnable && train.fire && !train.bits.hit &&
+    MemReqSource.isCPUReq(train.bits.reqsource)
+  hermes.io.candidate.valid := hermesDemandMiss
+  // CoupledL2 restores the slice bank bits in io.train before this train arbitration.
+  // train.bits.addr is already a full physical address: restoring it again would corrupt it.
+  hermes.io.candidate.bits.addr := train.bits.addr
+  hermes.io.candidate.bits.context := train.bits.pc.getOrElse(0.U)
+  // The old demand observation copies normalize pfSource to CPULoadData, including stores.
+  hermes.io.candidate.bits.source := MemReqSource.CPULoadData.id.U
+  hermes.io.candidate.bits.alreadyMiss := true.B
+  for (i <- 0 until banks) {
+    val fb = pfFeedbackVec(i)
+    val refill = hermes.io.outcomes(i * 3)
+    refill.valid := fb.dataRefill.valid && fb.dataRefill.bits.isDemand
+    refill.bits.addr := restoreAddress(fb.dataRefill.bits.addr, i)
+    refill.bits.offchip := fb.dataRefill.bits.fromMemory
+    refill.bits.trainable := fb.dataRefill.bits.sourceKnown
+    refill.bits.lookupMiss := false.B
+    refill.bits.merged := false.B
+    val hit = hermes.io.outcomes(i * 3 + 1)
+    hit.valid := fb.dirResult.valid && fb.dirResult.bits.replacerInfo.channel === 1.U &&
+      MemReqSource.isCPUReq(fb.dirResult.bits.replacerInfo.reqSource)
+    hit.bits.addr := restoreAddress(Cat(fb.dirResult.bits.lookupTag, fb.dirResult.bits.set, 0.U(offsetBits.W)), i)
+    hit.bits.offchip := false.B
+    hit.bits.trainable := !fb.dirResult.bits.error &&
+      !fb.dirResult.bits.meta.tagErr && !fb.dirResult.bits.meta.dataErr
+    hit.bits.lookupMiss := !fb.dirResult.bits.hit
+    hit.bits.merged := false.B
+    val merged = hermes.io.outcomes(i * 3 + 2)
+    merged.valid := fb.pfStatInMSHR.hermesMerge.valid
+    merged.bits.addr := restoreAddress(fb.pfStatInMSHR.hermesMerge.bits, i)
+    merged.bits.offchip := false.B
+    // A merge alone does not identify the eventual data source.
+    merged.bits.trainable := false.B
+    merged.bits.lookupMiss := false.B
+    merged.bits.merged := true.B
+  }
+  // Stream/L1 Hermes bypass the L2 predictor but share the same pressure gate.
+  // Ordinary L2 prefetch arbitration is not enlarged or backpressured by these hints.
+  val hintArb = Module(new RRArbiter(new HermesRequest, 2))
+  hintArb.io.in(0) <> io.l1Hermes
+  hintArb.io.in(1).valid := hermes.io.issue.valid
+  hintArb.io.in(1).bits.addr := hermes.io.issue.bits
+  hintArb.io.in(1).bits.pc := 0.U
+  hintArb.io.in(1).bits.source := MemReqSource.CPULoadData.id.U
+  hermes.io.issue.ready := hintArb.io.in(1).ready
+  val hintQueue = Module(new Queue(new HermesRequest, 8))
+  hintQueue.io.enq <> hintArb.io.out
+  val hintGate = Module(new DecoupledBusyGate(new HermesRequest))
+  hintGate.io.busy := snPrefetchBlocked
+  hintGate.io.in <> hintQueue.io.deq
+  val hermesTgt = Module(new HermesPrefetchTgt)
+  hermesTgt.io.addr.valid := hintGate.io.out.valid
+  hermesTgt.io.addr.bits := hintGate.io.out.bits.addr
+  hintGate.io.out.ready := hermesTgt.io.addr.ready
+  io.hermes_txreq <> hermesTgt.io.txreq
+  io.hermes_txreq.bits.rsvdc := MuxLookup(hintGate.io.out.bits.source, 15.U)(Seq(
+    MemReqSource.Prefetch2L2Stream.id.U -> 0.U,
+    MemReqSource.Prefetch2L2Stride.id.U -> 1.U,
+    MemReqSource.Prefetch2L2Berti.id.U -> 2.U,
+    MemReqSource.Prefetch2L2SMS.id.U -> 3.U,
+    MemReqSource.Prefetch2L2NL.id.U -> 4.U,
+    MemReqSource.Prefetch2L2BOP.id.U -> 5.U,
+    MemReqSource.Prefetch2L2PBOP.id.U -> 6.U,
+    MemReqSource.Prefetch2L2TP.id.U -> 7.U,
+    MemReqSource.Prefetch2L2CDP.id.U -> 8.U,
+    MemReqSource.CPULoadData.id.U -> 9.U))
+  XSPerfAccumulate("hermes_l1_req_received", io.l1Hermes.fire)
+
+  // Preserve all bank completions through small per-event queues. Labels use
+  // known DataSource provenance, never the old refill-latency threshold.
+  val feedbackArb = Module(new RRArbiter(new HermesFeedback, banks * 2))
+  val feedbackDrop = Wire(Vec(banks * 2, Bool()))
+  for (bank <- 0 until banks; kind <- 0 until 2) {
+    val lane = bank * 2 + kind
+    val q = Module(new Queue(new HermesFeedback, 8))
+    val fb = pfFeedbackVec(bank)
+    if (kind == 0) {
+      q.io.enq.valid := fb.dataRefill.valid && fb.dataRefill.bits.isDemand && fb.dataRefill.bits.sourceKnown
+      q.io.enq.bits.addr := restoreAddress(fb.dataRefill.bits.addr, bank)
+      q.io.enq.bits.offchip := fb.dataRefill.bits.fromMemory
+    } else {
+      q.io.enq.valid := fb.dirResult.valid && fb.dirResult.bits.hit && !fb.dirResult.bits.error &&
+        !fb.dirResult.bits.meta.tagErr && !fb.dirResult.bits.meta.dataErr &&
+        MemReqSource.isCPUReq(fb.dirResult.bits.replacerInfo.reqSource)
+      q.io.enq.bits.addr := restoreAddress(Cat(fb.dirResult.bits.lookupTag, fb.dirResult.bits.set, 0.U(offsetBits.W)), bank)
+      q.io.enq.bits.offchip := false.B
+    }
+    q.io.enq.bits.merged := false.B
+    feedbackDrop(lane) := q.io.enq.valid && !q.io.enq.ready
+    feedbackArb.io.in(lane) <> q.io.deq
+  }
+  feedbackArb.io.out.ready := true.B
+  l2ToL1PfCtrl.hermesFeedback.valid := feedbackArb.io.out.valid
+  l2ToL1PfCtrl.hermesFeedback.bits := feedbackArb.io.out.bits
+  XSPerfAccumulate("hermes_l1_feedback_drop", PopCount(feedbackDrop))
+  XSPerfAccumulate("hermes_l2_demand_miss_candidate", hermesDemandMiss)
+  XSPerfAccumulate("hermes_l2_tracking_full", hermes.io.trackingFull)
+  XSPerfAccumulate("hermes_l2_training_unknown", hermes.io.trainingUnknown)
+  XSPerfAccumulate("hermes_l2_issue_queue_drop", hermes.io.issueDrop)
+  XSPerfAccumulate("hermes_l2_pending_timeout", hermes.io.timedOut)
+  XSPerfAccumulate("hermes_l2_txreq_sent", io.hermes_txreq.fire)
+  XSPerfAccumulate("hermes_l2_training_issued", hermes.io.training.valid && hermes.io.training.bits.issued)
+  XSPerfAccumulate("hermes_l2_training_not_issued", hermes.io.training.valid && !hermes.io.training.bits.issued)
+  XSPerfAccumulate("hermes_l2_true_positive", hermes.io.training.valid &&
+    hermes.io.training.bits.predicted && hermes.io.training.bits.offchip)
+  XSPerfAccumulate("hermes_l2_false_positive", hermes.io.training.valid &&
+    hermes.io.training.bits.predicted && !hermes.io.training.bits.offchip)
+  XSPerfAccumulate("hermes_l2_true_negative", hermes.io.training.valid &&
+    !hermes.io.training.bits.predicted && !hermes.io.training.bits.offchip)
+  XSPerfAccumulate("hermes_l2_false_negative", hermes.io.training.valid &&
+    !hermes.io.training.bits.predicted && hermes.io.training.bits.offchip)
 
   XSPerfAccumulate("prefetch_train_valid", train.valid)
   XSPerfAccumulate("prefetch_train_in_valid", PopCount(io.train.map(_.valid)))

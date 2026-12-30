@@ -168,6 +168,12 @@ class TXDAT(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     dat.resp := task.resp.get
     // dat.fwdState := task.fwdState.get
     dat.setFwdState(task.fwdState.get)
+    // Do not overwrite FwdState on snoop data responses.
+    if (p(EnableL2DecoupledDownstreamCHI)) {
+      when(task.chiOpcode.get === CompData || task.chiOpcode.get === DataSepResp) {
+        dat.dataSource := zhujiang.chi.ReturnDataSource.PeerCache.U
+      }
+    }
     dat.traceTag := task.traceTag.get
     dat.dataCheck match {
       case Some(x) =>
