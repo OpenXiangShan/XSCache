@@ -788,6 +788,16 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
       )
     }
     val txreq = TXREQMerge(rewrittenTxreq, hermesTxReqOpt)
+    // Shared hint path (Hermes/Stream); normal includes MMIO and stash.
+    hermesTxReqOpt.foreach { hint =>
+      val hermes = hint.bits.rsvdc === 9.U
+      XSPerfAccumulate("l2_hint_normal_conflict", rewrittenTxreq.valid && hint.valid)
+      XSPerfAccumulate("l2_hermes_normal_conflict", rewrittenTxreq.valid && hint.valid && hermes)
+      XSPerfAccumulate("l2_hermes_hint_fire", hint.fire && hermes)
+      XSPerfAccumulate("l2_stream_hint_fire", hint.fire && hint.bits.rsvdc === 0.U)
+      XSPerfAccumulate("l2_normal_txreq_blocked_by_hermes", rewrittenTxreq.valid && !rewrittenTxreq.ready && hint.fire && hermes)
+      XSPerfAccumulate("l2_hint_txreq_stall", hint.valid && !hint.ready)
+    }
     prefetcher.foreach(_.io.txreqHardStall := txreq.valid && !txreq.ready)
     val txrsp = Wire(DecoupledIO(new CHIRSP))
     fastArb(slices.map(_.io.out.tx.rsp), txrsp, Some("txrsp"))

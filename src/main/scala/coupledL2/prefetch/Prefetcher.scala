@@ -613,7 +613,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
 
   // Match the old L2 Hermes demand-miss injection, without inserting observation copies
   // into ordinary prefetch arbitration. Both train.ready and ordinary req.ready stay unchanged.
-  val hermesEnable = Constantin.createRecord(s"hermesL2Enable${cacheParams.hartId}", initValue = 0).orR
+  val hermesEnable = Constantin.createRecord(s"hermesL2Enable${cacheParams.hartId}", initValue = p(HermesDdrDefault))
   val hermesContextBits = math.max(32, pcBitOpt.getOrElse(32))
   val hermes = Module(new HermesL2Filter(fullAddressBits, banks * 3, hermesContextBits))
   hermes.io.enable := hermesEnable

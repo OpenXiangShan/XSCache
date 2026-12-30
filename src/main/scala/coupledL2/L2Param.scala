@@ -27,6 +27,7 @@ import xscache.coupledL2.prefetch._
 import utility.{Code, MemReqSource, ReqSourceKey}
 import xscache.common.{AliasKey, CacheParameters, IsHitKey, PrefetchKey, BankBitsKey}
 
+case object HermesDdrDefault extends Field[Boolean](false)
 case object EnableL2ClockGate extends Field[Boolean](true)
 case object EnableL2DecoupledDownstreamCHI extends Field[Boolean](false)
 
