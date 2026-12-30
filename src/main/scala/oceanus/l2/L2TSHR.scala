@@ -637,6 +637,13 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   rbeEVB.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.EVB
   rbeREQ.io.blockFromVPipe.REQ := vPipeREQ.io.blockRBE.REQ
 
+  // Observation only. Distinguish the executing prefetch from its queued successor.
+  val activeStash = IO(Output(Bool()))
+  val demandSelected = IO(Input(Bool()))
+  activeStash := vPipeREQ.activeStash
+  vPipeREQ.observe.enter := rbeREQ.io.in.fire
+  vPipeREQ.observe.reuseDemand := rbeREQ.io.in.fire && io.fromAlloc.reuse.REQ && demandSelected
+
   vPipeREQ.io.UpRXREQ.valid := rbeREQ.io.out.valid
   vPipeREQ.io.UpRXREQ.bits := rbeREQ.io.out.bits.req
   vPipeREQ.io.UpRXREQTrain.foreach(_ := rbeREQ.io.out.bits.train.get)

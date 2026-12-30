@@ -39,6 +39,11 @@ trait L2SliceLocatable {
   def getTxnIDFromTSHRId(tshrId: Int) = (tshrId.U << log2Ceil(sliceNum)) | sliceIdx.U(log2Ceil(sliceNum).W)
 }
 
+object L2TSHRCtrl {
+  val stallNames = Seq("quota", "lost_arb", "no_slot", "req_busy", "reserved",
+    "req_busy_stash", "req_busy_other")
+}
+
 class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val nodeId: Int, val pfTrainEnable: Boolean = false)(implicit val p: Parameters) extends Module
     with HasL2Params 
     with L2SliceLocatable
@@ -52,6 +57,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val UpRXEVT = Flipped(Decoupled(new FlitEVT))
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
     val UpRXREQ = Flipped(Decoupled(new FlitREQ))
+    val PfRXREQ = Flipped(Decoupled(new FlitREQ))
     val UpRXREQTrain = if (pfTrainEnable) Some(Input(new L2PrefetchTrainContext)) else None
 
     val UpTXSNP = Decoupled(new FlitSNP)
@@ -181,17 +187,50 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     io.DnRXSNP, paramL2.dnRxSnpInputMode, "dn_rxsnp_entry_queue")
 
   // Keep the training context in the same entry as its REQ across stalls and refills.
+  private val entryCycle = withReset(controlReset) { RegInit(0.U(32.W)) }
+  entryCycle := entryCycle + 1.U
   val upRxReqInput = Wire(Decoupled(new Bundle {
     val req = new FlitREQ
     val train = if (pfTrainEnable) Some(new L2PrefetchTrainContext) else None
+    val arrived = UInt(32.W)
+    val demand = Bool()
   }))
   upRxReqInput.valid := io.UpRXREQ.valid
   upRxReqInput.bits.req := io.UpRXREQ.bits
   upRxReqInput.bits.train.foreach(_ := io.UpRXREQTrain.get)
+  upRxReqInput.bits.arrived := entryCycle
+  upRxReqInput.bits.demand := true.B
   io.UpRXREQ.ready := upRxReqInput.ready
 
-  val upRxReqPayload = entryPipeline(
-    upRxReqInput, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
+  val pfRxReqInput = Wire(chiselTypeOf(upRxReqInput))
+  pfRxReqInput.valid := io.PfRXREQ.valid
+  pfRxReqInput.bits.req := io.PfRXREQ.bits
+  pfRxReqInput.bits.train.foreach(ctx => ctx := 0.U.asTypeOf(ctx))
+  pfRxReqInput.bits.arrived := entryCycle
+  pfRxReqInput.bits.demand := false.B
+  io.PfRXREQ.ready := pfRxReqInput.ready
+
+  private val demandTail = WireDefault(false.B)
+  private val olderPrefetch = WireDefault(false.B)
+  val upRxReqPayload = if (paramL2.upRxReqInputMode == "skid") {
+    val demandQ = withReset(controlReset) { Module(new CompressingQueue(chiselTypeOf(upRxReqInput.bits))) }
+    val prefetchQ = withReset(controlReset) { Module(new CompressingQueue(chiselTypeOf(pfRxReqInput.bits))) }
+    demandQ.io.enq <> upRxReqInput
+    prefetchQ.io.enq <> pfRxReqInput
+
+    val selected = Wire(Decoupled(chiselTypeOf(upRxReqInput.bits)))
+    arb(Seq(demandQ.io.deq, prefetchQ.io.deq), selected, Some("up_rxreq_class"))
+    demandTail := !demandQ.io.enq.ready
+    // Compare ages modulo 2^32. Simultaneous arrivals are peers.
+    olderPrefetch := prefetchQ.io.deq.valid && !prefetchQ.io.deq.fire &&
+      (entryCycle - prefetchQ.io.deq.bits.arrived) > (entryCycle - demandQ.io.deq.bits.arrived)
+    selected
+  } else {
+    // Preserve a single demand-first admission before the direct/pipe path.
+    val merged = Wire(Decoupled(chiselTypeOf(upRxReqInput.bits)))
+    arb(Seq(upRxReqInput, pfRxReqInput), merged, Some("up_rxreq_class"))
+    entryPipeline(merged, paramL2.upRxReqInputMode, "up_rxreq_entry_queue")
+  }
   val upRxReqEntry = Wire(Decoupled(new FlitREQ))
   upRxReqEntry.valid := upRxReqPayload.valid
   upRxReqEntry.bits := upRxReqPayload.bits.req
@@ -291,6 +330,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     t.io.UpRXEVT := upRxEvtEntry.bits
     t.io.DnRXSNP := dnRxSnpEntry.bits
     t.io.UpRXEVB := EVB.bits
+    t.demandSelected := upRxReqPayload.bits.demand
     t.io.UpRXREQ := upRxReqEntry.bits
     t.io.UpRXREQTrain.foreach(_ := upRxReqPayload.bits.train.get)
 
@@ -387,6 +427,74 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   tshrAlloc.io.fromTSHRCtrl.RXEVB <> EVB
   tshrAlloc.io.fromTSHRCtrl.RXREQ <> upRxReqEntry
   tshrAlloc.io.pfSrcID.foreach(_ := io.consts.pfSrcID)
+
+  // Observation only. rxq includes unaccepted ingress, dual_blocked requires a resident tail.
+  val dualPerf = IO(Output(new Bundle {
+    val relieved = Bool()
+    val blocked = Bool()
+    val causes = Vec(L2TSHRCtrl.stallNames.size, Bool())
+  }))
+  withReset(controlReset) {
+    val head = upRxReqEntry
+    val headDemand = upRxReqPayload.bits.demand
+    val stalled = head.valid && !head.ready
+    val waitCycles = entryCycle - upRxReqPayload.bits.arrived
+    // In direct mode the input is the head itself, never a following REQ.
+    val behind = (paramL2.upRxReqInputMode != "direct").B && (demandTail || io.UpRXREQ.valid)
+    val pfBlocksDemand = stalled && !headDemand && behind
+    val demandBlocksDemand = stalled && headDemand && behind
+    XSPerfAccumulate("rxq_pf_blocks_demand", pfBlocksDemand)
+    XSPerfAccumulate("rxq_demand_blocks_demand", demandBlocksDemand)
+    XSPerfAccumulate("rxq_pf_stalled", stalled && !headDemand)
+    XSPerfAccumulate("rxq_demand_stalled", stalled && headDemand)
+    val reason = tshrAlloc.reqStall
+    val busy = reason.busySlots.orR
+    val busyStash = (reason.busySlots & VecInit(tshrs.map(_.activeStash)).asUInt).orR
+    val causes = Seq(reason.quota, reason.lostArb, reason.noSlot, busy, reason.reserved,
+      busyStash, busy && !busyStash)
+    // A full CompressingQueue cannot refill on a pop. Consecutive blocked
+    // cycles therefore refer to exactly one tail, even if the cause changes.
+    val blocked = stalled && headDemand && demandTail
+    val firstBlock = blocked && !RegNext(blocked, false.B)
+    dualPerf.blocked := blocked
+    XSPerfAccumulate("dual_blocked_requests", firstBlock)
+    XSPerfAccumulate("dual_blocked_cycles", blocked)
+    // When full, the most recent admitted demand is exactly the resident tail.
+    val lastDemandLine = RegEnable(io.UpRXREQ.bits.Addr >> 6, io.UpRXREQ.fire)
+    val sameLine = lastDemandLine === (head.bits.Addr >> 6)
+    XSPerfAccumulate("dual_blocked_cycles_same_line", blocked && sameLine)
+    XSPerfAccumulate("dual_blocked_cycles_diff_line", blocked && !sameLine)
+    XSPerfAccumulate("dual_blocked_requests_same_line", firstBlock && sameLine)
+    XSPerfAccumulate("dual_blocked_requests_diff_line", firstBlock && !sameLine)
+    L2TSHRCtrl.stallNames.zip(causes).zipWithIndex.foreach { case ((name, cause), i) =>
+      dualPerf.causes(i) := blocked && cause
+      XSPerfAccumulate(s"dual_blocked_requests_$name", firstBlock && cause)
+      XSPerfAccumulate(s"dual_blocked_cycles_$name", blocked && cause)
+      XSPerfAccumulate(s"dual_blocked_cycles_diff_line_$name", blocked && !sameLine && cause)
+      XSPerfAccumulate(s"rxq_demand_stalled_$name", stalled && headDemand && cause)
+      XSPerfAccumulate(s"rxq_stall_$name", cause)
+      XSPerfAccumulate(s"rxq_pf_blocks_demand_$name", cause && pfBlocksDemand)
+      XSPerfAccumulate(s"rxq_demand_blocks_demand_$name", cause && demandBlocksDemand)
+    }
+
+    // Sample at allocator fire. Keep timestamps live across perf clean.
+    val sample = head.fire && headDemand
+    val relieved = sample && olderPrefetch
+    dualPerf.relieved := relieved
+    XSPerfAccumulate("dual_relieved_requests", relieved)
+    XSPerfAccumulate("dual_relieved_wait", Mux(relieved, waitCycles, 0.U))
+    XSPerfAccumulate("dual_relieved_ge_1000", relieved && waitCycles >= 1000.U)
+    XSPerfAccumulate("rxq_demand_in", io.UpRXREQ.fire)
+    XSPerfAccumulate("rxq_pf_in", io.PfRXREQ.fire)
+    XSPerfAccumulate("dual_both_enq", io.UpRXREQ.fire && io.PfRXREQ.fire)
+    XSPerfAccumulate("rxq_demand_out", sample)
+    XSPerfAccumulate("rxq_demand_wait_sum", Mux(sample, waitCycles, 0.U))
+    val edges = Seq(0, 1, 2, 3, 4, 5, 8, 16, 32, 64, 128, 256, 512, 1000)
+    edges.zip(edges.tail).foreach { case (lo, hi) =>
+      XSPerfAccumulate(s"rxq_wait_${lo}_${hi}", sample && waitCycles >= lo.U && waitCycles < hi.U)
+    }
+    XSPerfAccumulate("rxq_wait_ge_1000", sample && waitCycles >= 1000.U)
+  }
 
   tshrs.foreach { case t =>
     tshrAlloc.io.fromTSHR(t.tshrId).bits := t.io.toAlloc

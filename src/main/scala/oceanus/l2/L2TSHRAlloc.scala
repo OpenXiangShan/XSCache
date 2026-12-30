@@ -396,6 +396,32 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
 
   
   // -- Performance counters
+  // Observation only. Decode the winning request before looking at its PA:
+  // a losing REQ must never be attributed to the winning SNP's address.
+  val reqStall = IO(Output(new Bundle {
+    val quota = Bool()
+    val lostArb = Bool()
+    val noSlot = Bool()
+    val busySlots = UInt(nMSHR.W)
+    val reserved = Bool()
+  }))
+  private val reqCluster = config.cluster.indexWhere(_.contains(L2TSHRAllocTarget.REQ))
+  private val reqWinner = postcluster(reqCluster)
+  private val reqBlocked = io.fromTSHRCtrl.RXREQ.valid && !io.fromTSHRCtrl.RXREQ.ready
+  private val reqSelected = reqWinner.valid && reqWinner.bits.target.REQ
+  private val selectedBlocked = reqBlocked && prefetchQuotaAllows && reqSelected
+  private val reqHitBusy = VecInit(paddr_hit_vec(reqCluster).zip(io.fromTSHR).map {
+    case (hit, t) => hit && t.bits.busy.REQ
+  }).asUInt
+  // A simultaneous same-address owner can forbid a merge even with free slots.
+  private val priorOwner = (0 until reqCluster).map(i =>
+    alloc_any(i) && postcluster_paddr_match_mat(reqCluster)(i)).foldLeft(false.B)(_ || _)
+  reqStall.quota := reqBlocked && !prefetchQuotaAllows
+  reqStall.lostArb := reqBlocked && prefetchQuotaAllows && !reqSelected
+  reqStall.noSlot := selectedBlocked && !paddr_hit_any(reqCluster) && !priorOwner && !allocationReady(reqCluster)
+  reqStall.busySlots := Mux(selectedBlocked, reqHitBusy, 0.U)
+  reqStall.reserved := selectedBlocked && !reqHitBusy.orR && (paddr_hit_any(reqCluster) || priorOwner)
+
   val perf_stallCycleCnt_EVT = RegInit(0.U(32.W))
   val perf_stallCycleCnt_SNP = RegInit(0.U(32.W))
   val perf_stallCycleCnt_EVB = RegInit(0.U(32.W))

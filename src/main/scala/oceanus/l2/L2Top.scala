@@ -252,6 +252,13 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     }
   }
 
+  // Count a cycle once even when several slices report it.
+  XSPerfAccumulate("dual_any_relieved", slices.map(_.dualPerf.relieved).reduce(_ || _))
+  XSPerfAccumulate("dual_any_blocked", slices.map(_.dualPerf.blocked).reduce(_ || _))
+  L2TSHRCtrl.stallNames.zipWithIndex.foreach { case (name, i) =>
+    XSPerfAccumulate(s"dual_any_blocked_$name", slices.map(_.dualPerf.causes(i)).reduce(_ || _))
+  }
+
   // Source controls gate issue. delay_latency drives both BOP delay queues;
   // zero selects each algorithm's configured default (reference DelayQueue).
   val pfMasterEnable = if (config.pfCtrlEnable) io.pfCtrl.get.l2_pf_master_en else true.B
@@ -380,8 +387,8 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
     "sms" -> L2PfSource.SMS, "stream" -> L2PfSource.Stream, "stride" -> L2PfSource.Stride,
     "berti" -> L2PfSource.Berti, "cdp" -> L2PfSource.CDP, "tp" -> L2PfSource.TP, "nl" -> L2PfSource.NL)) {
     val sent = slices.map { s =>
-      val req = s.io.UpRXREQ
-      req.fire && req.bits.SrcID === config.pfSrcID.U && L2PrefetchTxnID.decode(req.bits.TxnID) === source.U
+      val req = s.io.PfRXREQ
+      req.fire && L2PrefetchTxnID.decode(req.bits.TxnID) === source.U
     }
     XSPerfAccumulate(s"pfB_${name}_sent_to_slice", PopCount(sent))
   }
@@ -661,7 +668,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   }}
 
   // - Upstream RXREQ routing. Local loop-back goes through the EVB channel,
-  // not this arbiter. External demand wins; among prefetch sources Recv wins BOP.
+  // not these arbiters. External and internal REQs have independent handshakes.
   val postSAM_UpREQs = postSAM_t1p.map(_.UpREQ).toSeq ++ postSAM_t4p.map(_.UpREQ).toSeq
   val preArb_UpREQs = Wire(Vec(config.sliceNum, Vec(postSAM_UpREQs.size, Decoupled(new FlitREQ))))
 
@@ -674,11 +681,9 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       preArb_UpREQs(i)(j).bits := postSAM_UpREQ.bits
       preArb_UpREQs(i)(j).valid := postSAM_UpREQ.valid && postSAM_UpREQ.bits.TgtID === config.slices(i).U
     }}
-    val slice_io_UpRXREQ_remote = Wire(Decoupled(new FlitREQ))
-    fastArb(preArb_UpREQs(i), slice_io_UpRXREQ_remote, Some(s"UpRXREQ_remote_$i"))
-    // Recv is input 1 and therefore wins over queued sources when the slice
-    // accepts it. Its ready signal also selects the mutually exclusive queue
-    // fallback in the source-queue logic above.
+    fastArb(preArb_UpREQs(i), slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    // Recv has first priority. Only an unaccepted Recv uses the fallback
+    // path above, independently of external admission in skid mode.
     val fallback = recvFallback.lift(i).map { q =>
       val out = Wire(Decoupled(new FlitREQ))
       out.bits := q.io.deq.bits
@@ -686,11 +691,16 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
       q.io.deq.ready := out.ready && recvControlEnable && prefetchIssueAllowed
       out
     }.toSeq
-    val reqInputs = slice_io_UpRXREQ_remote +: (pfRecvReqs.lift(i).toSeq ++ fallback ++ pfQueues.lift(i).toSeq)
-    arb(reqInputs, slice.io.UpRXREQ, Some(s"UpRXREQ_$i"))
+    val pfInputs = pfRecvReqs.lift(i).toSeq ++ fallback ++ pfQueues.lift(i).toSeq
+    if (pfInputs.nonEmpty) {
+      arb(pfInputs, slice.io.PfRXREQ, Some(s"PfRXREQ_$i"))
+    } else {
+      slice.io.PfRXREQ.valid := false.B
+      slice.io.PfRXREQ.bits := 0.U.asTypeOf(slice.io.PfRXREQ.bits)
+    }
     slice.io.UpRXREQTrain.foreach { context =>
-      // fire includes both routing arbiters and the allocator acceptance.
-      // Internal Recv/BOP and Type-4 inputs have no training VA/context.
+      // Capture the winning Type-1 context on external admission. Type-4
+      // has no context, and a simultaneous PF has its own zeroed payload.
       val candidates = io.pfTrain.get.zipWithIndex.map { case (train, j) =>
         val compact = Wire(new L2PrefetchTrainContext)
         compact.vpn := train.vaddrBlock(43, 6)
@@ -699,7 +709,7 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
         preArb_UpREQs(i)(j).fire -> compact
       }
       // A one-input Mux1H may collapse to its payload; explicitly zero the
-      // entire context when no Type-1 request fires (including internal hints).
+      // entire context when no Type-1 request fires.
       context := Mux(candidates.map(_._1).reduce(_ || _), Mux1H(candidates),
         0.U.asTypeOf(context))
     }
