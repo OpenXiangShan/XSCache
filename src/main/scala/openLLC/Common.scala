@@ -34,7 +34,8 @@ class ReplacerInfo(implicit p: Parameters) extends LLCBundle {
   val refill = Bool()
 }
 
-class Task(implicit p: Parameters) extends LLCBundle {
+class Task(implicit p: Parameters) extends LLCBundle with HasCHIOpcodes {
+  val originQos = Option.when(sys.env.get("XS_RLP_QOS").exists(Set("1", "tag")))(UInt(QOS_WIDTH.W))
   val set = UInt(setBits.W)
   val bank = UInt(bankBits.W)
   val tag = UInt(tagBits.W)
@@ -75,6 +76,7 @@ class Task(implicit p: Parameters) extends LLCBundle {
   def toCHIREQBundle(): CHIREQ = {
     val req = WireInit(0.U.asTypeOf(new CHIREQ()))
     req.tgtID := tgtID
+    originQos.foreach(q => req.qos := Mux(chiOpcode === ReadNoSnp, q, 0.U))
     req.srcID := srcID
     req.txnID := txnID
     req.opcode := chiOpcode

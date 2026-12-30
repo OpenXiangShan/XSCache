@@ -68,7 +68,7 @@ class StashPrefetchEntry(implicit p: Parameters) extends PrefetchModule with Has
   io.waitResp := state === s_waitResp
   io.txreq.valid := state === s_sendReq
   io.txreq.bits := 0.U.asTypeOf(new CHIREQ)
-  io.txreq.bits.qos := 0.U(QOS_WIDTH.W)
+  io.txreq.bits.qos := (if (sys.env.get("XS_RLP_QOS").exists(Set("1", "tag"))) 1 else 0).U(QOS_WIDTH.W)
   io.txreq.bits.tgtID := SAM(sam).lookup(req.addr)
   io.txreq.bits.srcID := 0.U
   io.txreq.bits.txnID := io.id

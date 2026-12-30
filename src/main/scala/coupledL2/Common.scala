@@ -57,7 +57,7 @@ class MergeTaskBundle(implicit p: Parameters) extends L2Bundle {
 // this is the info that flows in Mainpipe
 class TaskBundle(implicit p: Parameters) extends L2Bundle
   with HasTLChannelBits
-  with HasCHIMsgParameters
+  with xscache.chi.HasCHIOpcodes
   with HasCHIChannelBits {
   val set = UInt(setBits.W)
   val tag = UInt(tagBits.W)
@@ -147,9 +147,24 @@ class TaskBundle(implicit p: Parameters) extends L2Bundle
   val memAttr = chiOpt.map(_ => new MemAttr)
   val traceTag = chiOpt.map(_ => Bool())
 
+  // Classify the allocating request, not a later mergeA consumer.
+  def originQos(op: UInt): UInt = {
+    if (!sys.env.get("XS_RLP_QOS").exists(Set("1", "tag"))) Fill(QOS_WIDTH, 1.U(1.W)) - 1.U
+    else {
+      val src = reqSource
+      val l3 = Seq(MemReqSource.Prefetch2L3Stream, MemReqSource.Prefetch2L3Stride,
+        MemReqSource.Prefetch2L3Berti, MemReqSource.Prefetch2L3Unknown).map(x => src === x.id.U).reduce(_ || _)
+      val pf = MemReqSource.isL1Prefetch(src) || MemReqSource.isL2Prefetch(src) ||
+        (fromA && opcode === freechips.rocketchip.tilelink.TLMessages.Hint)
+      val demand = MemReqSource.isCPUReq(src) || src === MemReqSource.CPUInst.id.U || src === MemReqSource.PTW.id.U
+      Mux(op === ReadUnique || op === ReadNotSharedDirty,
+        Mux(l3, 1.U, Mux(pf, 2.U, Mux(demand, 3.U, 0.U))), 0.U)
+    }
+  }
+
   def toCHIREQBundle(): CHIREQ = {
     val req = WireInit(0.U.asTypeOf(new CHIREQ()))
-    req.qos := Fill(QOS_WIDTH, 1.U(1.W)) - 1.U // TODO
+    req.qos := originQos(req.opcode)
     req.tgtID := tgtID.getOrElse(0.U)
     req.srcID := srcID.getOrElse(0.U)
     req.txnID := txnID.getOrElse(0.U)

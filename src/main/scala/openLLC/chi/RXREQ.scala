@@ -63,6 +63,7 @@ class RXREQ (implicit p: Parameters) extends LLCModule {
     task.reqID := Cat(0.U(1.W), bank, id_pool)
     // this follows TaskBundle.toCHIReqBundle
     task.tgtID := r.tgtID
+    task.originQos.foreach(_ := r.qos)
     task.srcID := r.srcID
     task.txnID := r.txnID
     task.chiOpcode := r.opcode // chiOpcode-width is larger than req-opcode-width
