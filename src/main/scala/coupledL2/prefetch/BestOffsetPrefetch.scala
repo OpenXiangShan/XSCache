@@ -364,6 +364,7 @@ class BopTeacher(implicit p: Parameters) extends BOPModule {
   val phaseEnd = valid && (nextOffsetCount === (offsetList.size * roundMax).U || scoreSaturated)
   val selectedOffset = RegInit(2.S(offsetWidth.W))
   when(phaseEnd) {
+    ptr := 0.U
     selectedOffset := nextBestOffset
     offsetCount := 0.U
     bestScore := 0.U
