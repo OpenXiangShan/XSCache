@@ -322,6 +322,34 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
     (priorityRequests & ~earlierPriority) | (request & ~earlierRequest & Fill(n, wrapAround))
   }
 
+  // Only hit and release admissions share the cross-lane free-tracker mask.
+  // Resolve each group locally while the group summaries compete. The two
+  // intervals still use the same flat rotating order, even on a partial group.
+  private def AdmissionSelectOH(request: UInt, advance: Bool): UInt = {
+    val priorityMask = RegInit(0.U(n.W))
+    def interval(bits: UInt): (UInt, UInt) = {
+      val groups = (0 until n by 8).map(i => bits(math.min(i + 8, n) - 1, i))
+      val occupied = toMask(groups.map(_.orR))
+      val decisions = groups.zipWithIndex.map { case (group, g) =>
+        val earlierGroup = if (g == 0) false.B else occupied(g - 1, 0).orR
+        val localPrefix = toMask((0 until group.getWidth).map { i =>
+          if (i == 0) false.B else group(i - 1, 0).orR
+        })
+        val earlier = Fill(group.getWidth, earlierGroup)
+        ((group & ~localPrefix) & ~earlier, localPrefix | earlier)
+      }
+      (Cat(decisions.reverse.map(_._1)), Cat(decisions.reverse.map(_._2)))
+    }
+    val upper = request & priorityMask
+    val (upperWinner, upperPrefix) = interval(upper)
+    val (wrapWinner, wrapPrefix) = interval(request)
+    val wrap = !upper.orR
+    when (request.orR && advance) {
+      priorityMask := upperPrefix | (wrapPrefix & Fill(n, wrap))
+    }
+    upperWinner | (wrapWinner & Fill(n, wrap))
+  }
+
   // Policy SRAM initialization and Directory initialization finish independently.
   val memory    = Module(new ReplacementRows(config))
   val mem_ready = RegNext(memory.io.ready, false.B)
@@ -394,9 +422,9 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   val adm_releaseRequestMask = toMask(io.dirRel.map(_.valid)) & adm_hintEligibleMask
   val adm_selectRelease      = adm_releaseRequestMask.orR && (!adm_hitRequestMask.orR || adm_preferRelease)
 
-  val adm_hitOH = RoundRobinSelectOH(adm_hitRequestMask, io.ready && !adm_selectRelease) &
+  val adm_hitOH = AdmissionSelectOH(adm_hitRequestMask, io.ready && !adm_selectRelease) &
     Fill(n, io.ready && !adm_selectRelease)
-  val adm_releaseOH = RoundRobinSelectOH(adm_releaseRequestMask, io.ready && adm_selectRelease) &
+  val adm_releaseOH = AdmissionSelectOH(adm_releaseRequestMask, io.ready && adm_selectRelease) &
     Fill(n, io.ready && adm_selectRelease)
   val adm_hintOH = adm_hitOH | adm_releaseOH
   when (io.ready && (adm_hitRequestMask.orR || adm_releaseRequestMask.orR)) {
