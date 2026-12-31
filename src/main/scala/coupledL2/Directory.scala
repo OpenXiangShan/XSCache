@@ -140,6 +140,7 @@ class Directory(implicit p: Parameters) extends L2Module {
     val replResp = ValidIO(new ReplacerResult)
     // used to count occWays for Grant to retry
     val msInfo = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo)))
+    val mshrAlloc_s3 = Input(Bool())
     val metaOnHit = new MetaEntry()
     val errOnSnp = Bool()
     val wayOH = Output(UInt(cacheParams.ways.W))
@@ -298,17 +299,22 @@ class Directory(implicit p: Parameters) extends L2Module {
 
   /* ====== refill retry ====== */
   // when refill, ways that have not finished writing its refillData back to DS (in MSHR Release),
-  // or using by Alias-Acquire (hit), can not be used for replace.
+  // or hit ways that allocate an MSHR, can not be used for replace.
   // choose free way to refill, if all ways are occupied, we cancel the Grant and LET IT RETRY
   // compare is done at Stage2 for better timing
+  // Forward the hit way before the new MSHR appears in msInfo. Successful refills
+  // block same-set reads via replacerWriteConflict, and retries reserve no way.
   val occWayMask_s1 = VecInit(io.msInfo.map(s =>
     Mux(
       s.valid && (s.bits.set === req_s1.set) && (s.bits.blockRefill || s.bits.dirHit),
       UIntToOH(s.bits.way, ways),
       0.U(ways.W)
     )
-  )).reduceTree(_ | _) |
-    Mux(refillReqValid_s3 || reqValid_s3 && io.resp.bits.hit, UIntToOH(io.resp.bits.way, ways), 0.U(ways.W))
+  )).reduceTree(_ | _) | Mux(
+    (req_s1.set === req_s3.set) && reqValid_s3 && io.resp.bits.hit && io.mshrAlloc_s3,
+    UIntToOH(io.resp.bits.way, ways),
+    0.U(ways.W)
+  )
 
   val occWayMask_s2 = RegEnable(occWayMask_s1, io.read.fire && io.read.bits.refill)
 
