@@ -613,7 +613,8 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
 
   // Match the old L2 Hermes demand-miss injection, without inserting observation copies
   // into ordinary prefetch arbitration. Both train.ready and ordinary req.ready stay unchanged.
-  val hermesEnable = Constantin.createRecord(s"hermesL2Enable${cacheParams.hartId}", initValue = p(HermesDdrDefault))
+  val hintBackend = p(HermesDdrDefault)
+  val hermesEnable = Constantin.createRecord(s"hermesL2Enable${cacheParams.hartId}", initValue = hintBackend) && hintBackend.B
   val hermesContextBits = math.max(32, pcBitOpt.getOrElse(32))
   val hermes = Module(new HermesL2Filter(fullAddressBits, banks * 3, hermesContextBits))
   hermes.io.enable := hermesEnable
@@ -679,9 +680,10 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   hintGate.io.busy := snPrefetchBlocked
   hintGate.io.in <> hintQueue.io.deq
   val hermesTgt = Module(new HermesPrefetchTgt)
-  hermesTgt.io.addr.valid := hintGate.io.out.valid
+  // Never encode a hint as a write on a backend without the YuQuan envelope.
+  hermesTgt.io.addr.valid := hintGate.io.out.valid && hintBackend.B
   hermesTgt.io.addr.bits := hintGate.io.out.bits.addr
-  hintGate.io.out.ready := hermesTgt.io.addr.ready
+  hintGate.io.out.ready := !hintBackend.B || hermesTgt.io.addr.ready
   io.hermes_txreq <> hermesTgt.io.txreq
   io.hermes_txreq.bits.rsvdc := MuxLookup(hintGate.io.out.bits.source, 15.U)(Seq(
     MemReqSource.Prefetch2L2Stream.id.U -> 0.U,
