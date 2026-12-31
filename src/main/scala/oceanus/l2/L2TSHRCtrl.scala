@@ -587,7 +587,15 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   val retry_known = (mask(retry_key_set.map(_ === retry_failed_set)) & retry_key_valid).orR
   val retry_insert = PriorityEncoderOH(~retry_key_valid) & Fill(retry_keys, retry_failed && !retry_known)
   val retry_members = retry_key_set.map(matches)
-  val retry_keep = mask(retry_members.map(m => (m & retry_pending).orR))
+  // Reduce pending matches locally before combining the groups. A new
+  // failure still inserts a key only into an already vacant slot.
+  val retry_keep = mask(retry_members.map { members =>
+    val group_live = (0 until n by 8).map { low =>
+      val high = math.min(low + 8, n) - 1
+      (members(high, low) & retry_pending(high, low)).orR
+    }
+    mask(group_live).orR
+  })
   retry_key_valid := (retry_key_valid & retry_keep) | retry_insert
   for (i <- 0 until retry_keys) {
     when (retry_insert(i)) { retry_key_set(i) := retry_failed_set }
