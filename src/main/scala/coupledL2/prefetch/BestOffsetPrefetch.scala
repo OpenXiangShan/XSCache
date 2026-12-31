@@ -272,7 +272,7 @@ class BopHistoryTable(implicit p: Parameters) extends BOPModule {
         for (i <- current.indices) { current(i) := current(i) + increment }
       }
       current(allocWay) := s2_insertRrpv
-    }.elsewhen(s2_readHits(bank) || s2_writeHits(bank)) {
+    }.elsewhen(s2_writeHits(bank)) {
       current(way) := 0.U
     }
   }
