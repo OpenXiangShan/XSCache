@@ -420,6 +420,7 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     val offset = SInt(offsetWidth.W)
     val misses = UInt(phaseCountBits.W)
     val absOffset = UInt((offsetWidth - 1).W)
+    val skipFirst = Bool()
   }
 
   def isBetter(lhs: RankCandidate, rhs: RankCandidate): Bool = {
@@ -475,8 +476,10 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     }
   }
 
-  // S0: select one winner from each half of the pool for all three rankings.
+  // S0: select the best and worst candidates in each half of the pool.
   val s0_valid = state === sLearn && phaseEnd
+  val s1_valid = RegNext(s0_valid, false.B)
+  val s2_valid = RegNext(s1_valid, false.B)
   when(s0_valid) {
     state := sUpdate
   }
@@ -493,17 +496,41 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   }
   val s0_bestCandidates = selectGroups(s0_rankCandidates, 4, isBetter)
   val s0_worstCandidates = selectGroups(s0_rankCandidates, 4, isWorse)
-  val s0_victimCandidates = selectGroups(s0_rankCandidates, 4, isVictim)
 
-  // S1: finish the three rankings and exclude the primary from the secondary selection.
-  val s1_valid = RegNext(s0_valid, false.B)
+  // Confidence and offsets are fixed during learning. Reuse the two-stage
+  // victim selector to rank three slots before the two winners are known.
+  val victimCount      = 3
+  val victimStep       = RegInit(0.U(log2Ceil(2 * victimCount + 1).W))
+  val victims          = RegInit(VecInit(Seq.fill(victimCount)(0.U(studentPoolSize.W))))
+  val ranked           = victims.reduce(_ | _)
+  val emptySlots       = ~(validMask | ranked)
+  val victimCandidates = s0_rankCandidates.zipWithIndex.map { case (candidate, i) =>
+    val in = WireInit(candidate)
+    in.valid := candidate.valid && !ranked(i)
+    in
+  }
+  val ranking          = victimStep < (2 * victimCount).U
+  val victimGroups     = RegEnable(selectGroups(victimCandidates, 4, isVictim), ranking && !victimStep(0))
+  val victim           = SelectByFn(victimGroups, victimGroups.map(_.bits), isVictim, Some("victimSelect"))
+  when(s2_valid) {
+    victimStep := 0.U
+    victims    := 0.U.asTypeOf(victims)
+  }.elsewhen(ranking) {
+    victimStep := victimStep + 1.U
+    when(victimStep(0)) {
+      victims(victimStep >> 1) := Mux(emptySlots.orR, PriorityEncoderOH(emptySlots), UIntToOH(victim.bits.idx))
+    }
+  }
+
+  // S1: remove the primary from the replacement order and secondary selection.
   val s1_bestCandidates = RegEnable(s0_bestCandidates, s0_valid)
   val s1_worstCandidates = RegEnable(s0_worstCandidates, s0_valid)
-  val s1_victimCandidates = RegEnable(s0_victimCandidates, s0_valid)
   val s1_best = SelectByFn(s1_bestCandidates, s1_bestCandidates.map(_.bits), isBetter, Some("bestSelect"))
   val s1_worst = SelectByFn(s1_worstCandidates, s1_worstCandidates.map(_.bits), isWorse, Some("worstSelect"))
-  val s1_victim = SelectByFn(s1_victimCandidates, s1_victimCandidates.map(_.bits), isVictim, Some("victimSelect"))
-  val s1_replaceIdx = Mux(validMask.andR, s1_victim.bits.idx, PriorityEncoder(~validMask))
+  val s1_slots = VecInit((0 until victimCount - 1).map { i =>
+    val skip = s1_best.valid && victims.take(i + 1).reduce(_ | _)(s1_best.bits.idx)
+    Mux(skip, victims(i + 1), victims(i))
+  })
 
   // For a fixed primary, minimizing joint misses maximizes the secondary's extra coverage.
   val s1_misses = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(phaseCountBits.W))))
@@ -520,19 +547,21 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     in.bits.offset := pool(i).offset
     in.bits.misses := misses
     in.bits.absOffset := pool(i).absOffset
+    in.bits.skipFirst := s1_slots(0)(i)
     in
   }
   val s1_secondPairs = selectGroups(s1_secondCandidates, 2, isBetterSecond)
 
   // S2: finish the secondary selection and latch both offsets before replacing any entry.
-  val s2_valid = RegNext(s1_valid, false.B)
   val s2_bestIdx = RegEnable(s1_best.bits.idx, s1_valid)
   val s2_worstIdx = RegEnable(s1_worst.bits.idx, s1_valid)
-  val s2_replaceIdx = RegEnable(s1_replaceIdx, s1_valid)
+  val s2_slots = RegEnable(s1_slots, s1_valid)
   val s2_primary = pool(s2_bestIdx)
   val s2_teacherInPool = pool.map(e => e.valid && e.offset === teacherOffset).reduce(_ || _)
   val s2_secondPairs = RegEnable(s1_secondPairs, s1_valid)
   val s2_second = SelectByFn(s2_secondPairs, s2_secondPairs.map(_.bits), isBetterSecond, Some("secondSelect"))
+  val s2_skipFirst = s2_second.valid && s2_second.bits.skipFirst
+  val s2_replace = Mux(s2_skipFirst, s2_slots(1), s2_slots(0))
   io.selectedOffset := RegEnable(s2_primary.offset.asUInt, 1.U(offsetWidth.W), s2_valid)
   io.selectedValid := RegEnable(s2_primary.valid, false.B, s2_valid)
   io.selectedSecondOffset := RegEnable(s2_second.bits.offset, 0.S(offsetWidth.W), s2_valid)
@@ -546,7 +575,7 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
       val baseConf = Mux(entry.coverage.orR, 2.U, 1.U)
       entry.coverage := 0.U
       for (misses <- pairMisses(i)) { misses := 0.U }
-      when(!s2_teacherInPool && s2_replaceIdx === i.U) {
+      when(!s2_teacherInPool && s2_replace(i)) {
         entry.valid := true.B
         entry.offset := teacherOffset
         entry.conf := 1.U
@@ -570,6 +599,11 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("student_phases", s2_valid)
   XSPerfAccumulate("student_teacher_inserts", s2_valid && !s2_teacherInPool)
   XSPerfAccumulate("student_teacher_already_present", s2_valid && s2_teacherInPool)
+  XSPerfAccumulate(
+    "student_protect_primary",
+    s2_valid && !s2_teacherInPool && victims(0)(s2_bestIdx) && s2_primary.valid
+  )
+  XSPerfAccumulate("student_protect_secondary", s2_valid && !s2_teacherInPool && s2_skipFirst)
   XSPerfAccumulate("student_fallback_phases", s2_valid && !s2_primary.valid)
   XSPerfAccumulate("student_secondary_phases", s2_secondaryValid)
 
