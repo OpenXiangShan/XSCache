@@ -573,8 +573,7 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   retry_protect := L2TSHRAge.oldest(retry_overdue, io.order)
   val retry_guard_valid = RegNext((retry_protect & retry_overdue).orR, false.B)
   val retry_guard_set = RegNext(Mux1H(retry_protect, io.set))
-  val retry_guard = RegInit(0.U(n.W))
-  retry_guard := matches(retry_guard_set) & Fill(n, retry_guard_valid)
+  val retry_guard = matches(retry_guard_set) & Fill(n, retry_guard_valid)
 
   // Learn up to four congested sets. Hold a key until its final retry
   // completes. A full filter falls back to ordinary retry enrollment;
@@ -600,9 +599,11 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   for (i <- 0 until retry_keys) {
     when (retry_insert(i)) { retry_key_set(i) := retry_failed_set }
   }
-  val retry_filter = RegInit(0.U(n.W))
-  retry_filter := (0 until retry_keys).map(i => retry_members(i) & Fill(n, retry_key_valid(i))).reduce(_ | _)
-  val retry_block = retry_guard | retry_filter
+  val retry_filter = (0 until retry_keys).map(i => retry_members(i) & Fill(n, retry_key_valid(i))).reduce(_ | _)
+
+  // Sample the union on the original guard/filter edge. Permit and wait
+  // stay on their own update paths so tracker backpressure costs no cycle.
+  val retry_block = RegNext(retry_guard | retry_filter, 0.U(n.W))
   assert(PopCount(io.retry) <= 1.U)
   val retry_join = io.request & ~retry_pending & retry_block
   io.allow := retry_permit | ~(retry_wait | retry_block)
