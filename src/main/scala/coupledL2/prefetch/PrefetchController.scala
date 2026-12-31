@@ -53,6 +53,8 @@ class PrefetchFeedbackBundle(implicit p: Parameters) extends PrefetchBundle {
 }
 class PrefetchControllerIO(implicit p: Parameters) extends PrefetchBundle {
   // FIXME lyq: epoch 方式：isDemand, isDemandTrain(miss/pfhit)
+  val issued = Input(Vec(banks, Valid(UInt(MemReqSource.reqSourceBits.W))))
+  val epoch = Output(Bool())
   val isDemandTrain = Input(Bool())
   val pfFeedbackVec = Input(Vec(banks, new PrefetchFeedbackBundle()))
   val l2PfFbCtrl = Output(new L2PfFeedbackCtrl)
@@ -66,7 +68,9 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
 
   val hartId = p(L2ParamKey).hartId
   private val Seq(none, ipop, fpop, fpopLate, fpopUseless, ipopNewctrl, ipopNewctrlHitfine) = Seq(0, 1, 2, 3, 4, 5, 6)
-  val controlMode = Constantin.createRecord(s"l2pf_controlMode$hartId", initValue = none)
+  private val experiment = p(L2ParamKey).fpopExperiment
+  private val useLevel = experiment >= 2
+  val controlMode = if (experiment != 0) fpop.U else Constantin.createRecord(s"l2pf_controlMode$hartId", initValue = none)
 
   // control engine: ratio of last latency or other constant
   // 1<tlow<10: use default tlow
@@ -187,6 +191,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
 
   // ========== structure and io ==========
   val epochID = RegInit(0.U(64.W))
+  private val boundaryDelta = Wire(Vec(PF_NUM, SInt(peBits.W)))
   val peVec = RegInit(VecInit(Seq.fill(PF_NUM)(0.S(peBits.W))))
   val latencyAvg = RegInit(0.U(timestampBits.W))
   val latencyLastEpoch = RegInit(0.U(timestampBits.W))
@@ -431,7 +436,10 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
       // c1_2: get positive and negative pe
       when(controlMode === fpop.U) {
         c2_peDeltaPosSliceVecReg(s) := c1_deltaMshrHitVecReg(i)(s) + c1_deltaDemandCacheHitVecReg(i)(s) + c1_deltaL1PrefetchCacheHitVecReg(i)(s)
-        c2_peDeltaNegSliceVecReg(s) := c1_deltaPollutionHoldVecReg(i)(s) + c1_deltaPfReqBufferHoldVecReg(i)(s) + c1_deltaPfMshrHoldVecReg(i)(s)
+        // Exempt only the request-buffer cost. MSHR hold and pollution still count.
+        val bypass = experiment >= 3 && (i == PF_VBOP || i == PF_PBOP)
+        val waitCost = if (bypass) 0.S(peBits.W) else c1_deltaPfReqBufferHoldVecReg(i)(s)
+        c2_peDeltaNegSliceVecReg(s) := c1_deltaPollutionHoldVecReg(i)(s) + waitCost + c1_deltaPfMshrHoldVecReg(i)(s)
       /* comment for timing; or use parameter-generation to avoid many conditions checking */
       // }.elsewhen(controlMode === fpopUseless.U) {
       //   c2_peDeltaPosSliceVecReg(s) := c1_deltaMshrHitVecReg(i)(s) + c1_deltaDemandCacheHitVecReg(i)(s) + c1_deltaL1PrefetchCacheHitVecReg(i)(s)
@@ -463,6 +471,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
     val c3_peDeltaSum = c3_peDeltaSliceVecReg.reduce(_ + _)
     c4_DeltaSumReg := c3_peDeltaSum(peBits - 1, 0).asSInt
     // c4_5: get accumulated pe
+    boundaryDelta(i) := c4_DeltaSumReg
     val c4_peNext = peVec(i) + c4_DeltaSumReg
     peVec(i) := c4_peNext
     c4_statPeOverflowVec(i) := c4_DeltaSumReg(peBits - 1) === peVec(i)(peBits - 1) && c4_peNext(peBits - 1) =/= peVec(i)(peBits - 1)
@@ -606,7 +615,8 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   private def maxDegree = (1 << degreeBits) - 1
 
   val activeVec = RegInit(VecInit(Seq.fill(PF_NUM)(true.B)))
-  val levelVec = RegInit(VecInit(Seq.fill(PF_NUM)(0.U(degreeBits.W))))
+  private val initialLevel = if (useLevel) 2 else 0
+  val levelVec = RegInit(VecInit(Seq.fill(PF_NUM)(initialLevel.U(degreeBits.W))))
   val demandCnt = RegInit(0.U(epochBits.W))
 
   private def pfDegree(idx: Int): UInt = Mux(
@@ -616,6 +626,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   )
 
   val epochEnd = io.isDemandTrain && demandCnt === (epochEdge - 1).U
+  io.epoch := epochEnd
   val epochEndReg = RegNext(epochEnd)
   when (epochEnd) {
     demandCnt := 0.U
@@ -634,7 +645,38 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   val activeNextVec = Wire(Vec(PF_NUM, Bool()))
   activeNextVec := activeVec
 
-when(controlMode === ipop.U) {
+  if (useLevel) {
+    // Count actual slice handshakes and prefetch refills, not proposed addresses.
+    // Carry feedback across short epochs; include the boundary cycle in the next window.
+    for (i <- 0 until PF_NUM) {
+      val issued = RegInit(0.U(3.W))
+      val completed = RegInit(0.U(3.W))
+      val mature = issued >= 4.U && completed >= 4.U && latencyAvg.orR
+      val update = epochEnd && mature
+      def accumulate(count: UInt, inc: UInt): Unit = {
+        val sum = Mux(update, 0.U, count) +& inc
+        count := Mux(sum >= 4.U, 4.U, sum)
+      }
+      accumulate(issued, PopCount(io.issued.map(x => x.valid && pfReqSourceOH(x.bits)(i))))
+      accumulate(completed, PopCount(c0_statPfMshrHoldVec(i)))
+      val level = levelVec(i)
+      val up = peVec(i) > 0.S && level =/= maxDegree.U
+      val down = peVec(i) < 0.S && level =/= 0.U
+      val next = Mux(up, level + 1.U, Mux(down, level - 1.U, level))
+      when(update) {
+        levelVec(i) := next
+        activeNextVec(i) := next >= 2.U
+        activeVec(i) := next >= 2.U
+        peVec(i) := boundaryDelta(i)
+      }
+      XSPerfAccumulate(s"fpop_defer_${PF_NAME_VEC(i)}", epochEnd && !mature)
+      XSPerfAccumulate(s"fpop_close_${PF_NAME_VEC(i)}", update && activeVec(i) && next < 2.U)
+    }
+    when(epochEnd) {
+      latencyLastEpoch := latencyAvg
+      epochID := epochID + 1.U
+    }
+  } else when(controlMode === ipop.U) {
   when (epochEnd) {
     for (i <- 0 until PF_NUM) {
       val peEval = peVec(i)

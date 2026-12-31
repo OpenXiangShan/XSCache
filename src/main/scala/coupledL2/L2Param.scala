@@ -154,8 +154,11 @@ case class L2Param(
   hasSramCtl: Boolean = false,
 
   // both EnablePrivateClint and PrivateClintRange are from soc parameters.
-  PrivateClintRange: Option[AddressSet] = None
+  PrivateClintRange: Option[AddressSet] = None,
+  // 0: existing Constantin policy; 1..5: fixed F-POP experiment, selected by the SoC.
+  fpopExperiment: Int = 0
 ) {
+  require(fpopExperiment >= 0 && fpopExperiment <= 5)
   def toCacheParams: CacheParameters = CacheParameters(
     name = name,
     sets = sets,

@@ -355,18 +355,24 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   val l2ToL1PfCtrl = IO(Output(new L2ToL1PfCtrl))
   val pfFeedbackVec = IO(Input(Vec(banks, new PrefetchFeedbackBundle())))
 
+  private val experiment = p(L2ParamKey).fpopExperiment
+  private val useLevel = experiment >= 2
   val prefetchController = Module(new PrefetchController)
+  for (i <- 0 until banks) {
+    prefetchController.io.issued(i).valid := io.req(i).fire
+    prefetchController.io.issued(i).bits := io.req(i).bits.pfSource
+  }
   prefetchController.io.pfFeedbackVec := pfFeedbackVec
 
   // l2 receive need 2 cycles to transmit from core
-  val streamDegree = prefetchController.io.l2PfFbCtrl.streamDegree
-  val strideDegree = prefetchController.io.l2PfFbCtrl.strideDegree
-  val bertiDegree = prefetchController.io.l2PfFbCtrl.bertiDegree
-  val smsDegree = prefetchController.io.l2PfFbCtrl.smsDegree
-  val vbopDegree = prefetchController.io.l2PfFbCtrl.vbopDegree
-  val pbopDegree = prefetchController.io.l2PfFbCtrl.pbopDegree
-  val tpDegree = prefetchController.io.l2PfFbCtrl.tpDegree
-  val cdpDegree = prefetchController.io.l2PfFbCtrl.cdpDegree
+  val streamDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.streamDegree
+  val strideDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.strideDegree
+  val bertiDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.bertiDegree
+  val smsDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.smsDegree
+  val vbopDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.vbopDegree
+  val pbopDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.pbopDegree
+  val tpDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.tpDegree
+  val cdpDegree = if (useLevel) 1.U else prefetchController.io.l2PfFbCtrl.cdpDegree
 
   // NoC pressure tier per bank: CHI E.b CBusy[1:0] of the target bank HN
   // folded with the global SN hint (00 <50%, 01 >50%, 10 >75%, 11 >90%).
@@ -670,6 +676,52 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     MemReqSource.Prefetch2L2CDP.id.U
   )
   val policySourceNames = Seq("stream", "stride", "berti", "sms", "nl", "vbop", "pbop", "tp", "cdp")
+  // Keep generation enabled while closed. Apply the decision once at the
+  // physical candidate boundary, including the receiver and CDP ports.
+  val rejected = WireInit(VecInit(Seq.fill(SRC_NUM)(false.B)))
+  if (useLevel) {
+    val fb = prefetchController.io.l2PfFbCtrl
+    val degrees = Seq(fb.streamDegree, fb.strideDegree, fb.bertiDegree, fb.smsDegree,
+      1.U, fb.vbopDegree, fb.pbopDegree, fb.tpDegree, fb.cdpDegree)
+    val closed = Wire(Vec(policySources.size, Bool()))
+    val probe = Wire(Vec(policySources.size, Bool()))
+    for (k <- policySources.indices) {
+      val phase = RegInit(0.U(4.W))
+      closed(k) := !degrees(k).orR
+      probe(k) := phase.andR
+      val consumed = reqs.flatten.map(r => r.fire && r.bits.pfSource === policySources(k)).reduce(_ || _)
+      when(closed(k) && consumed) { phase := phase + 1.U }
+      XSPerfAccumulate(s"fpop_probe_${policySourceNames(k)}", closed(k) && consumed && probe(k))
+    }
+    for (j <- reqs.indices) {
+      rejected(j) := reqsValid(j) && policySources.indices.map { k =>
+        reqsBits(j).pfSource === policySources(k) && closed(k) && !probe(k)
+      }.reduce(_ || _)
+    }
+    XSPerfAccumulate("fpop_drop_candidates", PopCount(rejected))
+  }
+  if (experiment >= 4) {
+    // Only one new shadow observation per clock. Preserve native stash priority.
+    val shadow = Module(new FpopShadow(experiment == 5))
+    val winner = PriorityEncoderOH(rejected.asUInt)
+    shadow.io.drop.valid := RegNext(rejected.asUInt.orR, false.B)
+    shadow.io.drop.bits.addr := RegNext(Mux1H(winner, reqsBits.map(_.addr)))
+    shadow.io.drop.bits.pfSource := RegNext(Mux1H(winner, reqsBits.map(_.pfSource)))
+    shadow.io.epoch := prefetchController.io.epoch
+    shadow.io.demand.valid := RegNext(train.fire && train.bits.is_other_train.getOrElse(true.B) &&
+      MemReqSource.isCPUReq(train.bits.reqsource), false.B)
+    shadow.io.demand.bits.addr := RegNext(train.bits.addr)
+    shadow.io.demand.bits.readMiss := RegNext(!train.bits.hit &&
+      train.bits.reqsource === MemReqSource.CPULoadData.id.U)
+    shadow.io.available := !(io.l3_recv.addr_valid && io.l3_recv.pf_en) && pfCtrlFromCore.l2_pf_master_en
+    when(shadow.io.stash.valid) {
+      stashPrefetcher.io.recv.addr_valid := true.B
+      stashPrefetcher.io.recv.pf_en := true.B
+      stashPrefetcher.io.recv.addr := shadow.io.stash.bits.addr
+      stashPrefetcher.io.recv.pf_source := shadow.io.stash.bits.pfSource
+    }
+    XSPerfAccumulate("fpop_shadow_collision", PopCount(rejected) > 1.U)
+  }
   val policyLabelRawScores = Seq(
     0.U, 0.U, 0.U, 0.U, 0.U,
     reqsBits(vbop_idx).pfRawScore,
@@ -818,9 +870,9 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     val event512AdmitVec = policyReqsBits.map(b => PfPolicy.event512Admit(
       b.pfSource, b.pfEvent512Score, b.pfEvent512Valid, nocTier(i), event512MinScore, true.B
     ))
-    val admitVec = policyReqsBits.map(b => policyAdmit(
-      b.pfSource, b.pfEvent512Score, b.pfEvent512Valid, i
-    ))
+    val admitVec = policyReqsBits.zipWithIndex.map { case (b, j) =>
+      !rejected(j) && policyAdmit(b.pfSource, b.pfEvent512Score, b.pfEvent512Valid, i)
+    }
     select(i) := VecInit(reqsValid.zip(reqsSetAddr).zip(reqsAllowed).zip(admitVec).map {
       case (((valid, addr), allowed), admit) => valid && allowed && admit && bank_eq(addr, i, bankBits)
     })
