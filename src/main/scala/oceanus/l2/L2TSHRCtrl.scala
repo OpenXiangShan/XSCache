@@ -619,15 +619,19 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   val retry_upper_valid = retry_upper.orR
   val retry_upper_first = L2Directory.hierarchicalFirstOne(retry_upper, n)
   val retry_wrap_first = L2Directory.hierarchicalFirstOne(retry_wait, n)
-  val retry_scan = Mux(retry_upper_valid, retry_upper_first, retry_wrap_first)
   val retry_scan_set = Mux(retry_upper_valid,
     Mux1H(retry_upper_first, io.set), Mux1H(retry_wrap_first, io.set))
 
   val retry_prefer_scan = RegInit(false.B)
   val retry_event = io.release.valid && !retry_prefer_scan
   retry_prefer_scan := retry_event
+  // Lane i is after the winner iff the selected interval has a request
+  // below i. Build both masks directly, in parallel with the set lookup.
+  def retryPrefix(bits: UInt): UInt = mask((0 until n).map { i =>
+    if (i == 0) false.B else bits(i - 1, 0).orR
+  })
   when (!retry_event && retry_wait.orR) {
-    retry_rotate := Cat((1 until n).reverse.map(i => retry_scan(i - 1, 0).orR) :+ false.B)
+    retry_rotate := Mux(retry_upper_valid, retryPrefix(retry_upper), retryPrefix(retry_wait))
   }
   val retry_query = RegNext(Mux(retry_event, io.release.bits, retry_scan_set))
   val retry_query_valid = RegNext(retry_wait.orR, false.B)
