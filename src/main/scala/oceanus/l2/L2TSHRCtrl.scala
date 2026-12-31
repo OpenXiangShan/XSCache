@@ -528,6 +528,21 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   println(resetTree.graphString)
 }
 
+// One key drives a local group of exact set comparisons. The same matches
+// feed both membership and retention, so neither decision needs a new stage.
+class L2RetryKeyGroup(lanes: Int, setBits: Int) extends RawModule {
+  val io = IO(new Bundle {
+    val key = Input(UInt(setBits.W))
+    val set = Input(Vec(lanes, UInt(setBits.W)))
+    val pending = Input(UInt(lanes.W))
+    val members = Output(UInt(lanes.W))
+    val keep = Output(Bool())
+  })
+  val matches = VecInit(io.set.map(_ === io.key)).asUInt
+  io.members := matches
+  io.keep := (matches & io.pending).orR
+}
+
 // The REQ vPipe already retains s_repl and the entire request while rd.ready is
 // low. Park just its lane here, outside the engine's active dependency graph.
 // A permit grants an attempt, never a way: S4 remains the only lock authority.
@@ -585,16 +600,18 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   val retry_failed_set = RegNext(Mux1H(io.retry, io.set))
   val retry_known = (mask(retry_key_set.map(_ === retry_failed_set)) & retry_key_valid).orR
   val retry_insert = PriorityEncoderOH(~retry_key_valid) & Fill(retry_keys, retry_failed && !retry_known)
-  val retry_members = retry_key_set.map(matches)
-  // Reduce pending matches locally before combining the groups. A new
-  // failure still inserts a key only into an already vacant slot.
-  val retry_keep = mask(retry_members.map { members =>
-    val group_live = (0 until n by 8).map { low =>
-      val high = math.min(low + 8, n) - 1
-      (members(high, low) & retry_pending(high, low)).orR
+  val retry_groups = retry_key_set.map { key =>
+    (0 until n by 8).map { low =>
+      val end = math.min(low + 8, n)
+      val group = Module(new L2RetryKeyGroup(end - low, setBits))
+      group.io.key := key
+      group.io.set := VecInit(io.set.slice(low, end))
+      group.io.pending := retry_pending(end - 1, low)
+      group.io
     }
-    mask(group_live).orR
-  })
+  }
+  val retry_members = retry_groups.map(groups => Cat(groups.reverse.map(_.members)))
+  val retry_keep = mask(retry_groups.map(groups => mask(groups.map(_.keep)).orR))
   retry_key_valid := (retry_key_valid & retry_keep) | retry_insert
   for (i <- 0 until retry_keys) {
     when (retry_insert(i)) { retry_key_set(i) := retry_failed_set }
