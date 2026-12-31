@@ -178,6 +178,15 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   refillBuf.io.w <> VecInit(Seq(rxdat.io.refillBufWrite, sinkC.io.refillBufWrite))
 
   io.prefetch.foreach { p =>
+    // Count each accepted L1 request once, including hits and requests merged before MainPipe.
+    p.bopLookup.foreach { lookup =>
+      val task = sinkA.io.task.bits
+      val accepted = sinkA.io.a.fire
+      lookup.line := task.vaddr.get
+      lookup.load := accepted && task.reqSource === MemReqSource.CPULoadData.id.U
+      lookup.store := accepted && task.reqSource === MemReqSource.CPUStoreData.id.U
+      lookup.l1pf := accepted && task.reqSource === MemReqSource.L1DataPrefetch.id.U
+    }
     p.train <> mainPipe.io.prefetchTrain.get
     sinkA.io.prefetchReq.get <> p.req
     p.resp <> grantBuf.io.prefetchResp.get

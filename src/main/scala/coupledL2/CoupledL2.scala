@@ -109,6 +109,10 @@ trait HasCoupledL2Parameters {
   def timestampBits = 16
   def prefetchers = cacheParams.prefetch
   def prefetchOpt = if(prefetchers.nonEmpty) Some(true) else None
+  def hasBopPcFilter = prefetchers.exists {
+    case bop: BOPParameters => bop.pcFilter
+    case _ => false
+  }
   def hasBOP = prefetchers.exists(_.isInstanceOf[BOPParameters])
   def hasCDP = prefetchers.exists(_.isInstanceOf[CDPParameters])
   def hasReceiver = prefetchers.exists(_.isInstanceOf[PrefetchReceiverParams])
@@ -692,6 +696,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
             s.req.valid := p.io.req(i).valid
             s.req.bits := p.io.req(i).bits
             prefetchReqsReady(i) := s.req.ready
+            p.bopLookups.foreach(_(i) := s.bopLookup.get)
             val train = Pipeline(s.train)
             val resp = Pipeline(s.resp)
             prefetchTrains.get(i) <> train

@@ -67,6 +67,16 @@ case class IsKeywordField() extends BundleField[Bool](IsKeywordKey, Output(Bool(
 case object PCKey extends ControlKey[UInt]("pc")
 case class PCField(width: Int) extends BundleField[UInt](PCKey, Output(UInt(width.W)), _ := 0.U(width.W))
 
+// The origin belongs to the triggering instruction, including on an A-channel merge.
+object BopOrigin {
+  def unknown = 0.U(2.W)
+  def load = 1.U(2.W)
+  def stream = 2.U(2.W)
+  def stride = 3.U(2.W)
+}
+case object BopOriginKey extends ControlKey[UInt]("bopOrigin")
+case class BopOriginField() extends BundleField[UInt](BopOriginKey, Output(UInt(2.W)), _ := BopOrigin.unknown)
+
 case class L2Param(
   name: String = "L2",
   ways: Int = 4,
@@ -89,7 +99,7 @@ case class L2Param(
   echoField: Seq[BundleFieldBase] = Nil,
   reqField: Seq[BundleFieldBase] = Nil,
   respKey: Seq[BundleKeyBase] = Seq(IsHitKey),
-  reqKey: Seq[BundleKeyBase] = Seq(AliasKey, VaddrKey, PrefetchKey, ReqSourceKey, PCKey),
+  reqKey: Seq[BundleKeyBase] = Seq(AliasKey, VaddrKey, PrefetchKey, ReqSourceKey, PCKey, BopOriginKey),
   respField: Seq[BundleFieldBase] = Nil,
 
   innerBuf: TLBufferParams = TLBufferParams(),

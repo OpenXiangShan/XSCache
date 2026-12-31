@@ -70,7 +70,8 @@ case class BOPParameters(
      117,  120,  125,  128,  135,  144,
      147,  150,  160,  162,  180,  192,
      200,  216,  225,  240,  243,  250,
-  )
+  ),
+  pcFilter: Boolean = false
 ) extends PrefetchParameters {
   override val hasPrefetchBit:  Boolean = true
   override val hasPrefetchSrc:  Boolean = true
@@ -834,6 +835,7 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
     val fdbkDegree = Input(UInt(degreeBits.W))
     val train = Flipped(DecoupledIO(new PrefetchTrain))
+    val lookups = Option.when(bopParams.pcFilter)(Input(Vec(1 << bankBits, new BopLookup)))
     val tlbReq = new L2ToL1TlbIO(nRespDups = 1)
     val req = DecoupledIO(new PrefetchReq)
     val resp = Flipped(DecoupledIO(new PrefetchResp))
@@ -889,7 +891,19 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val enabled = io.enable && constEnable
   val feedbackAllowsIssue = io.fdbkDegree.orR
   val s0_issue = s0_fire && enabled && feedbackAllowsIssue
-  val s0_issueMask = VecInit(s0_issue, s0_issue && hasSecondary)
+  val candidates = VecInit(s0_issue, s0_issue && hasSecondary)
+  val blocked = WireDefault(0.U(2.W))
+  io.lookups.foreach { lookups =>
+    val filter = Module(new BopPcFilter)
+    filter.io.lookups := lookups
+    filter.io.pc := io.train.bits.pc.get
+    filter.io.origin := io.train.bits.bopOrigin.get
+    filter.io.candidates := candidates.asUInt
+    filter.io.targets := VecInit(s0_requests.map(_.vaddrNoOffset))
+    filter.io.offsets := VecInit(s0_requests.map(_.issueOffset))
+    blocked := filter.io.blocked
+  }
+  val s0_issueMask = VecInit(candidates.indices.map(i => candidates(i) && !blocked(i)))
   val s1_issue = RegNext(s0_issueMask, VecInit(false.B, false.B))
   val s1_requests = VecInit(s0_requests.indices.map(i => RegEnable(s0_requests(i), s0_issueMask(i))))
   for ((port, lane) <- reqBuffer.io.in.zipWithIndex) {

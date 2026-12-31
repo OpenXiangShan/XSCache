@@ -840,6 +840,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
       prefetch = false.B,
       accessed = true.B
     )
+    mp_grant.aMergeTask.bopOrigin.foreach(_ := merge_task.bopOrigin.getOrElse(BopOrigin.unknown))
     mp_grant.aMergeTask.pc.foreach(_ := merge_task.pc.getOrElse(0.U))
 
     mp_grant

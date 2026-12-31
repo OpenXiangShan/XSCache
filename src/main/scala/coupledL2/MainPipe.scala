@@ -771,6 +771,9 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
       )
       train.bits.source := Mux(req_s3.mergeA, req_s3.aMergeTask.sourceId, req_s3.sourceId)
       train.bits.vaddr.foreach(_ := Mux(req_s3.mergeA, req_s3.aMergeTask.vaddr.getOrElse(0.U), req_s3.vaddr.getOrElse(0.U)))
+      train.bits.bopOrigin.foreach { origin =>
+        origin := Mux(req_s3.mergeA, req_s3.aMergeTask.bopOrigin.get, req_s3.bopOrigin.get)
+      }
       train.bits.pc.foreach { pc =>
         pc := Mux(req_s3.mergeA, req_s3.aMergeTask.pc.getOrElse(0.U), req_s3.pc.getOrElse(0.U))
       }
