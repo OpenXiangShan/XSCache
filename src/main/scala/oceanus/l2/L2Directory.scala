@@ -921,10 +921,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val dirWbUnlock = grantDirWb && Mux1H(winDirWbOH, dirWbUnlockVec)
   // Release at the owner's fill-commit DirWb grant: ownership is structural
   // per TSHR and exact set/way. A non-owner or meta-only write never releases.
-  val dirWbHitLockReleaseVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
+  val dirWbHitLockOwnerVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
     val lock = effectiveLockTable(i)
-    req.REPL_LOCK_RELEASE && lock.valid && lock.hitHold &&
-      lock.set === requestSet(req) && (lock.wayOH & UIntToOH(req.REPL_LOCK_WAY, ways)).orR
+    lock.valid && lock.hitHold && lock.set === requestSet(req) &&
+      (lock.wayOH & UIntToOH(req.REPL_LOCK_WAY, ways)).orR
+  })
+  val dirWbHitLockReleaseVec = VecInit(io.toDir.zipWithIndex.map { case (req, i) =>
+    req.REPL_LOCK_RELEASE && dirWbHitLockOwnerVec(i)
   })
   val dirWbHitLockRelease = grantDirWb && Mux1H(winDirWbOH, dirWbHitLockReleaseVec)
 
@@ -932,7 +935,15 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // is a scan hint only: the queue always resamples actual occupancy, even
   // on a same-slot handoff or a suppressed unlock during fault injection.
   io.retryLocked := VecInit(effectiveLockTable.map(_.valid)).asUInt
-  io.retryRelease.valid := RegNext(dirWbUnlock || dirWbHitLockRelease, false.B)
+  // Capture the late per-lane release indications separately from the
+  // winner and lock qualification. W0 combines snapshots from the same
+  // edge; the real lock handoff below never depends on this notification.
+  val retry_release_req = payloadNext(VecInit(io.toDir.map(_.REPL_LOCK_RELEASE)).asUInt)
+  val retry_release_owner = payloadNext(winDirWbOH & dirWbHitLockOwnerVec.asUInt)
+  val retry_release_grant = RegNext(grantDirWb, false.B)
+  val retry_release_unlock = RegNext(dirWbUnlock, false.B)
+  io.retryRelease.valid := retry_release_unlock ||
+    (retry_release_grant && (retry_release_owner & retry_release_req).orR)
   io.retryRelease.bits := payloadNext(reqSet)
   for (i <- 0 until nMSHR) {
     when (effectiveLockTable(i).valid) {
