@@ -577,7 +577,9 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
   // -- State enchantment signals
   // active_tailless: all activity bits except the upstream CompAck tail
   // (w_rd_up_compack); 'active' adds the tail back.
-  val active_tailless = w_snpresp0 || w_snpresp2 || s_snpcompack ||
+  // Unsatisfied EVBs take over the shared states with an EvictBack opcode.
+  // A satisfied EVB can leave only peer-unlock/commit work and a stale REQ opcode.
+  private val reqOrShared = w_snpresp0 || w_snpresp2 || s_snpcompack ||
                         s_dn_txreq || w_dn_pcrdgrant ||
                         w_ds_resp ||
                         w_s_rd_dn_compack || s_rd_dn_compack || w_rd_dn_data0 || w_rd_dn_data2 || w_rd_dn_comp ||
@@ -585,14 +587,17 @@ class L2VPipeREQ(clientComponents: Seq[CCHIComponent],
                         w_s_rd_up_comp || s_rd_up_comp ||
                         w_unlock_dir || w_unlock_ds || w_s_unlock_ack ||
                         w_s_repl || s_repl || w_repl || w_s_evict_up_evict || s_evict_up_evict ||
-                        w_evict_s_dn_txreq ||
+                        w_hit_lock_decision || w_hit_lock_release || s_hit_lock_release
+  val active_tailless = reqOrShared || w_evict_s_dn_txreq ||
                         w_evict_dn_comp || w_evict_dn_compdbid ||
                         w_s_evict_dn_cbwrdata0 || w_s_evict_dn_cbwrdata2 ||
                         s_evict_dn_cbwrdata0 || s_evict_dn_cbwrdata2 ||
                         s_evict_dn_compack ||
                         w_s_evict_peer_unlock_dir || w_s_evict_peer_unlock_ds ||
-                        w_evict_peer_commit_dir ||
-                        w_hit_lock_decision || w_hit_lock_release || s_hit_lock_release
+                        w_evict_peer_commit_dir
+
+  val executingReq = Option.when(p(L2PrefetchInflightDedupKey))(IO(Output(Bool())))
+  executingReq.foreach(_ := (reqOrShared || w_rd_up_compack) && !p_rxreq_evictback)
 
   val active = active_tailless || w_rd_up_compack
 

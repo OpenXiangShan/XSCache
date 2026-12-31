@@ -495,6 +495,11 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   io.toAlloc.busy.EVB := !rbeEVB.io.in.ready
   io.toAlloc.busy.REQ := !rbeREQ.io.in.ready
 
+  // Sample REQ activity locally. Include the grant on the same edge as
+  // tshr_paddr, and bridge the RBE-to-vPipe handoff without a vacant cycle.
+  val reqInFlight = Option.when(p(L2PrefetchInflightDedupKey))(IO(Output(Bool())))
+  reqInFlight.foreach(_ := RegNext(tshr_enter_REQ || rbeREQ.io.valid || vPipeREQ.executingReq.get, false.B))
+
   // RBE drain priority chain: EVT > SNP > EVB > REQ.
   // NOTE: keyed on io.valid (queue occupancy, registered) rather than io.out.valid
   // (drain fire) — the latter closes a combinational cycle through vPipeSNP.blockRBE.EVT

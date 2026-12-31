@@ -126,6 +126,8 @@ case class L2Params(
 case object L2CDPObserveEnableKey extends Field[Boolean](true)
 
 case object L2ParamsKey extends Field[L2Params](L2Params())
+// Add a registered duplicate filter before the dedicated PF skid queue.
+case object L2PrefetchInflightDedupKey extends Field[Boolean](false)
 case object L2SliceDirStateProbeEnableKey extends Field[Boolean](false)
 
 trait HasL2Params extends HasCHIParameters {

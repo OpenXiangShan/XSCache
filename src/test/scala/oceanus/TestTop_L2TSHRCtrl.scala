@@ -10,9 +10,9 @@ import oceanus.l2._
 import oceanus.chi._
 import xscache.oceanus.compactchi.{CCHIParameters, CCHIParametersKey}
 
-class TestTop_L2TSHRCtrl(implicit val p: Parameters) extends Module with HasL2Params {
+class TestTop_L2TSHRCtrl(pfTrainEnable: Boolean = false)(implicit val p: Parameters) extends Module with HasL2Params {
 
-  val module = Module(new L2TSHRCtrl(1, 0, 0, 0)) // single-slice configuration
+  val module = Module(new L2TSHRCtrl(1, 0, 0, 0, pfTrainEnable)) // single-slice configuration
 
   val io = IO(module.io.cloneType)
 
@@ -69,6 +69,9 @@ object TestTop_L2TSHRCtrl extends App {
     )
   })
 
-  (new ChiselStage).execute(args,
-    ChiselGeneratorAnnotation(() => new TestTop_L2TSHRCtrl()(config)) +: TestTopFirtoolOptions())
+  val dedup = args.contains("--inflight-dedup")
+  val train = args.contains("--pf-train")
+  val params = if (dedup) config.alterPartial { case L2PrefetchInflightDedupKey => true } else config
+  (new ChiselStage).execute(args.filterNot(Set("--inflight-dedup", "--pf-train")),
+    ChiselGeneratorAnnotation(() => new TestTop_L2TSHRCtrl(train)(params)) +: TestTopFirtoolOptions())
 }

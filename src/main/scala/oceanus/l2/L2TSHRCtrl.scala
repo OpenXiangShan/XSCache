@@ -210,13 +210,51 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   pfRxReqInput.bits.demand := false.B
   io.PfRXREQ.ready := pfRxReqInput.ready
 
+  val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
+    withReset(tshrResetBranches(i / resetTshrGroupSize)) {
+      Module(new L2TSHR(sliceNum, i, pfTrainEnable))
+    }
+  }
+
+  private val dropEmpty = WireDefault(false.B)
+  private val dropFull = WireDefault(false.B)
+  private val dropSkid = WireDefault(false.B)
   private val demandTail = WireDefault(false.B)
   private val olderPrefetch = WireDefault(false.B)
   val upRxReqPayload = if (paramL2.upRxReqInputMode == "skid") {
     val demandQ = withReset(controlReset) { Module(new CompressingQueue(chiselTypeOf(upRxReqInput.bits))) }
     val prefetchQ = withReset(controlReset) { Module(new CompressingQueue(chiselTypeOf(pfRxReqInput.bits))) }
     demandQ.io.enq <> upRxReqInput
-    prefetchQ.io.enq <> pfRxReqInput
+    if (p(L2PrefetchInflightDedupKey)) {
+      withReset(controlReset) {
+        val stage = Module(new Queue(chiselTypeOf(pfRxReqInput.bits), 1, pipe = true, flow = false))
+        stage.io.enq <> pfRxReqInput
+        val pf = stage.io.deq
+        val line = pf.bits.req.Addr >> 6
+        val hits = tshrs.map(t => t.io.valid && t.reqInFlight.get && (t.io.toAlloc.paddr >> 6) === line)
+        val hitReq = ParallelOR(hits)
+        val full = ParallelOR(hits.zip(tshrs).map { case (hit, t) => hit && t.io.toAlloc.busy.REQ })
+
+        // The head also covers the PF being allocated this cycle, independent
+        // of allocator ready. When full, the last enqueue is exactly the tail.
+        val head = prefetchQ.io.deq
+        val enq = prefetchQ.io.enq
+        val lastLine = RegEnable(line, enq.fire)
+        val hitSkid = (head.valid && (head.bits.req.Addr >> 6) === line) ||
+          (!enq.ready && lastLine === line)
+        val drop = hitReq || hitSkid
+        enq.bits := pf.bits
+        enq.valid := pf.valid && !drop
+        pf.ready := drop || enq.ready
+
+        // Count each consumed duplicate once. A matching TSHR takes precedence.
+        dropEmpty := pf.fire && hitReq && !full
+        dropFull := pf.fire && full
+        dropSkid := pf.fire && !hitReq && hitSkid
+      }
+    } else {
+      prefetchQ.io.enq <> pfRxReqInput
+    }
 
     val selected = Wire(Decoupled(chiselTypeOf(upRxReqInput.bits)))
     arb(Seq(demandQ.io.deq, prefetchQ.io.deq), selected, Some("up_rxreq_class"))
@@ -258,12 +296,6 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   evb_retry := Mux(evb_eject, UIntToOH(EVB.bits.TshrId, paramL2.mshrSize), 0.U)
 
   // -- RX channel connections
-  val tshrs = Seq.tabulate(paramL2.mshrSize) { i =>
-    withReset(tshrResetBranches(i / resetTshrGroupSize)) {
-      Module(new L2TSHR(sliceNum, i, pfTrainEnable))
-    }
-  }
-
   tshrs.zipWithIndex.foreach { case (t, i) =>
     t.io.req_reset := tshrReqResetBranches(i)
     t.io.snp_reset := tshrSnpResetBranches(i)
@@ -508,6 +540,9 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     XSPerfAccumulate("dual_relieved_ge_1000", relieved && waitCycles >= 1000.U)
     XSPerfAccumulate("rxq_demand_in", io.UpRXREQ.fire)
     XSPerfAccumulate("rxq_pf_in", io.PfRXREQ.fire)
+    XSPerfAccumulate("rxq_pf_inflight_drop_empty", dropEmpty)
+    XSPerfAccumulate("rxq_pf_inflight_drop_full", dropFull)
+    XSPerfAccumulate("rxq_pf_inflight_drop_skid", dropSkid)
     XSPerfAccumulate("dual_both_enq", io.UpRXREQ.fire && io.PfRXREQ.fire)
     XSPerfAccumulate("rxq_demand_out", sample)
     XSPerfAccumulate("rxq_demand_wait_sum", Mux(sample, waitCycles, 0.U))
