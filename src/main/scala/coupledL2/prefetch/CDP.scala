@@ -1321,7 +1321,7 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
     val enable = Input(Bool())
 
     // detect
-    val l2DetectTriggers = Flipped(Vec(banks, ValidIO(new CDPDetectTask(dataBits=blockBits))))
+    val l2DetectTriggers = Flipped(Vec(pipelineCount, ValidIO(new CDPDetectTask(dataBits=blockBits))))
 
     // train
     val vpnTrain = Flipped(ValidIO(new PrefetchTrain))
@@ -1369,11 +1369,12 @@ class CDPPrefetcher(implicit p: Parameters) extends CDPModule {
 
   // TODO: ugly...
   // Detect Req
-  val detectTrigQueueSeq = Seq.fill(banks)(Module(new MIMOQueue(new CDPDetectTask(dataBits=blockBits / 2), 8, 2, 1)))
-  val detectTrigArb = Module(new RRArbiterInit(new CDPDetectTask(dataBits=blockBits / 2), banks))
+  val detectTrigQueueSeq = Seq.fill(pipelineCount)(
+    Module(new MIMOQueue(new CDPDetectTask(dataBits=blockBits / 2), 8, 2, 1)))
+  val detectTrigArb = Module(new RRArbiterInit(new CDPDetectTask(dataBits=blockBits / 2), pipelineCount))
 
   // detect_trigs <> detectTrigQueueSeq <> detectTrigArb <> detectPipeSeq
-  for (i <- 0 until banks) {
+  for (i <- 0 until pipelineCount) {
     val detectTrigQueue = detectTrigQueueSeq(i)
 
     val detectTrig = l2Triggers(i)

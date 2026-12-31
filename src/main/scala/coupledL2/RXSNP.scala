@@ -33,12 +33,14 @@ class RXSNP(
     val rxsnp = Flipped(DecoupledIO(new CHISNP()))
     val task = DecoupledIO(new TaskBundle())
     val msInfo = Vec(mshrsAll, Flipped(ValidIO(new MSHRInfo())))
+    val pending = Option.when(localSetBankFlush)(Output(Bool()))
   })
 
   val rxsnp = Wire(io.rxsnp.cloneType)
   val queue = Module(new Queue(io.rxsnp.bits.cloneType, 2, flow = false))
   rxsnp <> queue.io.deq
   queue.io.enq <> io.rxsnp
+  io.pending.foreach(_ := queue.io.deq.valid)
   val task = Wire(new TaskBundle)
 
   /**

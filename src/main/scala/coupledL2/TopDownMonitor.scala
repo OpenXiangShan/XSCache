@@ -43,11 +43,11 @@ class PfStatInMSHRBundle()(implicit p: Parameters) extends L2Bundle {
 class TopDownMonitor()(implicit p: Parameters) extends L2Module {
   val banks = 1 << bankBits
   val io = IO(new Bundle() {
-    val dirResult = Vec(banks, Flipped(ValidIO(new DirResult)))
+    val dirResult = Vec(pipelineCount, Flipped(ValidIO(new DirResult)))
     val msStatus = Vec(banks, Vec(mshrsAll, Flipped(ValidIO(new MSHRStatus))))
     val msAlloc = Vec(banks, Vec(mshrsAll, Flipped(ValidIO(new MSHRAllocStatus))))
-    val pfSent = Vec(banks, Flipped(ValidIO(UInt(MemReqSource.reqSourceBits.W))))
-    val pfStatInMSHR = Vec(banks, Input(new PfStatInMSHRBundle()))
+    val pfSent = Vec(pipelineCount, Flipped(ValidIO(UInt(MemReqSource.reqSourceBits.W))))
+    val pfStatInMSHR = Vec(pipelineCount, Input(new PfStatInMSHRBundle()))
     val debugTopDown = new Bundle {
       val robTrueCommit = Input(UInt(64.W))
       val robHeadPaddr = Flipped(Valid(UInt(36.W)))

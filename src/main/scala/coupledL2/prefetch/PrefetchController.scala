@@ -48,11 +48,12 @@ class PrefetchFeedbackBundle(implicit p: Parameters) extends PrefetchBundle {
 class PrefetchControllerIO(implicit p: Parameters) extends PrefetchBundle {
   // FIXME lyq: epoch 方式：isDemand, isDemandTrain(miss/pfhit)
   val isDemandTrain = Input(Bool())
-  val pfFeedbackVec = Input(Vec(banks, new PrefetchFeedbackBundle()))
+  val pfFeedbackVec = Input(Vec(pipelineCount, new PrefetchFeedbackBundle()))
   val l2PfFbCtrl = Output(new L2PfFeedbackCtrl)
 }
 
 class PrefetchController(implicit p: Parameters) extends PrefetchModule {
+  override val banks = pipelineCount
   val io = IO(new PrefetchControllerIO)
 
   val hartId = p(L2ParamKey).hartId
@@ -156,7 +157,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
   private val PHT_ENTRIES = 256
   private val PHT_TAG_BITS = 6
   private val PHT_INDEX_BITS = log2Ceil(PHT_ENTRIES)
-  private val PHT_OFFSET_BITS = offsetBits + bankBits
+  private val PHT_OFFSET_BITS = offsetBits + log2Ceil(banks)
   private def phtTagSrcWidth = fullAddressBits - PHT_OFFSET_BITS - PHT_INDEX_BITS
   private def phtTagPadWidth = ((phtTagSrcWidth + PHT_TAG_BITS - 1) / PHT_TAG_BITS) * PHT_TAG_BITS
   private def phtIndexOf(addr: UInt): UInt = {
@@ -196,7 +197,7 @@ class PrefetchController(implicit p: Parameters) extends PrefetchModule {
     Mux(x.valid, avgLatency(latencyAvg, x.bits.latency), latencyAvg)
   ))
   val latencyAvgSliceVecReg = RegNext(latencyAvgSliceVec)
-  latencyAvg := latencyAvgSliceVecReg.reduce(_ + _) >> bankBits
+  latencyAvg := latencyAvgSliceVecReg.reduce(_ + _) >> log2Ceil(banks)
 
   // record for debug //
   val refillRecordTable = ChiselDB.createTable("RefillRecordTable", new DemandRefillBundle, basicDB = true)
