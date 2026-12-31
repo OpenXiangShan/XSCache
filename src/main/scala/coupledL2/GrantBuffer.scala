@@ -63,6 +63,7 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
 
     // interact with channels to L1
     val d = DecoupledIO(new TLBundleD(edgeIn.bundle))
+    val matrixDataOut = Option.when(enableMatrix)(DecoupledIO(new MatrixDataBundle))
     val e = Flipped(DecoupledIO(new TLBundleE(edgeIn.bundle)))
 
     // for MainPipe entrance blocking
@@ -191,12 +192,16 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     val grantid = UInt(mshrBits.W)
   }))
 
-  grantQueue.io.deq.ready := io.d.ready && !grantBufValid
+  val matrixHead = deqTask.matrixTask.map(_ && deqTask.opcode === AccessAckData)
+  grantQueue.io.deq.ready := matrixHead.fold(io.d.ready && !grantBufValid) { toMatrix =>
+    Mux(toMatrix, io.matrixDataOut.get.ready, io.d.ready) && !grantBufValid
+  }
   grantQueueData0.io.deq.ready := grantQueue.io.deq.ready
   grantQueueData1.io.deq.ready := grantQueue.io.deq.ready
 
   // if deqTask has data, send the first beat directly and save the remaining beat in grantBuf
-  when(deqValid && io.d.ready && !grantBufValid && deqTask.opcode(0)) {
+  when(matrixHead.fold(deqValid)(toMatrix => deqValid && !toMatrix) &&
+    io.d.ready && !grantBufValid && deqTask.opcode(0)) {
     grantBufValid := true.B
     grantBuf.task := deqTask
     grantBuf.task.isKeyword.foreach(_ := deqTask.isKeyword.getOrElse(false.B))
@@ -208,13 +213,21 @@ class GrantBuffer(implicit p: Parameters) extends L2Module {
     grantBufValid := false.B
   }
 
-  io.d.valid := grantBufValid || deqValid
+  io.d.valid := grantBufValid || matrixHead.fold(deqValid)(toMatrix => deqValid && !toMatrix)
   io.d.bits := Mux(
     grantBufValid,
     toTLBundleD(grantBuf.task, grantBuf.data.data, grantBuf.grantid),
    // toTLBundleD(deqTask, deqData(0).data, deqId)
     toTLBundleD(deqTask, Mux(deqTask.isKeyword.getOrElse(false.B),deqData(1).data,deqData(0).data), deqId)
   )
+
+  io.matrixDataOut.foreach { out =>
+    // Finish any buffered D beat before advancing the shared response queue.
+    out.valid := deqValid && matrixHead.get && !grantBufValid
+    out.bits.sourceId := deqTask.ameIndex.get
+    out.bits.channel := deqTask.ameChannel.get(2, 0)
+    out.bits.data.data := Cat(deqData(1).data, deqData(0).data)
+  }
 
 
   XSPerfAccumulate("toTLBundleD_valid", deqValid)

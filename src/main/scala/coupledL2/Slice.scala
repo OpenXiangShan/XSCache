@@ -66,6 +66,14 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   sinkC.io.msInfo := mshrCtl.io.msInfo
 
   grantBuf.io.d_task <> mainPipe.io.toSourceD
+  io.matrixDataOut.foreach { out =>
+    val grant = grantBuf.io.matrixDataOut.get
+    val hintReady = mainPipe.io.matrixDataOutHintReady.get
+    out.valid := grant.valid && hintReady
+    out.bits := grant.bits
+    grant.ready := out.ready && hintReady
+    mainPipe.io.matrixDataOutFire.get := out.fire
+  }
   grantBuf.io.fromReqArb.status_s1 := reqArb.io.status_s1
   grantBuf.io.pipeStatusVec := reqArb.io.status_vec ++ mainPipe.io.status_vec_toD
 
@@ -102,6 +110,15 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   reqArb.io.fromMSHRCtl := mshrCtl.io.toReqArb
   reqArb.io.fromMainPipe := mainPipe.io.toReqArb
   reqArb.io.fromGrantBuffer := grantBuf.io.toReqArb
+  if (enableMatrix) {
+    val blockSink = mainPipe.io.blockSinkReqForHint.get
+    reqArb.io.fromGrantBuffer.blockSinkReqEntrance.blockA_s1 :=
+      grantBuf.io.toReqArb.blockSinkReqEntrance.blockA_s1 || blockSink
+    reqArb.io.fromGrantBuffer.blockSinkReqEntrance.blockC_s1 :=
+      grantBuf.io.toReqArb.blockSinkReqEntrance.blockC_s1 || blockSink
+    reqArb.io.fromGrantBuffer.blockMSHRReqEntrance :=
+      grantBuf.io.toReqArb.blockMSHRReqEntrance || mainPipe.io.blockMSHRReqForHint.get
+  }
   reqArb.io.fromTXDAT := txdat.io.toReqArb
   reqArb.io.fromTXRSP := txrsp.io.toReqArb
   reqArb.io.fromTXREQ := txreq.io.toReqArb

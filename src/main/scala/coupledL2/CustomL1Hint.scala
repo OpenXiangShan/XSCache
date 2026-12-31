@@ -29,6 +29,7 @@ class HintQueueEntry(implicit p: Parameters) extends L2Bundle {
   val isGrantData = Bool()
   val isKeyword = Bool()
   val hasData = Bool()
+  val isMatrixData = Option.when(enableMatrix)(Bool())
 }
 
 class CustomL1HintIOBundle(implicit p: Parameters) extends L2Bundle {
@@ -36,6 +37,11 @@ class CustomL1HintIOBundle(implicit p: Parameters) extends L2Bundle {
   val mshrHintQInfo = Flipped(ValidIO(new TaskBundle()))
   val sinkCHintQInfo = Flipped(ValidIO(new TaskBundle()))
   val retry_s2 = Input(Bool())
+  val matrixDataOutReady = Option.when(enableMatrix)(Output(Bool()))
+  val matrixDataOutFire = Option.when(enableMatrix)(Input(Bool()))
+  val pendingSinkHints = Option.when(enableMatrix)(Input(UInt(2.W)))
+  val blockSinkReqForHint = Option.when(enableMatrix)(Output(Bool()))
+  val blockMSHRReqForHint = Option.when(enableMatrix)(Output(Bool()))
 
   val s3 = new L2Bundle {
       val task      = Flipped(ValidIO(new TaskBundle()))
@@ -88,6 +94,10 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   enqBits_s1.isKeyword := Mux(mshr_s1.mergeA, mshrMerge_s1.isKeyword.getOrElse(false.B), mshr_s1.isKeyword.getOrElse(false.B)) 
   enqBits_s1.isGrantData := mshr_GrantData_s1
   enqBits_s1.hasData := mshr_GrantData_s1 || mshr_AccessAckData_s1
+  enqBits_s1.isMatrixData.foreach { matrix =>
+    matrix := mshr_AccessAckData_s1 && mshr_s1.matrixTask.get
+    enqBits_s1.hasData := mshr_GrantData_s1 || (mshr_AccessAckData_s1 && !matrix)
+  }
 
   // Hint for "chnTask Hit" will fire@s3
   val chn_Grant_s3     = task_s3.valid && !mshrReq_s3 && !need_mshr_s3 && task_s3.bits.fromA && task_s3.bits.opcode === Grant
@@ -99,6 +109,10 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   enqBits_s3.isKeyword := task_s3.bits.isKeyword.getOrElse(false.B)
   enqBits_s3.isGrantData := chn_GrantData_s3
   enqBits_s3.hasData := chn_GrantData_s3 || chn_AccessAckData_s3
+  enqBits_s3.isMatrixData.foreach { matrix =>
+    matrix := chn_AccessAckData_s3 && task_s3.bits.matrixTask.get
+    enqBits_s3.hasData := chn_GrantData_s3 || (chn_AccessAckData_s3 && !matrix)
+  }
 
   // ==================== Hint Queue ====================
   val hintEntries = mshrsAll
@@ -108,7 +122,6 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   val valid_s1 = mshr_GrantData_s1 || mshr_Grant_s1 || mshr_AccessAckData_s1 || mshr_CBOAck_s1 || chn_Release_s1
   val flow_s1, drop_s1, enq_s3 = Wire(Decoupled(new HintQueueEntry))
   val dcacheClient = probeClients.head
-  // noSpaceForSinkReq in GrantBuffer may ensure that these queues will not overflow
   assert(enq_s3.ready || !enq_s3.valid)
 
   // staging FIFO between the s1 hint event and hintQueue; depth 2 absorbs
@@ -139,4 +152,30 @@ class CustomL1Hint(implicit p: Parameters) extends L2Module {
   io.l1Hint.bits.hasData := hintQueue.io.deq.bits.hasData
   io.l1Hint.bits.isDcache := dcacheClient.sourceId.contains(hintQueue.io.deq.bits.source).asInstanceOf[Bool]
   io.l1Hint.bits.dualPort := (coherentClientChannelId(dcacheClient.name).contains(1)).B
+
+  if (enableMatrix) {
+    // A Matrix hint can wait for CUTE while earlier normal responses leave GrantQueue.
+    val reservedHints = hintQueue.io.count +& hint_s1Queue.io.count +& io.pendingSinkHints.get
+    io.blockSinkReqForHint.get := reservedHints >= hintEntries.U
+    // MSHR admission happens a stage earlier than sink admission.
+    io.blockMSHRReqForHint.get := reservedHints >= (hintEntries - 1).U
+
+    // Keep at most one staged S1 hint so an S2 retry can only remove its own entry.
+    io.hint_s1QueueFull := hint_s1Queue.io.deq.valid
+    val cancelStagedHint = io.retry_s2 && RegNext(hint_s1Queue.io.enq.fire, false.B)
+    drop_s1.valid := hint_s1Queue.io.deq.valid && !cancelStagedHint
+    hint_s1Queue.io.deq.ready := drop_s1.ready || cancelStagedHint
+
+    val matrixFlow_s2 = RegNext(flow_s1.fire && enqBits_s1.isMatrixData.get, false.B)
+    val cancelMatrixHint = io.retry_s2 && matrixFlow_s2
+    val matrixHint = hintQueue.io.deq.bits.isMatrixData.get
+    io.matrixDataOutReady.get := hintQueue.io.deq.valid && matrixHint && !cancelMatrixHint
+    when (matrixHint) {
+      hintQueue.io.deq.ready := io.matrixDataOutFire.get || cancelMatrixHint
+      io.l1Hint.valid := false.B
+    }
+    when (io.matrixDataOutFire.get) {
+      assert(io.matrixDataOutReady.get, "Matrix response must retire a live Matrix hint")
+    }
+  }
 }
