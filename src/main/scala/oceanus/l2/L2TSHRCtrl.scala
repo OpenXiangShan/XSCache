@@ -477,6 +477,28 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
       XSPerfAccumulate(s"rxq_demand_blocks_demand_$name", cause && demandBlocksDemand)
     }
 
+    // Split rxq_demand_stalled_req_busy_stash by the matching slot's REQ RBE.
+    // Without the training sideband a Type-1 prefetch cannot be distinguished
+    // from CPU demand. Do not emit a guessed breakdown in that configuration.
+    if (pfTrainEnable && p(PerfCounterOptionsKey).enablePerfPrint) {
+      val held = stalled && headDemand && busyStash
+      val occupants = tshrs.map(_.reqOccupant.get)
+      val internalPf = (reason.busySlots & VecInit(occupants.map(_.internalPf)).asUInt).orR
+      val cpu = (reason.busySlots & VecInit(occupants.map(_.dcacheDemand)).asUInt).orR
+      // Count each head once, even if it loses arbitration between two busy
+      // cycles. A fire or an empty head ends its lifetime at the allocator.
+      val seen = RegInit(false.B)
+      seen := stalled && (seen || held)
+      val first = held && !seen
+      XSPerfAccumulate("rxq_demand_stalled_req_busy_stash_requests", first)
+      for ((name, matches) <- Seq("internal_pf" -> internalPf,
+                                 "dcache_demand" -> (!internalPf && cpu),
+                                 "other" -> (!internalPf && !cpu))) {
+        XSPerfAccumulate(s"rxq_demand_stalled_req_busy_stash_${name}_requests", first && matches)
+        XSPerfAccumulate(s"rxq_demand_stalled_req_busy_stash_${name}_cycles", held && matches)
+      }
+    }
+
     // Sample at allocator fire. Keep timestamps live across perf clean.
     val sample = head.fire && headDemand
     val relieved = sample && olderPrefetch

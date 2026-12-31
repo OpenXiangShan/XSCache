@@ -641,6 +641,18 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, val pfTrainEnable: Boolean = fa
   val activeStash = IO(Output(Bool()))
   val demandSelected = IO(Input(Bool()))
   activeStash := vPipeREQ.activeStash
+  // Observe the resident REQ, not the currently executing REQ or the offered input.
+  // A full non-flowing RBE holds out.bits even while out.valid (deq.fire) is low.
+  val reqOccupant = if (pfTrainEnable && p(PerfCounterOptionsKey).enablePerfPrint) {
+    val source = IO(Output(new Bundle {
+      val internalPf = Bool()
+      val dcacheDemand = Bool()
+    }))
+    val queued = rbeREQ.io.out.bits
+    source.internalPf := queued.req.SrcID === io.consts.pfSrcID
+    source.dcacheDemand := MemReqSource.isCPUReq(queued.train.get.reqSource)
+    Some(source)
+  } else None
   vPipeREQ.observe.enter := rbeREQ.io.in.fire
   vPipeREQ.observe.reuseDemand := rbeREQ.io.in.fire && io.fromAlloc.reuse.REQ && demandSelected
 
