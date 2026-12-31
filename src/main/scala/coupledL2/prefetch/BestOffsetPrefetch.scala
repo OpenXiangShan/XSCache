@@ -116,6 +116,7 @@ abstract class BOPModule(implicit val p: Parameters) extends Module with HasBOPP
 
 object BopHistoryTable {
   val historyTagBits = 10
+  val queryLatency = 6 // S0 request through the registered S5 response
   def pageKey(page: UInt): UInt = Cat(XORFold(page >> 6, historyTagBits), page(5, 3))
   def encodeWriteAddr(addrNoOff: UInt): UInt = Cat(pageKey(addrNoOff >> 6), addrNoOff(8, 0))
 }
@@ -325,7 +326,9 @@ class BopTeacher(implicit p: Parameters) extends BOPModule {
     val offsets = Output(Vec(2, SInt(offsetWidth.W)))
     val ptr = Output(UInt(scoreTableIdxBits.W))
     val queryResp = Flipped(Valid(new BopQueryResp(2)))
+    val primaryMiss = Input(Bool())
     val selectedOffset = Output(UInt(offsetWidth.W))
+    val extraOffset = Valid(SInt(offsetWidth.W))
     val phaseEndPulse = Output(Bool())
   })
   require(offsetList.nonEmpty && offsetList.size % 2 == 0)
@@ -378,6 +381,42 @@ class BopTeacher(implicit p: Parameters) extends BOPModule {
   io.phaseEndPulse := RegNext(phaseEnd, false.B)
   io.selectedOffset := selectedOffset.asUInt
 
+  // Each extra hit is also a normal hit, so the normal phase limit bounds both scores.
+  val extraScores     = RegInit(VecInit(Seq.fill(offsetList.size)(0.U(scoreBits.W))))
+  val bestExtraScore  = RegInit(0.U(scoreBits.W))
+  val bestExtraOffset = Reg(SInt(offsetWidth.W))
+  val uniqueBest      = RegInit(false.B)
+  val extraHits       = hitMask & Fill(2, io.primaryMiss)
+  val oldExtra        = VecInit((0 until 2).map(i => extraScores(respPtr + i.U)))
+  val incremented     = VecInit(oldExtra.map(_ + 1.U))
+
+  // Scores increase by one. A new high breaks every earlier tie, unless both
+  // lanes reach it together. A lane catching up makes the old high nonunique.
+  val leads           = VecInit(oldExtra.indices.map(i => extraHits(i) && oldExtra(i) === bestExtraScore)).asUInt
+  val ties            = VecInit(oldExtra.indices.map(i => extraHits(i) && incremented(i) === bestExtraScore)).asUInt
+  val nextUnique      = Mux(leads.orR, leads.xorR, uniqueBest && !ties.orR)
+  val nextExtraOffset = Mux(leads.orR, offsets(respPtr + leads(1)), bestExtraOffset)
+  when(phaseEnd) {
+    extraScores    := 0.U.asTypeOf(extraScores)
+    bestExtraScore := 0.U
+    uniqueBest     := false.B
+  }.elsewhen(valid) {
+    for (i <- oldExtra.indices) {
+      when(extraHits(i)) { extraScores(respPtr + i.U) := incremented(i) }
+    }
+    when(leads.orR) {
+      bestExtraScore  := bestExtraScore + 1.U
+      bestExtraOffset := nextExtraOffset
+    }
+    uniqueBest := nextUnique
+  }
+  // Unique starts false, so a recommendation always has a positive score.
+  io.extraOffset.valid := RegNext(phaseEnd && nextUnique, false.B)
+  io.extraOffset.bits := RegEnable(nextExtraOffset, phaseEnd && nextUnique)
+
+  XSPerfAccumulate("teacher_extra_hits", Mux(valid, PopCount(extraHits), 0.U))
+  XSPerfAccumulate("teacher_extra_unique", io.extraOffset.valid)
+  XSPerfAccumulate("teacher_extra_tied", phaseEnd && (bestExtraScore.orR || leads.orR) && !nextUnique)
   XSPerfAccumulate("teacher_phases", phaseEnd)
   XSPerfAccumulate("teacher_saturated_phases", valid && scoreSaturated)
   XSPerfAccumulate("teacher_offset_tests", Mux(valid, 2.U, 0.U))
@@ -392,6 +431,8 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     val valids = Output(UInt(studentPoolSize.W))
     val teacherPhaseEnd = Input(Bool())
     val teacherBestOffset = Input(UInt(offsetWidth.W))
+    val teacherExtra = Flipped(Valid(SInt(offsetWidth.W)))
+    val primaryMiss = Output(Bool())
     val selectedOffset = Output(UInt(offsetWidth.W))
     val selectedValid = Output(Bool())
     val selectedSecondOffset = Output(SInt(offsetWidth.W))
@@ -421,6 +462,7 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     val misses = UInt(phaseCountBits.W)
     val absOffset = UInt((offsetWidth - 1).W)
     val skipFirst = Bool()
+    val skipSecond = Bool()
   }
 
   def isBetter(lhs: RankCandidate, rhs: RankCandidate): Bool = {
@@ -484,6 +526,7 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     state := sUpdate
   }
   val teacherOffset = RegEnable(io.teacherBestOffset.asSInt, s0_valid)
+  val teacherExtra = RegEnable(io.teacherExtra, s0_valid)
   val s0_rankCandidates = pool.zipWithIndex.map { case (entry, i) =>
     val in = Wire(Valid(new RankCandidate))
     in.valid := entry.valid
@@ -498,8 +541,8 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   val s0_worstCandidates = selectGroups(s0_rankCandidates, 4, isWorse)
 
   // Confidence and offsets are fixed during learning. Reuse the two-stage
-  // victim selector to rank three slots before the two winners are known.
-  val victimCount      = 3
+  // victim selector to rank four slots for two winners and two insertions.
+  val victimCount      = 4
   val victimStep       = RegInit(0.U(log2Ceil(2 * victimCount + 1).W))
   val victims          = RegInit(VecInit(Seq.fill(victimCount)(0.U(studentPoolSize.W))))
   val ranked           = victims.reduce(_ | _)
@@ -518,7 +561,8 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   }.elsewhen(ranking) {
     victimStep := victimStep + 1.U
     when(victimStep(0)) {
-      victims(victimStep >> 1) := Mux(emptySlots.orR, PriorityEncoderOH(emptySlots), UIntToOH(victim.bits.idx))
+      val rank = victimStep(log2Ceil(victimCount), 1)
+      victims(rank) := Mux(emptySlots.orR, PriorityEncoderOH(emptySlots), UIntToOH(victim.bits.idx))
     }
   }
 
@@ -531,6 +575,10 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     val skip = s1_best.valid && victims.take(i + 1).reduce(_ | _)(s1_best.bits.idx)
     Mux(skip, victims(i + 1), victims(i))
   })
+  val s1_teacherMask     = VecInit(pool.map(e => e.valid && e.offset === teacherOffset)).asUInt
+  val s1_reserved        = VecInit(s1_slots.take(2).map(slot => (slot & s1_teacherMask).orR))
+  val s1_extraInPool     = pool.map(e => e.valid && e.offset === teacherExtra.bits).reduce(_ || _)
+  val s1_newExtra        = teacherExtra.valid && teacherExtra.bits =/= teacherOffset && !s1_extraInPool
 
   // For a fixed primary, minimizing joint misses maximizes the secondary's extra coverage.
   val s1_misses = Wire(Vec(studentPoolSize, Vec(studentPoolSize, UInt(phaseCountBits.W))))
@@ -548,6 +596,7 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
     in.bits.misses := misses
     in.bits.absOffset := pool(i).absOffset
     in.bits.skipFirst := s1_slots(0)(i)
+    in.bits.skipSecond := s1_slots(0)(i) || s1_slots(1)(i)
     in
   }
   val s1_secondPairs = selectGroups(s1_secondCandidates, 2, isBetterSecond)
@@ -557,15 +606,30 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   val s2_worstIdx = RegEnable(s1_worst.bits.idx, s1_valid)
   val s2_slots = RegEnable(s1_slots, s1_valid)
   val s2_primary = pool(s2_bestIdx)
-  val s2_teacherInPool = pool.map(e => e.valid && e.offset === teacherOffset).reduce(_ || _)
+  val s2_reserved      = RegEnable(s1_reserved, s1_valid)
+  val s2_teacherInPool = RegEnable(s1_teacherMask.orR, s1_valid)
+  val s2_newExtra      = RegEnable(s1_newExtra, s1_valid)
   val s2_secondPairs = RegEnable(s1_secondPairs, s1_valid)
   val s2_second = SelectByFn(s2_secondPairs, s2_secondPairs.map(_.bits), isBetterSecond, Some("secondSelect"))
   val s2_skipFirst = s2_second.valid && s2_second.bits.skipFirst
   val s2_replace = Mux(s2_skipFirst, s2_slots(1), s2_slots(0))
+  val s2_nextSlot      = Mux(s2_second.valid && s2_second.bits.skipSecond, s2_slots(2), s2_slots(1))
+  // The normal recommendation owns its slot even when it is already resident.
+  val s2_useFirst      = s2_teacherInPool && !s2_reserved(s2_skipFirst)
+  val s2_extraSlot     = Mux(s2_useFirst, s2_replace, s2_nextSlot)
   io.selectedOffset := RegEnable(s2_primary.offset.asUInt, 1.U(offsetWidth.W), s2_valid)
   io.selectedValid := RegEnable(s2_primary.valid, false.B, s2_valid)
   io.selectedSecondOffset := RegEnable(s2_second.bits.offset, 0.S(offsetWidth.W), s2_valid)
   io.selectedSecondValid := RegEnable(s2_second.valid, false.B, s2_valid)
+
+  // The protected primary stays in the same slot throughout learning. Only
+  // responses to queries made with this pool can establish a primary miss.
+  val primaryReady = RegInit(0.U(BopHistoryTable.queryLatency.W))
+  primaryReady   := Mux(learning, Cat(primaryReady(primaryReady.getWidth - 2, 0), io.selectedValid), 0.U)
+  io.primaryMiss := train && primaryReady.head(1).asBool && !hitMask(s2_bestIdx)
+  // At S1, s2_bestIdx still names the primary used to train the extra scores.
+  val s2_stable      = RegEnable(io.selectedValid && s1_best.valid && s1_best.bits.idx === s2_bestIdx, s1_valid)
+  val s2_insertExtra = s2_newExtra && s2_stable
 
   // Confidence: 0 loser, 1 new/zero, 2 covered, 3 winner.
   when(s2_valid) {
@@ -575,10 +639,12 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
       val baseConf = Mux(entry.coverage.orR, 2.U, 1.U)
       entry.coverage := 0.U
       for (misses <- pairMisses(i)) { misses := 0.U }
-      when(!s2_teacherInPool && s2_replace(i)) {
-        entry.valid := true.B
-        entry.offset := teacherOffset
-        entry.conf := 1.U
+      val insertNormal = !s2_teacherInPool && s2_replace(i)
+      val insertExtra = s2_insertExtra && s2_extraSlot(i)
+      when(insertNormal || insertExtra) {
+        entry.valid  := true.B
+        entry.offset := Mux(insertNormal, teacherOffset, teacherExtra.bits)
+        entry.conf   := 1.U
       }.elsewhen(entry.valid) {
         when(s2_bestIdx === s2_worstIdx) {
           entry.conf := baseConf
@@ -599,6 +665,9 @@ class BopStudent(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("student_phases", s2_valid)
   XSPerfAccumulate("student_teacher_inserts", s2_valid && !s2_teacherInPool)
   XSPerfAccumulate("student_teacher_already_present", s2_valid && s2_teacherInPool)
+  XSPerfAccumulate("student_extra_inserts", s2_valid && s2_insertExtra)
+  XSPerfAccumulate("student_dual_inserts", s2_valid && s2_insertExtra && !s2_teacherInPool)
+  XSPerfAccumulate("student_extra_primary_changed", s2_valid && teacherExtra.valid && !s2_stable)
   XSPerfAccumulate(
     "student_protect_primary",
     s2_valid && !s2_teacherInPool && victims(0)(s2_bestIdx) && s2_primary.valid
@@ -900,10 +969,12 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   teacher.io.queryResp.valid := queryResp.valid
   teacher.io.queryResp.bits.ptr := queryResp.bits.ptr
   teacher.io.queryResp.bits.hits := queryResp.bits.hits(teacherLanes - 1, 0)
+  teacher.io.primaryMiss := student.io.primaryMiss
   student.io.queryResp.valid := queryResp.valid
   student.io.queryResp.bits := queryResp.bits.hits(queryResp.bits.hits.getWidth - 1, teacherLanes)
   student.io.teacherPhaseEnd := teacher.io.phaseEndPulse
   student.io.teacherBestOffset := teacher.io.selectedOffset
+  student.io.teacherExtra := teacher.io.extraOffset
 
   val primary = Mux(student.io.selectedValid, student.io.selectedOffset, teacher.io.selectedOffset).asSInt
   val secondary = student.io.selectedSecondOffset
