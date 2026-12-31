@@ -605,14 +605,22 @@ class L2ReplacementRetryQueue(n: Int, sets: Int, ways: Int) extends Module {
   // an unlock before enrollment, or a stale S2 snapshot cannot strand a lane.
   val retry_rotate = RegInit(0.U(n.W))
   val retry_upper = retry_wait & retry_rotate
-  val retry_scan = PriorityEncoderOH(Mux(retry_upper.orR, retry_upper, retry_wait))
+  // Resolve the two scan ranges in parallel. Select between their set
+  // addresses only after the local priority encoders and read muxes.
+  val retry_upper_valid = retry_upper.orR
+  val retry_upper_first = L2Directory.hierarchicalFirstOne(retry_upper, n)
+  val retry_wrap_first = L2Directory.hierarchicalFirstOne(retry_wait, n)
+  val retry_scan = Mux(retry_upper_valid, retry_upper_first, retry_wrap_first)
+  val retry_scan_set = Mux(retry_upper_valid,
+    Mux1H(retry_upper_first, io.set), Mux1H(retry_wrap_first, io.set))
+
   val retry_prefer_scan = RegInit(false.B)
   val retry_event = io.release.valid && !retry_prefer_scan
   retry_prefer_scan := retry_event
   when (!retry_event && retry_wait.orR) {
     retry_rotate := Cat((1 until n).reverse.map(i => retry_scan(i - 1, 0).orR) :+ false.B)
   }
-  val retry_query = RegNext(Mux(retry_event, io.release.bits, Mux1H(retry_scan, io.set)))
+  val retry_query = RegNext(Mux(retry_event, io.release.bits, retry_scan_set))
   val retry_query_valid = RegNext(retry_wait.orR, false.B)
 
   // W1: a lock's set is its owner's stable, slice-local array index. One
