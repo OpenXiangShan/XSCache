@@ -140,14 +140,17 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
   }
 
   // -- Direct DS hits -------------------------------------------------
-  // The DS launch is already one-hot. With no backlog a qualified hit
-  // bypasses priority selection. Retain a losing offer until it is booked;
-  // contention must not turn a direct hit into an unhinted ordinary line.
+  // Both DS banks can launch together. Pick one eligible owner per
+  // destination; losing lines remain direct candidates until booked.
   val direct_eligible = VecInit(io.tshr.map(_.direct)).asUInt
-  val direct_launch_oh = VecInit(io.tshr.map(_.launch)).asUInt
+  val ds_launch = VecInit(io.tshr.map(_.launch)).asUInt
   val direct_candidates = direct_eligible & ~reservation_busy & ~beat_upper_owner_oh
   val direct_has_backlog = RegNext(direct_candidates.orR, false.B)
-  val direct_bypass = !direct_has_backlog && (direct_eligible & direct_launch_oh).orR
+  val direct_launch = ds_launch & direct_candidates
+  val direct_launch_oh = if (p(L2ParamsKey).enableDualBank) {
+    L2TSHRAge.oldest(direct_launch, io.allocationOrder)
+  } else direct_launch
+  val direct_bypass = !direct_has_backlog && direct_launch.orR
   val direct_pending_oh = RegInit(0.U(numTSHRs.W))
   val direct_select_oh = L2TSHRAge.oldest(direct_candidates, io.allocationOrder)
   val direct_owner_oh = Mux(direct_pending_oh.orR, direct_pending_oh, direct_launch_oh)
@@ -252,7 +255,9 @@ class L2UpTXDATLocal(numTSHRs: Int, precise: Boolean)(implicit p: Parameters) ex
   val pair_ready = VecInit(io.tshr.map(_.pair)).asUInt
   assert((ordinary_owner_oh & ~pair_ready) === 0.U)
   assert((direct_pending_oh & ~direct_candidates) === 0.U)
+  assert(PopCount(ds_launch) <= (if (p(L2ParamsKey).enableDualBank) 2.U else 1.U))
   assert(PopCount(direct_launch_oh) <= 1.U)
+  assert(direct_launch_oh.orR === direct_launch.orR)
   assert(!(io.schedule.bookDirect && io.schedule.bookOrdinary))
   assert(beat_upper_valid === beat_upper_owner_oh.orR && reservation_due_valid === reservation_s3_oh.orR)
   when (reservation_s3_oh.orR) {

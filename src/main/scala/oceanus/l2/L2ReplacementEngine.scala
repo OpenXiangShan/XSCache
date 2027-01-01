@@ -25,10 +25,14 @@ case class L2DRRIPRSQConfig(
   // It suppresses the release completion pulse, including for accepted hints.
   enableReplUpdateDirectFire: Boolean = false,
   banks: Int = 2,
-  enableSameSetLateForward: Boolean = true
+  enableSameSetLateForward: Boolean = true,
+  // A partition has one physical row store, but retains the full slice set
+  // on the tracker, ordering, Directory, victim and policy interfaces.
+  partition: Option[Int] = None
 ) {
   require(tshrs > 1, "The engine requires at least two trackers")
   require(banks == 1 || banks == 2)
+  require(partition.forall(b => banks == 1 && (b == 0 || b == 1)))
   require(sets >= 4 && isPow2(sets), "Replacement sets must be a power of two at least four")
   require(ways >= 4 && isPow2(ways), "Replacement ways must be a power of two at least four")
   require(physicalAddrWidth > offsetBits + log2Ceil(sets), "Physical address does not contain a tag")
@@ -45,8 +49,7 @@ case class L2DRRIPRSQConfig(
   // Small banks without row bit 3 keep the original high-bit selection.
   def bankIndex(set: UInt): UInt = {
     if (banks == 1) 0.U
-    else if (setBits > 4) set(setBits - 1) ^ set(3)
-    else set(setBits - 1)
+    else L2ArrayBank.index(set, setBits)
   }
 }
 
@@ -147,9 +150,20 @@ class L2DRRIPRSQDebug(val config: L2DRRIPRSQConfig) extends Bundle {
   val code = Output(Vec(config.tshrs, UInt(3.W)))
 }
 
+// Between partitions only registered owner occupancy and the old policy
+// value are shared. Votes terminate at the slice PSEL register.
+class L2ReplacementPartitionIO(n: Int) extends Bundle {
+  val busy = Output(UInt(n.W))
+  val peerBusy = Input(UInt(n.W))
+  val psel = Input(UInt(10.W))
+  val increment = Output(Bool())
+  val decrement = Output(Bool())
+}
+
 class L2DRRIPRSQEngineIO(val config: L2DRRIPRSQConfig) extends Bundle {
   val ready = Output(Bool())
   val directoryInitialized = Input(Bool())
+  val partition = Option.when(config.partition.isDefined)(new L2ReplacementPartitionIO(config.tshrs))
 
   val replRd = Vec(config.tshrs, Flipped(Decoupled(new L2DRRIPRSQReplRdRequest(config))))
   val dirRd = Vec(config.tshrs, Flipped(Decoupled(new L2DRRIPRSQUpdatePayload(config))))
@@ -199,7 +213,7 @@ class ReplacementRows(c: L2DRRIPRSQConfig)(implicit p: Parameters) extends Modul
     val row   = Output(Vec(c.banks, UInt((3 * c.ways).W)))
   })
 
-  private val depth = c.sets / c.banks
+  private val depth = c.sets / (if (c.partition.isDefined) 2 else c.banks)
   private val initialized = Seq.tabulate(c.banks) { b =>
     val index = io.set(b)(log2Ceil(depth) - 1, 0)
 
@@ -223,6 +237,7 @@ class ReplacementRows(c: L2DRRIPRSQConfig)(implicit p: Parameters) extends Modul
     when (io.read(b) || io.write(b)) {
       assert(io.ready)
       assert(c.bankIndex(io.set(b)) === b.U)
+      c.partition.foreach(id => assert(L2ArrayBank.index(io.set(b), c.setBits) === id.U))
     }
 
     repl.io.resetDone && org.io.resetDone
@@ -410,13 +425,20 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   // Direct requests reserve their own free slot immediately. Fair admission chooses
   // one normal hint among eligible targets, alternating classes under contention.
+  // A TSHR can be recycled in the other partition before its previous
+  // policy write drains. A busy tracker blocks that ID in both lanes.
+  io.partition.foreach { bank =>
+    bank.busy := trk_busy
+    assert(!(bank.peerBusy & trk_busy).orR)
+  }
+  val adm_busy = io.partition.map(_.peerBusy | trk_busy).getOrElse(trk_busy)
   val adm_preferRelease    = RegInit(false.B)
   val adm_replRequestMask  = toMask(io.replRd.map(_.valid))
-  val adm_replAllocateMask = adm_replRequestMask & ~trk_busy & Fill(n, io.ready)
+  val adm_replAllocateMask = adm_replRequestMask & ~adm_busy & Fill(n, io.ready)
 
   // Normally only free trackers compete. Direct fire checks availability
   // after arbitration, so a selected hint can fire without allocating.
-  val adm_freeMask           = ~(trk_busy | adm_replRequestMask)
+  val adm_freeMask           = ~(adm_busy | adm_replRequestMask)
   val adm_hintEligibleMask   = if (config.enableReplUpdateDirectFire) Fill(n, true.B) else adm_freeMask
   val adm_hitRequestMask     = toMask(io.dirRd.map(_.valid)) & adm_hintEligibleMask
   val adm_releaseRequestMask = toMask(io.dirRel.map(_.valid)) & adm_hintEligibleMask
@@ -443,7 +465,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
   for (i <- ids) {
     val adm_request = io.replRd(i)
     adm_request.ready := io.ready
-    io.replRdRetry(i) := adm_request.fire && trk_busy(i)
+    io.replRdRetry(i) := adm_request.fire && adm_busy(i)
 
     io.dirRd(i).ready := adm_hitOH(i)
     io.dirRel(i).ready := adm_releaseOH(i)
@@ -562,9 +584,11 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   // If idle, any offered request is admissible. Do not put the normal
   // winner selection on the path to the debug address register.
+  // A recycled ID can still be occupied by a policy write in its peer.
+  // Debug quiescence must use the same registered mask as admission.
   val dbg_requestMask = adm_replRequestMask | toMask(io.dirRd.map(_.valid)) | toMask(io.dirRel.map(_.valid))
-  io.debug.readReady := io.ready && !trk_busy.orR && !dbg_requestMask.orR
-  assert(io.debug.readReady === (io.ready && !trk_busy.orR && !adm_allocateMask.orR))
+  io.debug.readReady := io.ready && !adm_busy.orR && !dbg_requestMask.orR
+  assert(io.debug.readReady === (io.ready && !adm_busy.orR && !adm_allocateMask.orR))
   val dbg_readFire = io.debug.readValid && io.debug.readReady
 
   val mem_readRow = RegNext(memory.io.row)
@@ -745,7 +769,7 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
 
   // Leader sets force insertion at 2 (A) or 3 (B). Followers use the high PSEL bit.
   // Demand hits promote to 0; prefetch hits leave the way's RRPV unchanged.
-  val policy_psel = RegInit(512.U(10.W))
+  val policy_psel = io.partition.map(_.psel).getOrElse(RegInit(512.U(10.W)))
   val upd_releaseInsert = upd_operation.DirRel &&
     (!upd_reused || (upd_operation.localValid && upd_operation.prefetch))
   val upd_usePolicyB = !isLeader(upd_operation.set, false) &&
@@ -884,11 +908,18 @@ class L2ReplacementEngine(val config: L2DRRIPRSQConfig, groupedReset: Boolean = 
       "Directory returned an unowned transaction")
     assert(dir_s4_result.retry || PopCount(dir_s4_result.wayOH) === 1.U)
     assert(!upd_ownerOH.orR || dir_s4_set =/= upd_operation.set)
+  }
 
-    when (!dir_s4_result.retry && dir_s4_result.trainPsel) {
-      when (isLeader(dir_s4_set, false) && !policy_psel.andR) { policy_psel := policy_psel + 1.U }
-        .elsewhen (isLeader(dir_s4_set, true) && policy_psel.orR) { policy_psel := policy_psel - 1.U }
-    }
+  val policy_train = dir_s4_response.fire && !dir_s4_result.retry && dir_s4_result.trainPsel
+  val policy_increment = policy_train && isLeader(dir_s4_set, false)
+  val policy_decrement = policy_train && isLeader(dir_s4_set, true)
+  io.partition match {
+    case Some(bank) =>
+      bank.increment := policy_increment
+      bank.decrement := policy_decrement
+    case None =>
+      when (policy_increment && !policy_psel.andR) { policy_psel := policy_psel + 1.U }
+        .elsewhen (policy_decrement && policy_psel.orR) { policy_psel := policy_psel - 1.U }
   }
 
   // ============================================================================

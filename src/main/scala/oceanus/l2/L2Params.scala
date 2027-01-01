@@ -3,6 +3,7 @@ package oceanus.l2
 import org.chipsalliance.cde.config.Field
 import org.chipsalliance.cde.config.Parameters
 import oceanus.chi.HasCHIParameters
+import chisel3._
 import chisel3.util.{log2Ceil, log2Up}
 import utility.Code
 
@@ -115,6 +116,10 @@ case class L2Params(
     // Probe the Directory for an incoming REQ that becomes the next SKID head.
     enableSpeculativeDirRead: Boolean = true,
     grhsimAssertionMessageFallback: Boolean = true,
+    // Split by set, never by owner ID. The single-bank option keeps the original slice.
+    enableDualBank: Boolean = true,
+    // Optional comparison point: serialize only the two victim issue ports.
+    serializeVictimIssue: Boolean = false,
 ) {
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
       "Speculative Directory reads require a REQ SKID and early Directory admission")
@@ -129,6 +134,13 @@ case class L2Params(
       require(Seq("direct", "skid_half", "skid").contains(mode),
         s"Downstream TX output mode must be direct, skid_half, or skid: $mode"))
     require(replacement == "drrip", s"Oceanus L2 supports only drrip, got $replacement")
+}
+
+// All three arrays retain the low row bits. XOR the highest set bit with
+// row bit 3 so a short sequential stream can use both ports in each slice.
+object L2ArrayBank {
+  def index(set: UInt, bits: Int): Bool =
+    if (bits > 4) set(bits - 1) ^ set(3) else set(bits - 1)
 }
 
 case object L2ParamsKey extends Field[L2Params](L2Params())
@@ -147,6 +159,11 @@ trait HasL2Params extends HasCHIParameters {
     def wayBits = log2Ceil(paramL2.ways)
     def tagWidth = paramL2.physicalAddrWidth - offsetBits - setBits
     def blocks = paramL2.sets * paramL2.ways
+    def arrayBanks = if (paramL2.enableDualBank) 2 else 1
+    def arrayRowBits = setBits - log2Ceil(arrayBanks)
+    def arrayRow(set: UInt): UInt = set(arrayRowBits - 1, 0)
+    def arrayBank(set: UInt): UInt =
+      if (paramL2.enableDualBank) L2ArrayBank.index(set, setBits) else 0.U
     def blockBits = paramCHI.dataWidth * 2
     def beatBytes = paramCHI.dataWidth / 8
     def dataBankSplit = paramL2.dataSRAMSplit

@@ -311,6 +311,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
       val paddr = UInt(paramL2.physicalAddrWidth.W)
       val ownerOH = UInt(nMSHR.W)
     })))
+    // The previous SKID probe can reside in either bank. Only registered
+    // state crosses this boundary, never the other bank's current bind.
+    val probeIssued = Output(Bool())
+    val readOwnerNext = Output(UInt(nMSHR.W))
+    val headProbed = Input(Bool())
+    val victimPermit = Input(Bool())
     val retryLocked = Output(UInt(nMSHR.W))
     val retryRelease = Valid(UInt(setBits.W))
     val replRead = Flipped(Decoupled(new L2DRRIPRSQReplDirectoryRead(config)))
@@ -353,7 +359,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     if (paramL2.bypassResetGen) input.asBool else input.asAsyncReset
   }
 
-  val sets = paramL2.sets
+  val sets = paramL2.sets / arrayBanks
   val ways = paramL2.ways
   val tagArray = Module(new SplittedSRAM(
     gen = UInt(tagWidth.W), set = sets, way = ways, waySplit = 2,
@@ -399,7 +405,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   }
 
   val initActive = RegInit(true.B)
-  val initSet = RegInit(0.U(setBits.W))
+  val initSet = RegInit(0.U(arrayRowBits.W))
   val initMeta = Wire(new L2Directory.Meta)
   initMeta.state := L2Directory.MetaState.I
   initMeta.dirty := false.B
@@ -445,7 +451,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // head stays in its queue; ready depends only on registered state.
   val dir_repl_bypasses = RegInit(0.U(3.W))
   val dir_normal_turn = dir_repl_bypasses.andR
-  req.ready := io.initialized && !dir_normal_turn
+  req.ready := io.initialized && !dir_normal_turn && io.victimPermit
   when (grantReplRd && (anyDirRd || anyDirWb)) {
     dir_repl_bypasses := dir_repl_bypasses + 1.U
   }.otherwise {
@@ -471,12 +477,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // borrows S1. Without that probe, keep S1 for the head's own early read.
   // Use the same choice for both grant and address, even on a merge.
   val s2_probe = if (paramL2.enableSpeculativeDirRead) RegInit(false.B) else false.B
-  def probeAddress(empty: Bool): Bool = empty || s2_probe
+  def probeAddress(empty: Bool): Bool = empty || io.headProbed
   val grantProbe = io.speculativeDirRead.map { probe =>
     val early = io.earlyDirRead.get
     assert(!probe.empty || !early.valid)
     probe.valid && idleSlot && probeAddress(probe.empty)
   }.getOrElse(false.B)
+  io.probeIssued := grantProbe
   if (paramL2.enableSpeculativeDirRead) s2_probe := grantProbe
 
   // Binding consumes the previous command, never the current S1 slot.
@@ -537,8 +544,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     assert(req.bits.set === req.bits.paddr(offsetBits + setBits - 1, offsetBits))
     assert(req.bits.candidate < ways.U)
   }
-  val tagReadData_s2 = tagArray.io.r(s2_valid, s2_set).resp.data
-  val metaReadData_s2 = metaArray.io.r(s2_valid, s2_set).resp.data
+  val tagReadData_s2 = tagArray.io.r(s2_valid, arrayRow(s2_set)).resp.data
+  val metaReadData_s2 = metaArray.io.r(s2_valid, arrayRow(s2_set)).resp.data
   val dirReadData_s2 = Wire(Vec(ways, new L2Directory.DirEntry))
   for (w <- 0 until ways) {
     dirReadData_s2(w).tag := tagReadData_s2(w)
@@ -586,10 +593,12 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val s4_isDirRd = s4_valid && !s4_isRepl
   // Allocation coincides with S2 for a probe. Reuse the same registered
   // one-hot owner and encoder one stage later; replacement always uses s3_tshr.
-  val s4_tshr = payloadNext(io.speculativeDirRead.map { _ =>
+  val s3_owner = io.speculativeDirRead.map { _ =>
     val s3_bound = RegNext(bindProbe, false.B)
     Mux(s3_bound, earlyOwner.get, s3_tshr)
-  }.getOrElse(s3_tshr))
+  }.getOrElse(s3_tshr)
+  val s4_tshr = payloadNext(s3_owner)
+  io.readOwnerNext := Mux(s3_valid && !s3_isRepl, UIntToOH(s3_owner, nMSHR), 0.U)
   val s4_set = payloadNext(s3_set)
   val s4_tag = payloadNext(s3_tag)
 
@@ -651,13 +660,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   tagArray.io.w(
     valid   = tagWriteValidLaunch_s1,
     data    = tagWriteDataLaunch_s1,
-    setIdx  = dirWriteSetLaunch_s1,
+    setIdx  = arrayRow(dirWriteSetLaunch_s1),
     waymask = dirWriteWayMaskLaunch_s1
   )
   metaArray.io.w(
     valid   = metaWriteValidLaunch_s1,
     data    = metaWriteDataLaunch_s1,
-    setIdx  = dirWriteSetLaunch_s1,
+    setIdx  = arrayRow(dirWriteSetLaunch_s1),
     waymask = dirWriteWayMaskLaunch_s1,
     bitmask = dirWriteMetaMaskLaunch_s1
   )
