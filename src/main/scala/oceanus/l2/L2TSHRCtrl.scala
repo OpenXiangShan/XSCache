@@ -397,47 +397,70 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
 
   directory.io.tshrIdle := tshrs.map(!_.io.valid)
 
-  // Every fresh REQ needs a Directory lookup. Probe only the address;
-  // allocation decides ownership and the REQ vPipe checks permissions.
-  // A full SKID cannot enqueue. With one entry, a simultaneous dequeue
-  // makes the arriving request the next head. Never probe a waiting tail.
-  // Directory availability never feeds back into the enqueue handshake.
+  // -- Directory admission ------------------------------------------------
+  // REQ and SNP share a fixed-priority allocation cluster. Its head address
+  // is known before the PA match or owner encoding. Keep the allocator PA
+  // physical; only the arrays use the exchanged set bit.
+  val dir_snp_head = paramL2.earlySnpDirRead.B && dnRxSnpEntry.valid
+  val dir_snp_addr = dnRxSnpEntry.bits.Addr.get << 3
+  val dir_req_addr = upRxReqEntry.bits.Addr
+
   directory.io.speculativeDirRead.foreach { probe =>
     val req = io.upstream.UpRXREQ
-    val addr = req.bits.Addr
-    probe.empty := !upRxReqEntry.valid
-    // Exchange uses the same local set bit as the next cycle's early read.
-    // The SKID and allocator keep the physical address.
-    probe.paddr := (if (affinity) indexed(addr, localBit(addr)) else addr)
-    probe.valid := (!upRxReqEntry.valid || upRxReqEntry.fire) && req.fire
+    val snp = io.DnRXSNP
+    val reqEmpty = !upRxReqEntry.valid
+    val reqProbe = req.fire && (reqEmpty || upRxReqEntry.fire)
+    val snpProbe = paramL2.speculativeSnpDirRead.B && snp.fire && !dnRxSnpEntry.valid && !req.fire
 
+    // A REQ enqueue into an empty SKID keeps its existing S1 opportunity,
+    // even with a SNP at allocation. Probe SNP only into an empty SNP SKID.
+    // The address mux never waits for the allocator to accept a REQ head.
+    def probeAddr(addr: UInt): UInt = if (affinity) indexed(addr, localBit(addr)) else addr
+    probe.prefer := reqEmpty && (!dir_snp_head || req.fire)
+    probe.valid := reqProbe || snpProbe
+    probe.snp := snpProbe
+    probe.paddr := Mux(snpProbe, probeAddr(snp.bits.Addr.get << 3), probeAddr(req.bits.Addr))
+
+    // Each source has a non-flowing queue. Its next head proves line
+    // identity without putting a second PA comparison on the bind path.
     withReset(controlReset) {
       val previous = RegNext(req.bits)
-      when (RegNext(probe.valid, false.B)) {
+      when (RegNext(reqProbe, false.B)) {
         assert(upRxReqEntry.valid && upRxReqEntry.bits.asUInt === previous.asUInt,
-          "Speculative Directory request did not become the next SKID head")
+          "Speculative REQ did not become the next SKID head")
+      }
+      if (paramL2.speculativeSnpDirRead) {
+        val previousSnp = RegNext(snp.bits)
+        when (RegNext(snpProbe, false.B)) {
+          assert(dnRxSnpEntry.valid && dnRxSnpEntry.bits.asUInt === previousSnp.asUInt,
+            "Speculative SNP did not become the next SKID head")
+        }
       }
     }
   }
 
-  // Only a fresh REQ owns an early read. A same-cycle merge also asserts
-  // alloc.REQ, but shares its slot with another allocation. Leave merged
-  // requests and active-slot reuse to the normal Directory proxy.
+  // Only the fresh, unmerged cluster winner may claim a row. Reuse and
+  // co-allocation with EVT/EVB stay on the normal Directory proxy path.
   directory.io.earlyDirRead.foreach { early =>
     val ownerOH = VecInit(tshrAlloc.io.toTSHR.map { slot =>
       val a = slot.alloc
-      a.REQ && !a.EVT && !a.EVB && !a.SNP
+      (a.REQ || (paramL2.earlySnpDirRead.B && a.SNP)) && !a.EVT && !a.EVB
     }).asUInt
+    val reqAddr = if (affinity) indexed(dir_req_addr, setBitsBySource.get.head) else dir_req_addr
+    val snpAddr = if (affinity) indexed(dir_snp_addr, setBitsBySource.get(2)) else dir_snp_addr
     early.valid := ownerOH.orR
-    early.bits.paddr := (if (affinity) indexed(upRxReqEntry.bits.Addr, setBitsBySource.get.head)
-                         else upRxReqEntry.bits.Addr)
+    early.bits.snp := dir_snp_head
+    early.bits.paddr := Mux(dir_snp_head, snpAddr, reqAddr)
     early.bits.ownerOH := ownerOH
     for ((t, i) <- tshrs.zipWithIndex) {
+      val slot = tshrAlloc.io.toTSHR(i)
       t.io.earlyDirReadAccepted.get := early.ready && ownerOH(i)
       when (early.ready && ownerOH(i)) {
-        assert(upRxReqEntry.fire && !t.io.valid)
-        assert(tshrAlloc.io.toTSHR(i).paddr === upRxReqEntry.bits.Addr)
-        if (affinity) assert(early.bits.paddr(6) === tshrs(i).io.allocationSetBit.get)
+        assert(!t.io.valid && !slot.reuse.asUInt.orR && PopCount(slot.alloc.asUInt) === 1.U)
+        assert(slot.alloc.SNP === dir_snp_head)
+        assert(Mux(dir_snp_head, dnRxSnpEntry.fire, upRxReqEntry.fire))
+        assert(slot.paddr === Mux(dir_snp_head, dir_snp_addr, dir_req_addr))
+        if (affinity) assert(early.bits.paddr(6) === t.io.allocationSetBit.get)
       }
     }
   }
