@@ -302,12 +302,17 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     val initialized = Output(Bool())
     val earlyDSRead = Option.when(paramL2.enableEarlyDSRead)(Valid(new L2DataStorage.EarlyRead))
     val earlyDSReadUnique = Option.when(paramL2.enableEarlyDSRead)(Output(Bool()))
+
+    // A Directory probe is a speculative local tag/meta read, not a snoop
+    // sent to L1. It starts on REQ or SNP SKID enqueue, before a TSHR owns it.
     val speculativeDirRead = Option.when(paramL2.enableSpeculativeDirRead)(Input(new Bundle {
       val prefer = Bool()
       val snp = Bool()
       val valid = Bool()
       val paddr = UInt(paramL2.physicalAddrWidth.W)
     }))
+    // At allocation, a fresh, unmerged TSHR can claim the previous probe
+    // in S2 or issue its own read in S1. Otherwise the normal proxy handles it.
     val earlyDirRead = Option.when(paramL2.enableEarlyDirRead)(Flipped(Decoupled(new Bundle {
       val snp = Bool()
       val paddr = UInt(paramL2.physicalAddrWidth.W)
@@ -469,8 +474,10 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
 
   val idleSlot = normalSlot && !anyDirWb && !anyDirRd
 
-  // S2 belongs only to the probed SKID. A different source winning the
-  // allocator may issue its own S1 command, never claim the previous row.
+  // S1: grantProbe borrows an idle command slot for the next SKID head.
+  // S2: s2_probe marks that read as unowned; s2_probe_snp identifies the
+  // source (REQ = 0, SNP = 1). L2TSHRCtrl guarantees next-head identity,
+  // so probeMatches only checks the source. It does not indicate a tag hit.
   val s2_probe = if (paramL2.enableSpeculativeDirRead) RegInit(false.B) else false.B
   val s2_probe_snp = if (paramL2.speculativeSnpDirRead) payloadNext(io.speculativeDirRead.get.snp) else false.B
   val probeMatches = io.earlyDirRead.map { early =>
@@ -483,7 +490,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val grantProbe = io.speculativeDirRead.map(_.valid && idleSlot && selectProbe).getOrElse(false.B)
   if (paramL2.enableSpeculativeDirRead) s2_probe := grantProbe
 
-  // Binding consumes the previous command, never the current S1 slot.
+  // Binding uses the previous command, leaving S1 free for another probe.
+  // A different source can issue in S1 but cannot claim the S2 read.
   // Keep write arbitration off both the physical read enable and address.
   val issueEarlyDirRd = io.earlyDirRead.map(_.valid && idleSlot && !selectProbe).getOrElse(false.B)
 
@@ -566,6 +574,9 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
     }
   }
   val grantEarlyDirRd = io.earlyDirRead.map(_.fire).getOrElse(false.B)
+  // Only bindProbe assigns the current allocation's ownerOH to the S2 read.
+  // For example, if SNP wins allocation after a REQ probe, an early SNP
+  // grant must not make the speculative REQ row valid in S3.
   val bindProbe = probeMatches && grantEarlyDirRd
   val anyGrant = grantReplRd || grantDirWb || grantDirRd || grantEarlyDirRd
 
