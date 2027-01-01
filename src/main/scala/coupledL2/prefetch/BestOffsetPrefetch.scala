@@ -625,6 +625,8 @@ class BopReqBundle(implicit p: Parameters) extends BOPBundle {
   val needT = Bool()
   val source = UInt(sourceIdBits.W)
   val issueOffset = SInt(offsetWidth.W)
+  val owner = Option.when(bopParams.pcFilter)(BopPcKey.owner())
+  val deferred = Option.when(bopParams.pcFilter)(Bool())
 
   def matches(other: BopReqBundle): Bool =
     vaddrNoOffset === other.vaddrNoOffset && needT === other.needT && source === other.source
@@ -639,6 +641,7 @@ class BopReqBundle(implicit p: Parameters) extends BOPBundle {
     req.source := source
     req.pfSource := DontCare // Assigned once at the buffer output.
     req.cdpPfDepth.foreach(_ := 0.U)
+    req.bopOwner.foreach(_ := owner.get)
     req
   }
 }
@@ -663,8 +666,19 @@ class PrefetchReqBuffer(implicit p: Parameters) extends BOPModule {
   val s1_req = VecInit(s0_req.indices.map(i => RegEnable(s0_req(i), s0_valid(i))))
 
   val s0_prevMatch = VecInit(s0_req.map { req =>
-    s1_req.indices.map(i => s1_valid(i) && s1_req(i).vaddrNoOffset === req.vaddrNoOffset).reduce(_ || _)
+    s1_req.indices.map { i =>
+      val prev = s1_req(i)
+      s1_valid(i) && prev.vaddrNoOffset === req.vaddrNoOffset &&
+        (!prev.deferred.getOrElse(false.B) || prev.matches(req))
+    }.reduce(_ || _)
   }).asUInt
+
+  // Coalescing a permitted request into a cross-page probe must keep
+  // the request alive even when the translated set is not sampled.
+  def permittedDuplicate(req: BopReqBundle): Bool = s0_req.indices.map { i =>
+    s0_valid(i) && !s0_req(i).deferred.get && s0_req(i).matches(req)
+  }.reduce(_ || _)
+  val promote = s1_req.map(req => req.deferred.map(_ => permittedDuplicate(req)).getOrElse(false.B))
   val s0_bufferMatch = VecInit(s0_req.map { req =>
     entries.indices.map(i => valids(i) && entries(i).matches(req)).reduce(_ || _)
   }).asUInt
@@ -716,12 +730,20 @@ class PrefetchReqBuffer(implicit p: Parameters) extends BOPModule {
   )
   val missFirstReplay = Wire(Vec(inflightEntries, Bool()))
   val missDrop = Wire(Vec(inflightEntries, Bool()))
+  val filtered = WireInit(VecInit(Seq.fill(inflightEntries)(false.B)))
+  val s3_sampled = BopSample.selectedLine(s3_resp.paddr.head >> offsetBits, setBits, bankBits)
   for ((entry, i) <- entries.zipWithIndex) {
     val entryMiss = s3_tlbOH(i) && s3_tlbMiss
     missFirstReplay(i) := entryMiss && !replayEn(i)
     missDrop(i) := entryMiss && replayEn(i)
 
+    entry.deferred.foreach { deferred =>
+      val promoteEntry = permittedDuplicate(entry)
+      when(promoteEntry) { deferred := false.B }
+      filtered(i) := s3_tlbOH(i) && s3_tlbHit && !s3_reject && deferred && !promoteEntry && !s3_sampled
+    }
     when(s3_tlbOH(i) && s3_tlbHit && !s3_reject) {
+      entry.owner.foreach(owner => owner.valid := owner.valid && s3_sampled)
       entry.paddrNoOffset.valid := true.B
       entry.paddrNoOffset.bits := s3_resp.paddr.head >> offsetBits
       replayEn(i) := false.B
@@ -738,9 +760,12 @@ class PrefetchReqBuffer(implicit p: Parameters) extends BOPModule {
     when(s1_reserved(i)) {
       valids(i) := true.B
       entry := Mux(s1_primaryOH(i), s1_req(0), s1_req(1))
+      entry.deferred.foreach { deferred =>
+        when(Mux(s1_primaryOH(i), promote(0), promote(1))) { deferred := false.B }
+      }
       replayEn(i) := false.B
       replayCnt(i) := 0.U
-    }.elsewhen(missDrop(i) || (s3_tlbOH(i) && s3_reject) || issued(i)) {
+    }.elsewhen(missDrop(i) || (s3_tlbOH(i) && s3_reject) || filtered(i) || issued(i)) {
       valids(i) := false.B
     }
   }
@@ -765,6 +790,9 @@ class PrefetchReqBuffer(implicit p: Parameters) extends BOPModule {
   XSPerfAccumulate("buffer_tlb_retries", missFirstReplay.asUInt.orR)
   XSPerfAccumulate("buffer_drop_second_miss", missDrop.asUInt.orR)
   XSPerfAccumulate("buffer_drop_translation", s3_tlbOH.orR && s3_reject)
+  if (bopParams.pcFilter) {
+    XSPerfAccumulate("pc_blocked_after_tlb", filtered.asUInt.orR)
+  }
   XSPerfAccumulate("tlb_requests", io.tlbReq.req.valid)
   XSPerfAccumulate("tlb_misses", io.tlbReq.resp.valid && io.tlbReq.resp.bits.miss)
   XSPerfAccumulate("tlb_rejected_responses", s3_reject)
@@ -835,7 +863,7 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
     val pfCtrlOfDelayLatency = Input(UInt(10.W))
     val fdbkDegree = Input(UInt(degreeBits.W))
     val train = Flipped(DecoupledIO(new PrefetchTrain))
-    val lookups = Option.when(bopParams.pcFilter)(Input(Vec(1 << bankBits, new BopLookup)))
+    val sampleEvents = Option.when(bopParams.pcFilter)(Input(Vec(1 << bankBits, new BopSampleEvents)))
     val tlbReq = new L2ToL1TlbIO(nRespDups = 1)
     val req = DecoupledIO(new PrefetchReq)
     val resp = Flipped(DecoupledIO(new PrefetchResp))
@@ -885,6 +913,8 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
     req.needT := io.train.bits.needT
     req.source := io.train.bits.source
     req.issueOffset := offset
+    req.owner.foreach(_ := 0.U.asTypeOf(BopPcKey.owner()))
+    req.deferred.foreach(_ := false.B)
     req
   })
 
@@ -893,15 +923,20 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val s0_issue = s0_fire && enabled && feedbackAllowsIssue
   val candidates = VecInit(s0_issue, s0_issue && hasSecondary)
   val blocked = WireDefault(0.U(2.W))
-  io.lookups.foreach { lookups =>
+  io.sampleEvents.foreach { events =>
     val filter = Module(new BopPcFilter)
     filter.io.enable := Constantin.createRecord(s"bop_pc_filter_enable${cacheParams.hartId}", initValue = true)
     filter.io.creditL1 := Constantin.createRecord(s"bop_pc_credit_l1pf${cacheParams.hartId}", initValue = true)
-    filter.io.lookups := lookups
+    filter.io.events := events
     filter.io.pc := io.train.bits.pc.get
     filter.io.origin := io.train.bits.bopOrigin.get
     filter.io.candidates := candidates.asUInt
-    filter.io.targets := VecInit(s0_requests.map(_.vaddrNoOffset))
+    for ((request, i) <- s0_requests.zipWithIndex) {
+      filter.io.targets(i).valid := request.paddrNoOffset.valid
+      filter.io.targets(i).bits := request.paddrNoOffset.bits(setBits + bankBits - 1, 0)
+      request.owner.get := filter.io.owners(i)
+      request.deferred.get := filter.io.deferred(i)
+    }
     filter.io.offsets := VecInit(s0_requests.map(_.issueOffset))
     blocked := filter.io.blocked
   }

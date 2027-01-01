@@ -25,6 +25,7 @@ import freechips.rocketchip.tilelink.TLMessages._
 import freechips.rocketchip.tilelink.TLPermissions._
 import org.chipsalliance.cde.config.Parameters
 import xscache.coupledL2._
+import xscache.coupledL2.prefetch.{BopLineEvent, BopPcKey}
 import xscache.coupledL2.prefetch.{PrefetchTrain, PfSource, CDPDetectTask, CDPParameters, ReplaceBundle}
 import xscache.coupledL2.MetaData._
 import xscache.chi.{CHIREQ, HasCHIOpcodes}
@@ -113,6 +114,7 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
 
     /* send prefetchTrain to Prefetch to trigger a prefetch req */
     val prefetchTrain = prefetchOpt.map(_ => DecoupledIO(new PrefetchTrain))
+    val bopLine = Option.when(hasBopPcFilter)(Output(new BopLineEvent))
     val replaceRecord = prefetchOpt.map(_ => Output(ValidIO(new ReplaceBundle)))
 
     /* top-down monitor */
@@ -618,6 +620,29 @@ class MainPipe(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcode
   io.tagWReq.bits.set := req_s3.set
   io.tagWReq.bits.wayOH := Mux(mshr_refill_s3 && req_s3.replTask, io.dirReplWayOH_s3, reqWayOH_s3)
   io.tagWReq.bits.wtag := req_s3.tag
+
+  io.bopLine.foreach { line =>
+    // Follow the actual directory write port, including non-BOP replacements.
+    // A retry leaves the slot intact. Invalidations discard unresolved samples.
+    val write = io.tagWReq.valid
+    val invalidate = io.metaWReq.valid && io.metaWReq.bits.wmeta.state === INVALID
+    val victim = io.replResp.bits.meta
+    val hit = task_s3.valid && sinkA_req_s3 && dirResult_s3.hit && !tagError_s3 && !dataError_s3 &&
+      metaOnHit_s3.prefetch.get && metaOnHit_s3.prefetchSrc.get === PfSource.BOP.id.U
+    val owner = BopPcKey.readOwner(req_s3)
+    line.set := req_s3.set
+    line.way := Mux(write, OHToUInt(io.tagWReq.bits.wayOH), Mux(invalidate, OHToUInt(metaW_wayOH), dirResult_s3.way))
+    line.load := hit && req_s3.reqSource === MemReqSource.CPULoadData.id.U
+    line.store := hit && req_s3.reqSource === MemReqSource.CPUStoreData.id.U
+    line.l1pf := hit && req_s3.reqSource === MemReqSource.L1DataPrefetch.id.U
+    line.clear := resetFinish && (write || invalidate)
+    line.unused := write && need_repl && victim.prefetch.get && !victim.accessed &&
+      victim.prefetchSrc.get === PfSource.BOP.id.U && !victim.tagErr && !victim.dataErr
+    // An accepted merge already settled this owner at MSHR input.
+    line.install.valid := write && owner.valid && !req_s3.mergeA && !req_s3.denied && !req_s3.corrupt &&
+      metaW_s3_mshr.prefetch.get && metaW_s3_mshr.prefetchSrc.get === PfSource.BOP.id.U
+    line.install.bits := owner.bits
+  }
 
   sink_resp_s3_b_metaWen := metaW_valid_s3_b
   sink_resp_s3_b_meta := metaW_s3_b

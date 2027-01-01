@@ -1034,6 +1034,7 @@ class PrefetchFilterEntry(implicit p: Parameters) extends CDPBundle {
     req := DontCare
     req.tag := parseFullAddress(fullAddr)._1
     req.set := parseFullAddress(fullAddr)._2
+    req.bopOwner.foreach(_ := 0.U.asTypeOf(BopPcKey.owner()))
     req.pfSource := MemReqSource.Prefetch2L2CDP.id.U
     req.cdpPfDepth.foreach(_ := pfDepth)
 

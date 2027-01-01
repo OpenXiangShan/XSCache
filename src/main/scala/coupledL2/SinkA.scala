@@ -128,7 +128,10 @@ class SinkA(implicit p: Parameters) extends L2Module {
     task.replTask := false.B
     task.vaddr.foreach(_ := req.vaddr.getOrElse(0.U))
     task.bopOrigin.foreach(_ := BopOrigin.unknown)
-    task.pc.foreach(_ := 0.U)  
+    task.pc.foreach(_ := 0.U)
+    req.bopOwner.foreach { owner =>
+      task.pc.get := Cat(owner.valid && req.isBOP, owner.bits)
+    }
     task.isKeyword.foreach(_ := false.B)
     task.mergeA := false.B
     task.aMergeTask := 0.U.asTypeOf(new MergeTaskBundle)

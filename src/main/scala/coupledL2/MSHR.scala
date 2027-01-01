@@ -807,6 +807,9 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
     mp_grant.wayMask := 0.U(cacheParams.ways.W)
     mp_grant.mshrRetry := !state.s_retry
     mp_grant.reqSource := req.reqSource
+    if (hasBopPcFilter) {
+      mp_grant.pc.get := Mux(req.reqSource === MemReqSource.Prefetch2L2BOP.id.U, req.pc.get, 0.U)
+    }
 
     // Add merge grant task for Acquire and late Prefetch
     mp_grant.mergeA := mergeA
@@ -1339,6 +1342,7 @@ class MSHR(implicit p: Parameters) extends CoupledL2Module with HasCHIOpcodes {
   io.msInfo.bits.way := dirResult.way
   io.msInfo.bits.reqTag := req.tag
   io.msInfo.bits.reqSource := req.reqSource
+  io.msInfo.bits.bopOwner.foreach(_ := prefetch.BopPcKey.readOwner(req))
   io.msInfo.bits.reqTimer := timer
   io.msInfo.bits.aliasTask.foreach(_ := req.aliasTask.getOrElse(false.B))
   io.msInfo.bits.needRelease := !state.w_releaseack

@@ -119,6 +119,7 @@ class PrefetchReq(implicit p: Parameters) extends PrefetchBundle {
   val needT = Bool()
   val source = UInt(sourceIdBits.W)
   val pfSource = UInt(MemReqSource.reqSourceBits.W)
+  val bopOwner = Option.when(hasBopPcFilter)(BopPcKey.owner())
 
   // CDP
   val cdpPfDepth = if (hasCDP) Some(UInt(cdpPfDepthBits.get.W)) else None
@@ -190,7 +191,7 @@ class PrefetchTrain(implicit p: Parameters) extends PrefetchBundle {
 }
 
 class PrefetchIO(implicit p: Parameters) extends PrefetchBundle {
-  val bopLookup = Option.when(hasBopPcFilter)(Input(new BopLookup))
+  val bopSample = Option.when(hasBopPcFilter)(Input(new BopSampleEvents))
   val train = Flipped(DecoupledIO(new PrefetchTrain))
   val tlb_req = new L2ToL1TlbIO(nRespDups= 1)
   val req = DecoupledIO(new PrefetchReq)
@@ -216,7 +217,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
   override val banks = 1 << bankBits
 
   val io = IO(new PrefetchTopIO)
-  val bopLookups = Option.when(hasBopPcFilter)(IO(Input(Vec(banks, new BopLookup))))
+  val bopSamples = Option.when(hasBopPcFilter)(IO(Input(Vec(banks, new BopSampleEvents))))
   val tpio = IO(new Bundle() {
     val tpmeta_port = if (hasTPPrefetcher) Some(new tpmetaPortIO(hartIdLen, fullAddressBits, offsetBits)) else None
   })
@@ -316,7 +317,7 @@ class Prefetcher(implicit p: Parameters) extends PrefetchModule {
     bop.get.io.enable := bop_en
     bop.get.io.fdbkDegree := bopDegree
     bop.get.io.pfCtrlOfDelayLatency := delay_latency
-    bop.get.io.lookups.foreach(_ := bopLookups.get)
+    bop.get.io.sampleEvents.foreach(_ := bopSamples.get)
     bop.get.io.train <> bop_train_buf.io.deq
     bop.get.io.resp <> resp
     bop.get.io.resp.valid := resp.valid && resp.bits.isBOP

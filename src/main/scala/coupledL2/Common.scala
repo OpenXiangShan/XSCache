@@ -244,6 +244,7 @@ class MSHRInfo(implicit p: Parameters) extends L2Bundle with HasTLChannelBits {
   val reqTag = UInt(tagBits.W)
   val reqSource = UInt(MemReqSource.reqSourceBits.W)
   val reqTimer = UInt(timestampBits.W)
+  val bopOwner = Option.when(hasBopPcFilter)(prefetch.BopPcKey.owner())
   val willFree = Bool()
   val aliasTask = aliasBitsOpt.map(_ => Bool())
 

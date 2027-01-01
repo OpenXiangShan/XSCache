@@ -4,18 +4,8 @@ package xscache.coupledL2.prefetch
 import chisel3._
 import chisel3.util._
 import org.chipsalliance.cde.config.Parameters
-import utility.{ParallelPriorityEncoder, ParallelPriorityMux, XORFold, XSPerfAccumulate}
-import xscache.coupledL2.BopOrigin
-import xscache.coupledL2.utils.PseudoLRU
-
-class BopLookup(
-  implicit p: Parameters)
-    extends PrefetchBundle {
-  val line = UInt(vaddrBitsOpt.get.W)
-  val load = Bool()
-  val store = Bool()
-  val l1pf = Bool()
-}
+import utility.{MemReqSource, XORFold, XSPerfAccumulate}
+import xscache.coupledL2.{BopOrigin, TaskBundle}
 
 object BopPcKey {
   val width = 16
@@ -43,7 +33,58 @@ object BopPcKey {
     trigger ^ fold(d ^ (d >> 4) ^ (d << 7) ^ (d << 13))
   }
 
-  def target(line: UInt): UInt = mix(line)(20, 0)
+  def owner() = Valid(UInt(width.W))
+
+  // Only L2 BOP Hints use the otherwise idle task PC field for {valid, owner}.
+  // An actual PC on another request must never be interpreted as a sample.
+  def readOwner(task: TaskBundle) = {
+    val packed = task.pc.get
+    require(packed.getWidth > width)
+    val result = Wire(owner())
+    result.valid := task.reqSource === MemReqSource.Prefetch2L2BOP.id.U && packed(width)
+    result.bits := packed(width - 1, 0)
+    result
+  }
+
+  def index(h: UInt): UInt = h(7, 0) ^ (h(11, 8) << 2)
+}
+
+object BopSample {
+  // One local set in each of eight regions per slice. The upper three
+  // set bits identify the region, the lower bits are fixed by this hash.
+  def selected(set: UInt, bank: Int): Bool = {
+    val bits = set.getWidth - 3
+    if (bits <= 0) true.B
+    else {
+      val folded = set ^ (set.pad(7) >> 6)
+      folded(bits - 1, 0) === ((bank * 91) & ((1 << bits) - 1)).U
+    }
+  }
+
+  def selectedLine(line: UInt, setBits: Int, bankBits: Int): Bool = {
+    val set = line(bankBits + setBits - 1, bankBits)
+    if (bankBits == 0) selected(set, 0)
+    else VecInit((0 until (1 << bankBits)).map(i => selected(set, i)))(line(bankBits - 1, 0))
+  }
+}
+
+// The directory can retire an old sample and install its successor on
+// the same tag write. A merge in RequestBuffer is independent of this port.
+class BopLineEvent(implicit p: Parameters) extends PrefetchBundle {
+  val set = UInt(setBits.W)
+  val way = UInt(wayBits.W)
+  val clear = Bool()
+  val unused = Bool()
+  val install = BopPcKey.owner()
+  val load = Bool()
+  val store = Bool()
+  val l1pf = Bool()
+}
+
+class BopSampleEvents(implicit p: Parameters) extends PrefetchBundle {
+  val line = new BopLineEvent
+  val merge = BopPcKey.owner()
+  val mergeL1 = Bool()
 }
 
 private[prefetch] class BopPcFeedback extends Bundle {
@@ -52,44 +93,11 @@ private[prefetch] class BopPcFeedback extends Bundle {
 }
 
 private[prefetch] class BopQualityEntry extends Bundle {
-  val valid = Bool()
-  val tag = UInt(10.W)
-  val useful = UInt(6.W)
-  val unused = UInt(6.W)
-  val resolved = UInt(5.W)
-  val state = UInt(2.W)
+  val tag = UInt(8.W)
+  val score = UInt(6.W)
 
-  def blocked: Bool = state === 2.U
-
-  // State 0 collects the first eight outcomes. Open (1) and blocked (2)
-  // use opposite sides of the K10 hysteresis band.
-  private def decide(previous: UInt, good: UInt, bad: UInt): UInt = {
-    val limit = (good << 3) +& (good << 1)
-    MuxCase(
-      1.U(2.W),
-      Seq(
-        (previous === 0.U && (good +& bad) < 8.U) -> 0.U,
-        (previous === 2.U) -> Mux((bad +& 4.U) <= limit, 1.U, 2.U),
-        (bad >= limit + 4.U) -> 2.U
-      )
-    )
-  }
-
-  def update(feedback: BopPcFeedback): BopQualityEntry = {
-    val next = Wire(new BopQualityEntry)
-    // At most 31 carried outcomes plus 32 new ones fit in six bits.
-    val good = useful + feedback.useful
-    val bad = unused + (!feedback.useful)
-    val decay = resolved.andR
-    val decision = decide(state, good, bad)
-    next.valid := true.B
-    next.tag := feedback.owner(15, 6)
-    next.useful := Mux(decay, good >> 1, good)
-    next.unused := Mux(decay, bad >> 1, bad)
-    next.resolved := resolved + 1.U
-    next.state := Mux(decay, decide(decision, good >> 1, bad >> 1), decision)
-    next
-  }
+  def valid: Bool = score.orR
+  def blocked: Bool = score(5)
 }
 
 private[prefetch] class BopQualityTable extends Module {
@@ -101,185 +109,152 @@ private[prefetch] class BopQualityTable extends Module {
     val conflict = Output(Bool())
   })
 
-  // 64 sets of four 30-bit entries. Predictions see committed state.
-  // One read per bank, with both lanes sharing a row on a same-set probe.
-  val rows = Reg(Vec(64, Vec(4, new BopQualityEntry)))
-  val plru = RegInit(VecInit(Seq.fill(64)(0.U(3.W))))
-  val sets = io.keys.map(_(5, 0))
+  // Four banks, 64 rows each. A same-set probe shares both comparators'
+  // input row. On a conflict the secondary request bypasses filtering.
+  val rows = Reg(Vec(256, Vec(2, new BopQualityEntry)))
+  val lru = RegInit(VecInit(Seq.fill(256)(false.B)))
+  val sets = io.keys.map(BopPcKey.index)
   val banks = sets.map(_(1, 0))
   io.conflict := io.candidates.andR && banks(0) === banks(1) && sets(0) =/= sets(1)
   val reads = VecInit((0 until 4).map { bank =>
-    val bankRows = VecInit((bank until 64 by 4).map(i => rows(i)))
+    val bankRows = VecInit((bank until 256 by 4).map(i => rows(i)))
     val index = Mux(io.candidates(0) && banks(0) === bank.U, sets(0), sets(1))
-    bankRows(index(5, 2))
+    bankRows(index(7, 2))
   })
   val hits = VecInit(io.keys.indices.map { lane =>
     val row = reads(banks(lane))
-    row.map(e => e.valid && e.tag === io.keys(lane)(15, 6) && e.blocked).reduce(_ || _)
+    row.map(e => e.blocked && e.tag === io.keys(lane)(15, 8)).reduce(_ || _)
   })
   io.blocked := io.candidates & hits.asUInt & Cat(!io.conflict, true.B)
 
-  // Re-probe by key at resolution. A replaced owner must never update the
-  // new occupant of its old way. Only feedback changes the PLRU tree.
-  val set = io.feedback.bits.owner(5, 0)
+  // Re-probe at settlement. A sample can outlive its quality entry.
+  // Score zero denotes an empty way, so all live scores saturate at one.
+  val set = BopPcKey.index(io.feedback.bits.owner)
+  val tag = io.feedback.bits.owner(15, 8)
   val row = rows(set)
-  val matches = VecInit(row.map(e => e.valid && e.tag === io.feedback.bits.owner(15, 6))).asUInt
-  val empty = VecInit(row.map(e => !e.valid)).asUInt
-  val policy = new PseudoLRU(4)
-  val victim = Mux(empty.orR, PriorityEncoderOH(empty), policy.get_replace_OH(plru(set)))
-  val select = Mux(matches.orR, matches, victim)
-  val old = Mux(matches.orR, Mux1H(matches, row), 0.U.asTypeOf(new BopQualityEntry))
-  val updated = old.update(io.feedback.bits)
+  val matches = VecInit(row.map(e => e.valid && e.tag === tag)).asUInt
+  val victim = row(0).valid && (!row(1).valid || lru(set))
+  val way = Mux(matches.orR, matches(1), victim)
+  val score = Mux(matches.orR, row(way).score, 24.U(6.W))
+  val good = Mux(score > 10.U, score - 10.U, 1.U)
+  val bad = Mux(score.andR, score, score + 1.U)
   when(io.feedback.valid) {
-    rows(set)(OHToUInt(select)) := updated
-    plru(set) := policy.get_next_state(plru(set), OHToUInt(select))
+    rows(set)(way).tag := tag
+    rows(set)(way).score := Mux(io.feedback.bits.useful, good, bad)
+    lru(set) := !way
   }
   when(reset.asBool) {
-    rows.flatten.foreach(_.valid := false.B)
+    rows.flatten.foreach(_.score := 0.U)
   }
 }
 
-private[prefetch] class BopShadowEntry extends Bundle {
-  val active = Bool()
-  val tag = UInt(16.W)
-  val stamp = UInt(5.W)
-  val owner = UInt(BopPcKey.width.W)
-
-  // Once resolved, reuse the timestamp for a pending bit and the outcome.
-  // This lets simultaneous hits and expirations drain through one write port.
-  def pending: Bool = !active && stamp(1)
-  def free:    Bool = !active && !stamp(1)
-}
-
-private[prefetch] class BopShadowTable(
-  implicit p: Parameters)
-    extends BOPModule {
+private[prefetch] class BopSampleTable(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
-    val lookups = Input(Vec(banks, new BopLookup))
+    val events = Input(Vec(banks, new BopSampleEvents))
     val creditL1 = Input(Bool())
-    val sample = Flipped(Valid(new Bundle {
-      val target = UInt(21.W)
-      val owner = UInt(BopPcKey.width.W)
-    }))
     val feedback = Valid(new BopPcFeedback)
   })
 
-  val rows = Reg(Vec(32, Vec(4, new BopShadowEntry)))
-  val loads = RegInit(0.U(13.W))
-  val nextLoads = loads + PopCount(io.lookups.map(_.load))
-  loads := nextLoads
+  // A sampled slot is identified by the physical slice, set and actual
+  // directory way. The owner is valid only until the first use or removal.
+  val events = RegNext(io.events, 0.U.asTypeOf(io.events))
+  val lines = Wire(Vec(banks, Valid(new BopPcFeedback)))
+  val merges = Wire(Vec(banks, Valid(new BopPcFeedback)))
+  val installs = Wire(Vec(banks, Bool()))
+  for ((event, bank) <- events.zipWithIndex) {
+    val rows = Reg(Vec(8, Vec(cacheParams.ways, BopPcKey.owner())))
+    val line = event.line
+    val sampled = BopSample.selected(line.set, bank)
+    val region = line.set.pad(3).head(3)
+    val entry = rows(region)(line.way)
+    val used = line.load || line.store || (line.l1pf && io.creditL1)
+    lines(bank).valid := sampled && entry.valid && (used || line.unused)
+    lines(bank).bits.owner := entry.bits
+    lines(bank).bits.useful := used
+    installs(bank) := sampled && line.install.valid
+    when(sampled && (used || line.clear)) {
+      entry := line.install
+    }
+    when(reset.asBool) {
+      rows.flatten.foreach(_.valid := false.B)
+    }
 
-  // Each timestamp represents the midpoint of a 256-load bucket. All
-  // entries born in it expire 4096 loads after that midpoint, modulo 8192.
-  val dueStamp = loads(12, 8) ^ 16.U
-  val crossing = !loads(7) && nextLoads(7)
-  val targets = io.lookups.map(l => BopPcKey.target(l.line))
-  val credits = io.lookups.map(l => l.load || l.store || (l.l1pf && io.creditL1))
-  val hits = io.lookups.indices.map { bank =>
-    val target = targets(bank)
-    val row = rows(target(4, 0))
-    // Ascending bank order. A match on the deadline load still earns credit.
-    val priorLoads = if (bank == 0) 0.U else PopCount(io.lookups.take(bank).map(_.load))
-    val pastDeadline = !loads(7) && (loads + priorLoads)(7)
-    val alreadyUsed = (0 until bank).map(i => credits(i) && targets(i) === target).foldLeft(false.B)(_ || _)
-    VecInit(row.map { e =>
-      e.active && e.tag === target(20, 5) && !alreadyUsed && !(pastDeadline && e.stamp === dueStamp)
-    }).asUInt
+    merges(bank).valid := event.merge.valid && (!event.mergeL1 || io.creditL1)
+    merges(bank).bits.owner := event.merge.bits
+    merges(bank).bits.useful := true.B
   }
 
-  val entries = rows.flatten
-  val pending = entries.map(_.pending)
-  val retiring = ParallelPriorityEncoder(pending)
-  io.feedback.valid := VecInit(pending).asUInt.orR
-  io.feedback.bits.owner := ParallelPriorityMux(pending, entries.map(_.owner))
-  io.feedback.bits.useful := ParallelPriorityMux(pending, entries.map(_.stamp(0)))
-
-  val target = io.sample.bits.target
-  val sampleSet = target(4, 0)
-  val sampleRow = rows(sampleSet)
-  val available = VecInit(sampleRow.map(_.free)).asUInt
-  val allocate = PriorityEncoderOH(available)
-  // Settle previous observations before sampling, even for the same target.
-  val consumed = targets.indices.map(i => credits(i) && targets(i) === target).reduce(_ || _)
-  val duplicate = !consumed && sampleRow.map { e =>
-    e.active && e.tag === target(20, 5) && !(crossing && e.stamp === dueStamp)
-  }.reduce(_ || _)
-  val insert = io.sample.valid && !duplicate && available.orR
-  for ((row, set) <- rows.zipWithIndex) {
-    val used = io.lookups.indices.map { i =>
-      Mux(credits(i) && targets(i)(4, 0) === set.U, hits(i), 0.U)
-    }.reduce(_ | _)
-    val expired = VecInit(row.map(e => e.active && crossing && e.stamp === dueStamp)).asUInt
-    for ((entry, way) <- row.zipWithIndex) {
-      when(reset.asBool) {
-        entry.active := false.B
-        entry.stamp := 0.U
-      }.elsewhen(used(way) || expired(way)) {
-        entry.active := false.B
-        entry.stamp := Cat(true.B, used(way))
-      }.elsewhen(io.feedback.valid && retiring === (set * 4 + way).U) {
-        entry.stamp := 0.U
-      }.elsewhen(insert && sampleSet === set.U && allocate(way)) {
-        entry.active := true.B
-        entry.tag := target(20, 5)
-        entry.stamp := nextLoads(12, 8)
-        entry.owner := io.sample.bits.owner
-      }
+  // The directory and merge ports cannot be backpressured. Pack a burst
+  // in cycle order, then bank order, and drain one update per cycle.
+  val inputs = lines.zip(merges).flatMap { case (line, merge) => Seq(line, merge) }
+  val depth = 16
+  val pending = Reg(Vec(depth, new BopPcFeedback))
+  val count = RegInit(0.U(log2Ceil(depth + 1).W))
+  io.feedback.valid := count.orR
+  io.feedback.bits := pending(0)
+  val remaining = count - io.feedback.valid
+  when(io.feedback.valid) {
+    for (i <- 1 until depth) {
+      pending(i - 1) := pending(i)
     }
   }
+  for ((input, i) <- inputs.zipWithIndex) {
+    val index = remaining + PopCount(inputs.take(i).map(_.valid))
+    when(input.valid && index < depth.U) {
+      pending(index(log2Ceil(depth) - 1, 0)) := input.bits
+    }
+  }
+  val nextCount = remaining +& PopCount(inputs.map(_.valid))
+  count := Mux(nextCount > depth.U, depth.U, nextCount)
 
-  def countHits(kind: BopLookup => Bool): UInt =
-    PopCount(io.lookups.indices.map(i => kind(io.lookups(i)) && hits(i).orR))
+  def countHits(kind: BopLineEvent => Bool): UInt =
+    PopCount(events.indices.map(i => lines(i).valid && kind(events(i).line)))
 
+  XSPerfAccumulate("pc_sample_insert", PopCount(installs))
   XSPerfAccumulate("pc_feedback_load", countHits(_.load))
   XSPerfAccumulate("pc_feedback_store", countHits(_.store))
   XSPerfAccumulate("pc_feedback_l1pf_seen", countHits(_.l1pf))
-  XSPerfAccumulate("pc_feedback_expired", io.feedback.valid && !io.feedback.bits.useful)
-  XSPerfAccumulate("pc_duplicate_target", io.sample.valid && duplicate)
-  XSPerfAccumulate("pc_shadow_insert", insert)
-  XSPerfAccumulate("pc_shadow_full", io.sample.valid && !duplicate && !available.orR)
+  XSPerfAccumulate("pc_feedback_merge", PopCount(merges.map(_.valid)))
+  XSPerfAccumulate("pc_feedback_unused", countHits(_.unused))
+  XSPerfAccumulate("pc_feedback_dropped", Mux(nextCount > depth.U, nextCount - depth.U, 0.U))
 }
 
-private[prefetch] class BopPcFilter(
-  implicit p: Parameters)
-    extends BOPModule {
+private[prefetch] class BopPcFilter(implicit p: Parameters) extends BOPModule {
   val io = IO(new Bundle {
     val enable = Input(Bool())
     val creditL1 = Input(Bool())
-    val lookups = Input(Vec(banks, new BopLookup))
+    val events = Input(Vec(banks, new BopSampleEvents))
     val pc = Input(UInt(pcBitOpt.get.W))
     val origin = Input(UInt(2.W))
     val candidates = Input(UInt(2.W))
     val offsets = Input(Vec(2, SInt(offsetWidth.W)))
-    val targets = Input(Vec(2, UInt(noOffsetAddrBits.W)))
+    val targets = Input(Vec(2, Valid(UInt((setBits + bankBits).W))))
+    val owners = Output(Vec(2, BopPcKey.owner()))
     val blocked = Output(UInt(2.W))
+    val deferred = Output(UInt(2.W))
   })
 
   val quality = Module(new BopQualityTable)
-  val shadow = Module(new BopShadowTable)
+  val samples = Module(new BopSampleTable)
   val eligible = io.origin =/= BopOrigin.unknown && io.pc.orR
   val trigger = BopPcKey.trigger(io.pc, io.origin)
   quality.io.keys := VecInit(io.offsets.map(offset => BopPcKey(trigger, offset)))
   quality.io.candidates := Mux(eligible, io.candidates, 0.U)
-  quality.io.feedback := shadow.io.feedback
-  io.blocked := Mux(io.enable, quality.io.blocked, 0.U)
+  samples.io.events := io.events
+  samples.io.creditL1 := io.creditL1
+  quality.io.feedback := samples.io.feedback
 
-  // Advance xorshift32 once per eligible trigger, including suppressed
-  // requests and the secondary lane on a quality bank conflict.
-  val random = RegInit("h9831cae7".U(32.W))
-  val x13 = random ^ (random << 13)(31, 0)
-  val x17 = x13 ^ (x13 >> 17)
-  val nextRandom = x17 ^ (x17 << 5)(31, 0)
-  val probe = eligible && io.candidates.orR
-  when(probe) {
-    random := nextRandom
+  // Always issue probes to sampled physical sets, even for blocked keys.
+  // Across a page boundary only the translation can identify the L2 set.
+  val suppress = Mux(io.enable, quality.io.blocked, 0.U)
+  val known = VecInit(io.targets.map(_.valid)).asUInt
+  val sampled = VecInit(io.targets.map(t => BopSample.selectedLine(t.bits, setBits, bankBits))).asUInt
+  io.blocked := suppress & known & ~sampled
+  io.deferred := suppress & ~known
+  for ((owner, i) <- io.owners.zipWithIndex) {
+    owner.valid := quality.io.candidates(i) && (!known(i) || sampled(i))
+    owner.bits := quality.io.keys(i)
   }
-  val lane = Mux(io.candidates.andR, nextRandom(31), io.candidates(1))
-  shadow.io.lookups := io.lookups
-  shadow.io.creditL1 := io.creditL1
-  shadow.io.sample.valid := probe && !nextRandom(4, 0).orR
-  shadow.io.sample.bits.owner := quality.io.keys(lane)
-  shadow.io.sample.bits.target := BopPcKey.target(io.targets(lane))
 
   for ((source, name) <- Seq(BopOrigin.load -> "load", BopOrigin.stream -> "stream", BopOrigin.stride -> "stride")) {
     val valid = io.origin === source
@@ -289,6 +264,6 @@ private[prefetch] class BopPcFilter(
   XSPerfAccumulate("pc_bypass_candidates", Mux(!eligible, PopCount(io.candidates), 0.U))
   XSPerfAccumulate("pc_blocked_primary", io.blocked(0))
   XSPerfAccumulate("pc_blocked_secondary", io.blocked(1))
+  XSPerfAccumulate("pc_block_deferred", PopCount(io.deferred))
   XSPerfAccumulate("pc_bank_conflict", quality.io.conflict)
-  XSPerfAccumulate("pc_shadow_sample", shadow.io.sample.valid)
 }

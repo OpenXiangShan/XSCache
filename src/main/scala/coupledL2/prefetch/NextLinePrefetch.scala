@@ -649,6 +649,7 @@ class NextLinePrefetch(implicit p: Parameters) extends NLModule {
   io.req.bits.vaddr.foreach(_ := 0.U)  
   io.req.bits.needT := true.B  
   io.req.bits.source := 0.U  
+  io.req.bits.bopOwner.foreach(_ := 0.U.asTypeOf(BopPcKey.owner()))
   io.req.bits.pfSource := MemReqSource.Prefetch2L2NL.id.U  
 
   // ========== performance counter==========

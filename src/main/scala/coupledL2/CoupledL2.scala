@@ -696,7 +696,7 @@ class CoupledL2(enableL3Prefetch: Boolean = true)(implicit p: Parameters) extend
             s.req.valid := p.io.req(i).valid
             s.req.bits := p.io.req(i).bits
             prefetchReqsReady(i) := s.req.ready
-            p.bopLookups.foreach(_(i) := s.bopLookup.get)
+            p.bopSamples.foreach(_(i) := s.bopSample.get)
             val train = Pipeline(s.train)
             val resp = Pipeline(s.resp)
             prefetchTrains.get(i) <> train

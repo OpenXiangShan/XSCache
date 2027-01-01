@@ -178,14 +178,16 @@ class Slice()(implicit p: Parameters) extends BaseSlice[OuterBundle]
   refillBuf.io.w <> VecInit(Seq(rxdat.io.refillBufWrite, sinkC.io.refillBufWrite))
 
   io.prefetch.foreach { p =>
-    // Count each accepted L1 request once, including hits and requests merged before MainPipe.
-    p.bopLookup.foreach { lookup =>
-      val task = sinkA.io.task.bits
-      val accepted = sinkA.io.a.fire
-      lookup.line := task.vaddr.get
-      lookup.load := accepted && task.reqSource === MemReqSource.CPULoadData.id.U
-      lookup.store := accepted && task.reqSource === MemReqSource.CPUStoreData.id.U
-      lookup.l1pf := accepted && task.reqSource === MemReqSource.L1DataPrefetch.id.U
+    p.bopSample.foreach { sample =>
+      sample.line := mainPipe.io.bopLine.get
+      // Use the accepted merge, not a repeated address comparison during a stall.
+      val merge = reqBuf.io.aMergeTask
+      val owner = Mux1H(merge.bits.idOH, mshrCtl.io.msInfo.map(_.bits.bopOwner.get))
+      val source = merge.bits.task.reqSource
+      val demand = source === MemReqSource.CPULoadData.id.U || source === MemReqSource.CPUStoreData.id.U
+      sample.mergeL1 := source === MemReqSource.L1DataPrefetch.id.U
+      sample.merge.valid := merge.valid && owner.valid && (demand || sample.mergeL1)
+      sample.merge.bits := owner.bits
     }
     p.train <> mainPipe.io.prefetchTrain.get
     sinkA.io.prefetchReq.get <> p.req

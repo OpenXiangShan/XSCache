@@ -58,6 +58,7 @@ class PrefetchReceiver()(implicit p: Parameters) extends PrefetchModule {
   io.req.bits.vaddr.foreach(_ := 0.U)
   io.req.bits.needT := io.recv_addr.bits.needT
   io.req.bits.source := 0.U // TODO: ensure source 0 is dcache
+  io.req.bits.bopOwner.foreach(_ := 0.U.asTypeOf(BopPcKey.owner()))
   io.req.bits.pfSource := io.recv_addr.bits.pfSource
   io.req.bits.cdpPfDepth.foreach(_ := 0.U)
 
