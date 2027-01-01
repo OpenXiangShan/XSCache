@@ -326,157 +326,259 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
   }
   // ----------------------------------------------------------------
 
-  // -- Directory connections
-  val directory = withReset(resetBranch("directory_reset")) {
-    Module(new Directory)
-  }
-  directory.io.allocationOrder := tshr_allocation_order
-  directory.resetRoot := resetTree.subtreeRoot("directory_internal")
-
+  // -- Array banks -----------------------------------------------------
+  // Keep a common owner pool and allocation order. Each bank sees only
+  // its own requests, before arbitration, including raw read and lock masks.
+  private val bankIds = 0 until arrayBanks
   private val engineConfig = L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width)
-  val replacement = withReset(resetBranch("replacement_reset")) {
-    Module(new L2ReplacementEngine(engineConfig, groupedReset = true))
-  }
-  replacement.trackerReset.get.zipWithIndex.foreach { case (leaf, group) =>
+  private val directoryReset = resetBranch("directory_reset")
+  private val directoryRoot = resetTree.subtreeRoot("directory_internal")
+  private val replacementReset = resetBranch("replacement_reset")
+  private val trackerResets = Seq.tabulate(engineConfig.trackerGroups) { group =>
     val first = group * engineConfig.trackersPerLeaf
     val end = math.min(first + engineConfig.trackersPerLeaf, engineConfig.tshrs)
-    leaf := resetTree.branch(s"tracker_group_${group}_reset", resetBranchDepth,
+    resetTree.branch(s"tracker_group_${group}_reset", resetBranchDepth,
       (first until end).map(i => s"replacement.tracker_$i"))
   }
-  replacement.io.directoryInitialized := directory.io.initialized
-  replacement.io.debug.readValid := false.B
-  replacement.io.debug.readSet := 0.U
-
-  // Only block the replacement admission handshake. In particular, leave
-  // hit/release training and the fixed S4 return path independent of parking.
-  val replacement_allow = {
-    val queue = withReset(controlReset) {
-      Module(new L2ReplacementRetryQueue(paramL2.mshrSize, paramL2.sets, paramL2.ways))
-    }
-    val requests = tshrs.map(_.io.replacement.req)
-    queue.io.order := tshr_allocation_order
-    queue.io.live := VecInit(tshrs.map(_.io.valid)).asUInt
-    queue.io.set := VecInit(requests.map(_.rd.bits.paddr(offsetBits + setBits - 1, offsetBits)))
-    queue.io.request := VecInit(requests.map(_.rd.valid)).asUInt
-    queue.io.accepted := VecInit(requests.map(r => r.rd.fire && !r.retry)).asUInt
-    queue.io.returned := VecInit(requests.map(_.resp.fire)).asUInt
-    queue.io.retry := VecInit(requests.map(r => r.resp.fire && r.resp.bits.retry)).asUInt
-    queue.io.locked := directory.io.retryLocked
-    queue.io.release := directory.io.retryRelease
-    queue.io.allow
+  private val dsReset = resetBranch("data_storage_reset")
+  val directories = bankIds.map(_ => withReset(directoryReset) { Module(new Directory) })
+  val dataStores = bankIds.map(_ => withReset(dsReset) { Module(new DataStorage) })
+  val replacements = bankIds.map { b =>
+    val config = if (arrayBanks == 1) engineConfig else engineConfig.copy(banks = 1, partition = Some(b))
+    val engine = withReset(replacementReset) { Module(new L2ReplacementEngine(config, groupedReset = true)) }
+    engine.trackerReset.get.zip(trackerResets).foreach { case (leaf, branch) => leaf := branch }
+    engine
   }
+  val retryQueues = bankIds.map { _ =>
+    withReset(controlReset) { Module(new L2ReplacementRetryQueue(nMSHR, paramL2.sets, paramL2.ways)) }
+  }
+  private val ownerBank = VecInit(tshrs.map(_.io.arrayBankId)).asUInt
+  private def localOwners(b: Int): UInt = if (b == 0) ~ownerBank else ownerBank
+  private def forOwner[T <: Data](i: Int, ports: Seq[T]): T =
+    if (arrayBanks == 1) ports.head else Mux(ownerBank(i), ports(1), ports(0))
+
+  // One policy per slice. Same-edge followers see the old PSEL. Saturate
+  // bank 0 then bank 1; opposite votes do not cancel at both boundaries.
+  if (arrayBanks == 2) {
+    val policy = replacements.map(_.io.partition.get)
+    val policy_psel = withReset(replacementReset) { RegInit(512.U(10.W)) }
+    val next = policy.foldLeft(policy_psel) { (value, bank) =>
+      bank.psel := policy_psel
+      Mux(bank.increment && !value.andR, value + 1.U,
+        Mux(bank.decrement && value.orR, value - 1.U, value))
+    }
+    policy_psel := next
+    for (b <- bankIds) policy(b).peerBusy := policy(1 - b).busy
+    assert(!(directories(0).io.retryLocked & directories(1).io.retryLocked).orR)
+  }
+
+  // Only the comparison configuration couples issue. Stall the head
+  // through ready so its S3 candidate is refreshed after the stall.
+  if (arrayBanks == 2 && paramL2.serializeVictimIssue) {
+    val preferSecond = withReset(controlReset) { RegInit(false.B) }
+    val ports = directories.map(_.io.replRead)
+    val second = ports(1).valid && (!ports(0).valid || preferSecond)
+    directories(0).io.victimPermit := !second
+    directories(1).io.victimPermit := second
+    when (ports(0).fire || ports(1).fire) { preferSecond := !second }
+    assert(!(ports(0).fire && ports(1).fire))
+  } else directories.foreach(_.io.victimPermit := true.B)
+
+  // -- Speculative and allocation-time Directory reads -----------------
+  // The previous probe's bank and address are held by its local S2 regs.
+  // Share only the registered fact that the departing head had a probe.
+  val probeIssued = VecInit(directories.map(_.io.probeIssued)).asUInt
+  val probeToken = withReset(controlReset) { RegInit(0.U(arrayBanks.W)) }
+  probeToken := probeIssued
+  val headProbed = probeToken.orR
+  val headAddress = if (affinity) indexed(upRxReqEntry.bits.Addr, setBitsBySource.get.head) else upRxReqEntry.bits.Addr
+  val incoming = io.upstream.UpRXREQ
+  val probeAddress = if (affinity) indexed(incoming.bits.Addr, localBit(incoming.bits.Addr)) else incoming.bits.Addr
+  private def addressBank(addr: UInt): UInt = arrayBank(addr(offsetBits + setBits - 1, offsetBits))
+  val freshOwnerOH = VecInit(tshrAlloc.io.toTSHR.map { slot =>
+    val a = slot.alloc
+    a.REQ && !a.EVT && !a.EVB && !a.SNP
+  }).asUInt
+  if (paramL2.enableSpeculativeDirRead) {
+    val previous = RegNext(incoming.bits.asUInt)
+    assert(PopCount(probeToken) <= 1.U)
+    when (headProbed) {
+      assert(upRxReqEntry.valid && upRxReqEntry.bits.asUInt === previous)
+      assert(probeToken === UIntToOH(addressBank(headAddress), arrayBanks))
+    }
+  }
+
+  // -- Bank-local issue, lock ownership and replay ----------------------
+  for (b <- bankIds) {
+    val dir = directories(b).io
+    val ds = dataStores(b).io
+    val engine = replacements(b).io
+    val retry = retryQueues(b).io
+    val local = localOwners(b)
+    directories(b).resetRoot := directoryRoot
+    dir.allocationOrder := tshr_allocation_order
+    ds.allocationOrder := tshr_allocation_order
+    dir.tshrIdle := tshrs.map(!_.io.valid)
+    dir.speculativeDirRead.foreach { probe =>
+      probe.empty := !upRxReqEntry.valid
+      probe.paddr := probeAddress
+      probe.valid := incoming.fire && (!upRxReqEntry.valid || upRxReqEntry.fire) && addressBank(probeAddress) === b.U
+    }
+    dir.headProbed := headProbed
+    dir.earlyDirRead.foreach { early =>
+      early.valid := freshOwnerOH.orR && addressBank(headAddress) === b.U
+      early.bits.paddr := headAddress
+      early.bits.ownerOH := freshOwnerOH
+    }
+
+    engine.directoryInitialized := dir.initialized
+    engine.debug.readValid := false.B
+    engine.debug.readSet := 0.U
+    dir.replRead <> engine.replDirectoryRead
+    engine.replDirectoryReadResp <> dir.replReadResp
+    engine.replDirectoryS3 <> dir.replReadS3
+    dir.replReadLateCandidate := engine.replDirectoryS3Candidate
+    when (dir.replRead.valid) { assert(arrayBank(dir.replRead.bits.set) === b.U) }
+
+    // A tracker rejection does not consume a permit. Only a failed
+    // victim response enrolls a retry; each bank has its own W0/W1/W2.
+    val requests = tshrs.map(_.io.replacement.req.rd)
+    retry.order := tshr_allocation_order
+    retry.live := VecInit(tshrs.map(_.io.valid)).asUInt & local
+    retry.set := VecInit(requests.map(_.bits.paddr(offsetBits + setBits - 1, offsetBits)))
+    retry.request := VecInit(requests.map(_.valid)).asUInt & local
+    retry.accepted := VecInit(tshrs.indices.map(i => engine.replRd(i).fire && !engine.replRdRetry(i))).asUInt
+    retry.returned := VecInit(engine.replResp.map(_.fire)).asUInt
+    retry.retry := VecInit(engine.replResp.map(r => r.fire && r.bits.retry)).asUInt
+    retry.locked := dir.retryLocked
+    retry.release := dir.retryRelease
+    assert(!((retry.locked | retry.returned | retry.accepted) & ~local).orR)
+
+    for ((t, i) <- tshrs.zipWithIndex) {
+      val src = t.io.toDir
+      val dst = dir.toDir(i)
+      dst := src
+      dst.DirRd := local(i) && src.DirRd
+      dst.DirWb := local(i) && src.DirWb
+      dst.ReplLockCandidate := local(i) && src.ReplLockCandidate
+      // Keep the same-cycle acceptance local. The TSHR also sees the
+      // selected conflict for its own state, but is not in this feedback arc.
+      dst.ReplLock := dst.ReplLockCandidate && !dir.fromDir(i).ReplLockConflict
+      assert(dst.ReplLock === (local(i) && src.ReplLock))
+      dst.REPL_LOCK_RELEASE := local(i) && src.REPL_LOCK_RELEASE
+      when (dst.DirRd || dst.DirWb || dst.ReplLockCandidate) { assert(addressBank(dst.PADDR) === b.U) }
+      when (dir.fromDir(i).DirRdResp) { assert(local(i)) }
+
+      val cmd = ds.fromTSHR(i)
+      cmd := t.io.toDS
+      cmd.DSBufRd := local(i) && t.io.toDS.DSBufRd
+      cmd.DSBufAheadRd := local(i) && t.io.toDS.DSBufAheadRd
+      cmd.DSBufWb := local(i) && t.io.toDS.DSBufWb
+      when (cmd.DSBufRd || cmd.DSBufAheadRd || cmd.DSBufWb) { assert(arrayBank(cmd.SET) === b.U) }
+      val reply = ds.toTSHR(i)
+      when (reply.DSBufRdResp || reply.DSBufAheadRdResp || reply.DSBufWbLaunch || reply.DSBufWbComp) {
+        assert(local(i))
+      }
+
+      val port = t.io.replacement
+      engine.replRd(i).valid := retry.request(i) && retry.allow(i)
+      engine.replRd(i).bits := port.req.rd.bits
+      engine.replResp(i).ready := local(i) && port.req.resp.ready
+      engine.dirRd(i).valid := local(i) && port.repl_hit_update.valid
+      engine.dirRd(i).bits := port.repl_hit_update.bits
+      engine.dirRel(i).valid := local(i) && port.repl_release_update.valid
+      engine.dirRel(i).bits := port.repl_release_update.bits
+      when (engine.dirRd(i).valid) { assert(arrayBank(engine.dirRd(i).bits.set) === b.U) }
+      when (engine.dirRel(i).valid) { assert(arrayBank(engine.dirRel(i).bits.set) === b.U) }
+      when (engine.replResp(i).valid || engine.dirRelUpdateDone(i)) { assert(local(i)) }
+    }
+
+    // Same-cycle S4 -> DS. No merged row, permission, owner or ready
+    // reduction across banks. A denied hit remains with its ordinary proxy.
+    ds.earlyRead.foreach { early =>
+      val hit = dir.earlyDSRead.get
+      val owner = VecInit(dir.fromDir.map(_.DirRdResp)).asUInt
+      val eligible = owner & VecInit(tshrs.map(_.io.earlyDSReadEligible.get)).asUInt
+      val unique = owner & VecInit(tshrs.map(_.io.earlyDSReadNeedsUnique.get)).asUInt
+      early.valid := hit.valid && eligible.orR && (!unique.orR || dir.earlyDSReadUnique.get)
+      early.bits := hit.bits
+      when (early.fire) {
+        assert(eligible === UIntToOH(hit.bits.owner, nMSHR))
+        assert(arrayBank(hit.bits.set) === b.U)
+        assert(dir.toDir(hit.bits.owner).PADDR(offsetBits + setBits - 1, offsetBits) === hit.bits.set)
+        assert(dir.fromDir(hit.bits.owner).META.way === hit.bits.way)
+      }
+    }
+  }
+
+  // -- Owner returns --------------------------------------------------
+  // The release-settling mask in each TSHR depends on these completion
+  // flags. Collect next owners BEFORE the existing response edge; merging
+  // after it would connect both banks' status flops to both lock tables.
+  // Rows, victim tags, way and DS payload still come from the local bank.
+  private val dirReadOwners = withReset(controlReset) {
+    RegNext(directories.map(_.io.readOwnerNext).reduce(_ | _), 0.U(nMSHR.W))
+  }
+  private val dsReadOwners = withReset(controlReset) {
+    RegNext(dataStores.map(_.io.readOwnerNext).reduce(_ | _), 0.U(nMSHR.W))
+  }
+  private val victimOwners = withReset(controlReset) { RegInit(0.U(nMSHR.W)) }
+  private val victimRetries = withReset(controlReset) { RegInit(0.U(nMSHR.W)) }
+  private val victimHeld = victimOwners & ~VecInit(tshrs.map(_.io.replacement.req.resp.ready)).asUInt
+  private val victimResults = directories.map(_.io.replReadResp)
+  private val victimNew = victimResults.map(r => Mux(r.fire, UIntToOH(r.bits.tracker, nMSHR), 0.U(nMSHR.W)))
+  private val retryNew = victimResults.zip(victimNew).map { case (r, ids) => Mux(r.bits.retry, ids, 0.U) }
+  victimOwners := victimHeld | victimNew.reduce(_ | _)
+  victimRetries := (victimHeld & victimRetries) | retryNew.reduce(_ | _)
+  assert(!(victimHeld & victimNew.reduce(_ | _)).orR)
 
   for ((t, i) <- tshrs.zipWithIndex) {
-    val port = t.io.replacement
-    replacement.io.replRd(i).bits := port.req.rd.bits
-    replacement.io.replRd(i).valid := port.req.rd.valid && replacement_allow(i)
-    port.req.rd.ready := replacement.io.replRd(i).ready && replacement_allow(i)
-    port.req.retry := replacement.io.replRdRetry(i)
-    port.req.resp <> replacement.io.replResp(i)
-    if (affinity) {
-      // The victim response holds a local set, not the physical channel bit.
-      // Restore PA[6] before self-alias checks, snooping or EVB allocation.
-      port.req.resp.bits.paddr := indexed(replacement.io.replResp(i).bits.paddr, (sliceIdx % 2 == 1).B)
+    val dirReply = forOwner(i, directories.map(_.io.fromDir(i)))
+    val dsReply = forOwner(i, dataStores.map(_.io.toTSHR(i)))
+    t.io.fromDir := dirReply
+    t.io.fromDS := dsReply
+    if (arrayBanks == 2) {
+      t.io.fromDir.DirRdResp := dirReadOwners(i)
+      t.io.fromDS.DSBufRdResp := dsReadOwners(i)
+      assert(dirReadOwners(i) === dirReply.DirRdResp && dsReadOwners(i) === dsReply.DSBufRdResp)
     }
-    replacement.io.dirRd(i) <> port.repl_hit_update
-    replacement.io.dirRel(i) <> port.repl_release_update
-    port.repl_release_update_done := replacement.io.dirRelUpdateDone(i)
-  }
-  directory.io.replRead <> replacement.io.replDirectoryRead
-  replacement.io.replDirectoryReadResp <> directory.io.replReadResp
-  replacement.io.replDirectoryS3 <> directory.io.replReadS3
-  directory.io.replReadLateCandidate := replacement.io.replDirectoryS3Candidate
-
-  directory.io.toDir.zip(tshrs.map(_.io.toDir)).foreach { case (sink, source) => { 
-    sink := source 
-  }}
-
-  directory.io.fromDir.zip(tshrs.map(_.io.fromDir)).foreach { case (source, sink) => {
-    sink := source
-  }}
-
-  directory.io.tshrIdle := tshrs.map(!_.io.valid)
-
-  // Every fresh REQ needs a Directory lookup. Probe only the address;
-  // allocation decides ownership and the REQ vPipe checks permissions.
-  // A full SKID cannot enqueue. With one entry, a simultaneous dequeue
-  // makes the arriving request the next head. Never probe a waiting tail.
-  // Directory availability never feeds back into the enqueue handshake.
-  directory.io.speculativeDirRead.foreach { probe =>
-    val req = io.upstream.UpRXREQ
-    val addr = req.bits.Addr
-    probe.empty := !upRxReqEntry.valid
-    // Exchange uses the same local set bit as the next cycle's early read.
-    // The SKID and allocator keep the physical address.
-    probe.paddr := (if (affinity) indexed(addr, localBit(addr)) else addr)
-    probe.valid := (!upRxReqEntry.valid || upRxReqEntry.fire) && req.fire
-
-    withReset(controlReset) {
-      val previous = RegNext(req.bits)
-      when (RegNext(probe.valid, false.B)) {
-        assert(upRxReqEntry.valid && upRxReqEntry.bits.asUInt === previous.asUInt,
-          "Speculative Directory request did not become the next SKID head")
-      }
-    }
-  }
-
-  // Only a fresh REQ owns an early read. A same-cycle merge also asserts
-  // alloc.REQ, but shares its slot with another allocation. Leave merged
-  // requests and active-slot reuse to the normal Directory proxy.
-  directory.io.earlyDirRead.foreach { early =>
-    val ownerOH = VecInit(tshrAlloc.io.toTSHR.map { slot =>
-      val a = slot.alloc
-      a.REQ && !a.EVT && !a.EVB && !a.SNP
-    }).asUInt
-    early.valid := ownerOH.orR
-    early.bits.paddr := (if (affinity) indexed(upRxReqEntry.bits.Addr, setBitsBySource.get.head)
-                         else upRxReqEntry.bits.Addr)
-    early.bits.ownerOH := ownerOH
-    for ((t, i) <- tshrs.zipWithIndex) {
-      t.io.earlyDirReadAccepted.get := early.ready && ownerOH(i)
-      when (early.ready && ownerOH(i)) {
+    t.io.earlyDirReadAccepted.foreach { accepted =>
+      accepted := freshOwnerOH(i) && directories.map(_.io.earlyDirRead.get.fire).reduce(_ || _)
+      when (accepted) {
         assert(upRxReqEntry.fire && !t.io.valid)
         assert(tshrAlloc.io.toTSHR(i).paddr === upRxReqEntry.bits.Addr)
-        if (affinity) assert(early.bits.paddr(6) === tshrs(i).io.allocationSetBit.get)
+        if (affinity) assert(headAddress(6) === t.io.allocationSetBit.get)
       }
     }
-  }
-
-  // ----------------------------------------------------------------
-
-  // -- Data Storage connections
-  val dataStorage = withReset(resetBranch("data_storage_reset")) {
-    Module(new DataStorage)
-  }
-
-  dataStorage.io.allocationOrder := tshr_allocation_order
-
-  // Qualify the Directory hit and DS slot once. Only the responding
-  // TSHR can accept; a busy DS leaves its normal read request intact.
-  dataStorage.io.earlyRead.foreach { early =>
-    val hit = directory.io.earlyDSRead.get
-    val eligible = VecInit(tshrs.map(_.io.earlyDSReadEligible.get)).asUInt
-    // Only the S4 owner reports its permission requirement. An S hit
-    // cannot start a ReadUnique while the downstream upgrade is pending.
-    val needsUnique = tshrs.map(_.io.earlyDSReadNeedsUnique.get).reduce(_ || _)
-    val permitted = hit.valid && (!needsUnique || directory.io.earlyDSReadUnique.get)
-    early.bits := hit.bits
-    early.valid := permitted && eligible.orR
-    tshrs.foreach(_.io.earlyDSReadReady.get := permitted && early.ready)
-    when (early.fire) {
-      assert(eligible === UIntToOH(hit.bits.owner, paramL2.mshrSize))
-      assert((directory.io.toDir(hit.bits.owner).PADDR >> offsetBits)(setBits - 1, 0) === hit.bits.set)
-      assert(directory.io.fromDir(hit.bits.owner).META.way === hit.bits.way)
+    t.io.earlyDSReadReady.foreach { accepted =>
+      accepted := dataStores.map { store =>
+        val early = store.io.earlyRead.get
+        early.fire && early.bits.owner === i.U
+      }.reduce(_ || _)
     }
+
+    val port = t.io.replacement
+    val engines = replacements.map(_.io)
+    port.req.rd.ready := forOwner(i, bankIds.map(b => engines(b).replRd(i).ready && retryQueues(b).io.allow(i)))
+    port.req.retry := forOwner(i, engines.map(_.replRdRetry(i)))
+    val resultValid = forOwner(i, engines.map(_.replResp(i).valid))
+    port.req.resp.valid := resultValid
+    val result = forOwner(i, engines.map(_.replResp(i).bits))
+    port.req.resp.bits := result
+    if (arrayBanks == 2) {
+      port.req.resp.valid := victimOwners(i)
+      port.req.resp.bits.retry := victimRetries(i)
+      assert(victimOwners(i) === resultValid)
+      when (resultValid) { assert(victimRetries(i) === result.retry) }
+    }
+    if (affinity) {
+      // Restore the physical line before self-alias checks, snooping or EVB.
+      port.req.resp.bits.paddr := indexed(result.paddr, (sliceIdx % 2 == 1).B)
+    }
+    port.repl_hit_update.ready := forOwner(i, engines.map(_.dirRd(i).ready))
+    port.repl_release_update.ready := forOwner(i, engines.map(_.dirRel(i).ready))
+    port.repl_release_update_done := forOwner(i, engines.map(_.dirRelUpdateDone(i)))
   }
-
-  dataStorage.io.fromTSHR.zip(tshrs.map(_.io.toDS)).foreach { case (sink, source) => {
-    sink := source
-  }}
-
-  dataStorage.io.toTSHR.zip(tshrs.map(_.io.fromDS)).foreach { case (source, sink) => {
-    sink := source
-  }}
   // ----------------------------------------------------------------
 
   // -- TSHR Inter-Unlocking connections

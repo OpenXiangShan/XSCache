@@ -591,9 +591,11 @@ class L2TSHRDataStorageProxy(val id: Int)(implicit val p: Parameters) extends Mo
   }
 
   // Match the registered winner to the request and owner from the grant cycle.
-  val write_launched = io.fromDS.DSBufWbLaunch && RegNext(fromDS_en, false.B)
+  // Capture acceptance at the owner. Merging the two registered launch
+  // pulses here would let one DS controller drive the other's WB arbiter.
+  val write_launched = RegNext(fromDS_DSBufWbArbComp, false.B)
   io.wb_accepted_q := write_launched && RegNext(io.toDS.DSBufWb, false.B)
-  assert(write_launched === RegNext(fromDS_DSBufWbArbComp, false.B))
+  assert(write_launched === (io.fromDS.DSBufWbLaunch && RegNext(fromDS_en, false.B)))
   assert(io.wb_accepted_q === RegNext(io.toDS.DSBufWb && fromDS_DSBufWbArbComp, false.B))
 
   // Predict both outcomes from the same current state. The registered

@@ -45,6 +45,7 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
 
     val allocationSetBit = Option.when(affinity)(Input(Bool()))
     val replacement = new L2ReplacementPort(L2DRRIPRSQConfig.fromL2(paramL2, paramCCHI.TagAlias_Width))
+    val arrayBankId = Output(Bool())
     val toDir = Output(new L2Directory.PathToDirectory)
     val fromDir = Input(new L2Directory.PathFromDirectory)
     val earlyDirReadAccepted = Option.when(paramL2.enableEarlyDirRead)(Input(Bool()))
@@ -163,6 +164,11 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     Cat(tshr_paddr(47, 7), setLow, tshr_paddr(5, 0))
   } else tshr_paddr
 
+  // Hold the route for the entire lifetime, including same-line reuse.
+  // The E1 exchange changes only bit zero of the local set, never the bank.
+  val allocationSet = io.fromAlloc.paddr(offsetBits + setBits - 1, offsetBits)
+  io.arrayBankId := RegEnable(arrayBank(allocationSet).asBool, false.B, tshr_alloc)
+
   val tshr_inactive_rbe = Wire(Bool())
   val tshr_inactive_vpipe = Wire(Bool())
   val tshr_inactive = tshr_inactive_rbe && tshr_inactive_vpipe
@@ -187,6 +193,9 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
   }
 
   io.valid := tshr_valid
+  when (tshr_valid) {
+    assert(io.arrayBankId === arrayBank(arrayAddress(offsetBits + setBits - 1, offsetBits)))
+  }
 
 
   private def vPipeReset(input: Reset): Reset = {
@@ -917,15 +926,21 @@ class L2TSHR(val sliceNum: Int, val tshrId: Int, affinity: Boolean = false)(impl
     fresh_read_shared := fresh_req && io.UpRXREQ.Opcode === ReadShared.U
     fresh_read_unique := fresh_req && io.UpRXREQ.Opcode === ReadUnique.U && io.UpRXREQ.ExpCompData
   }
-  val local_read = rbeREQ.io.out.fire && !tshr_enter && proxyDS.io.rd_idle &&
+  val local_read_guards = !tshr_enter && proxyDS.io.rd_idle &&
     !tshr_buffer_modified && !proxyDS.io.RXDAT_fire && !snoop_active_ds_q &&
     !snoopAgent.io.uopFromSNP.valid && !vPipeEVT.io.EVT_active
 
+  val local_read = rbeREQ.io.out.fire && local_read_guards
   io.earlyDSReadEligible.foreach { eligible =>
     // ReadOnce may start the SRAM early but still returns without a hint.
-    eligible := (fresh_read_once || fresh_read_shared || fresh_read_unique) && io.fromDir.DirRdResp && local_read
-    io.earlyDSReadNeedsUnique.get := fresh_read_unique && io.fromDir.DirRdResp
-    early_ds_read_accepted := eligible && io.earlyDSReadReady.get
+    // Slice logic intersects these guards with the bank's own S4 owner.
+    // Never feed the merged Directory response back into both DS grants.
+    val prepared = rbeREQ.io.outBeforeDirectory && paramL2.hitFastPathDirRespFlow.B
+    eligible := (fresh_read_once || fresh_read_shared || fresh_read_unique) && prepared && local_read_guards
+    io.earlyDSReadNeedsUnique.get := fresh_read_unique
+    early_ds_read_accepted := io.earlyDSReadReady.get
+    when (io.fromDir.DirRdResp) { assert(prepared === rbeREQ.io.out.fire) }
+    when (early_ds_read_accepted) { assert(eligible && io.fromDir.DirRdResp && local_read) }
     proxyDS.io.earlyReadAccepted.get := early_ds_read_accepted
     when (early_ds_read_accepted) {
       assert(vPipeREQ.io.ds_rd_en && !vPipeREQ.io.ds_rd_cancel)

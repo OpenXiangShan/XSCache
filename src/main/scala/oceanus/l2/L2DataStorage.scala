@@ -159,7 +159,7 @@ class DataStorageSRAM(implicit val p: Parameters) extends Module with HasL2Param
 
   val array = Module(new GatedSplittedSRAM(
     gen           = new DSECCBankBlock,
-    set           = blocks,
+    set           = blocks / arrayBanks,
     way           = 1,
     dataSplit     = dataBankSplit,
     singlePort    = true,
@@ -175,7 +175,7 @@ class DataStorageSRAM(implicit val p: Parameters) extends Module with HasL2Param
   private val mbistPl =
     MbistPipeline.PlaceMbistPipeline(1, "L2DataStorage", paramL2.hasMbist)
 
-  val arrayIdx = Cat(io.req.bits.way, io.req.bits.set)
+  val arrayIdx = Cat(io.req.bits.way, arrayRow(io.req.bits.set))
   val wen = io.req.valid &&  io.req.bits.wen
   val ren = io.req.valid && !io.req.bits.wen
   val readFire = io.en && ren
@@ -273,6 +273,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
     val allocationOrder = Input(L2TSHRAge.matrix(nMSHR))
     val fromTSHR = Input(Vec(nMSHR, new L2DataStorage.PathTSHRToDataStorage))
     val earlyRead = Option.when(paramL2.enableEarlyDSRead)(Flipped(Decoupled(new L2DataStorage.EarlyRead)))
+    val readOwnerNext = Output(UInt(nMSHR.W))
     val toTSHR   = Output(Vec(nMSHR, new L2DataStorage.PathDataStorageToTSHR))
     val error    = Output(Bool())
     val debugWinIdx = Output(UInt(log2Ceil(nMSHR).W))
@@ -493,6 +494,7 @@ class DataStorage(implicit val p: Parameters) extends Module with HasL2Params {
   val readReqIsRd_r    = RegEnable(issuedReq_r.isRd, false.B, readReqFire)
   val readReqOwner_r   = RegEnable(issuedReq_r.owner, 0.U, readReqFire)
   val readReqWay_r     = RegEnable(issuedReq_r.way, 0.U, readReqFire)
+  io.readOwnerNext := Mux(readReqFire_r && readReqIsRd_r, UIntToOH(readReqOwner_r, nMSHR), 0.U)
   val readReqFire_rr   = RegNext(readReqFire_r, false.B)
   val readReqIsRd_rr   = RegEnable(readReqIsRd_r, false.B, readReqFire_r)
   val readReqOwner_rr  = RegEnable(readReqOwner_r, 0.U, readReqFire_r)
