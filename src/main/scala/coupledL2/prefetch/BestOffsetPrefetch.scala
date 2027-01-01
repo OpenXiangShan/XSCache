@@ -895,6 +895,8 @@ class BestOffsetPrefetch(implicit p: Parameters) extends BOPModule {
   val blocked = WireDefault(0.U(2.W))
   io.lookups.foreach { lookups =>
     val filter = Module(new BopPcFilter)
+    filter.io.enable := Constantin.createRecord(s"bop_pc_filter_enable${cacheParams.hartId}", initValue = true)
+    filter.io.creditL1 := Constantin.createRecord(s"bop_pc_credit_l1pf${cacheParams.hartId}", initValue = true)
     filter.io.lookups := lookups
     filter.io.pc := io.train.bits.pc.get
     filter.io.origin := io.train.bits.bopOrigin.get
