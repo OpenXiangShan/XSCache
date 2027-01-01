@@ -29,7 +29,7 @@ private[prefetch] class BopPcFilter(implicit p: Parameters) extends BOPModule {
   })
 
   val enabled = Constantin.createRecord(s"bop_pc_filter_enable${cacheParams.hartId}", initValue = true)
-  val creditL1 = Constantin.createRecord(s"bop_pc_credit_l1pf${cacheParams.hartId}", initValue = false)
+  val creditL1 = Constantin.createRecord(s"bop_pc_credit_l1pf${cacheParams.hartId}", initValue = true)
   val model = Module(new BopPcFilterModel)
   model.clock := clock
   model.hart := cacheParams.hartId.U
