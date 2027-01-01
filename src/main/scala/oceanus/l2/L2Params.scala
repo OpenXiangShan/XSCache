@@ -115,7 +115,14 @@ case class L2Params(
     // Probe the Directory for an incoming REQ that becomes the next SKID head.
     enableSpeculativeDirRead: Boolean = true,
     grhsimAssertionMessageFallback: Boolean = true,
+    // Extend the corresponding REQ fast paths to downstream snoops. Only
+    // a registered SNP SKID can launch a speculative read before allocation.
+    enableEarlySnpDirRead: Boolean = true,
+    enableSpeculativeSnpDirRead: Boolean = true,
 ) {
+    val earlySnpDirRead = enableEarlyDirRead && enableEarlySnpDirRead
+    val speculativeSnpDirRead = earlySnpDirRead && enableSpeculativeDirRead &&
+                                enableSpeculativeSnpDirRead && dnRxSnpInputMode == "skid"
     require(!enableSpeculativeDirRead || (upRxReqInputMode == "skid" && enableEarlyDirRead),
       "Speculative Directory reads require a REQ SKID and early Directory admission")
     require(!enableL1Hint || enablePairedUpTXDAT, "Precise hints require paired UpTXDAT")
