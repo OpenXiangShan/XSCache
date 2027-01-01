@@ -6,8 +6,10 @@
 namespace onebop_pc {
 
 constexpr uint64_t observationLoads = 4096;
-constexpr unsigned historyLength = 64;
-constexpr int minimumUseful = 4;
+constexpr int minObservations = 32;
+constexpr int unusedPerUseful = 10;
+constexpr int hysteresis = 4;
+constexpr int decayInterval = 64;
 
 struct Key {
   uint64_t pc;
@@ -26,16 +28,39 @@ struct KeyHash {
 };
 
 struct Quality {
-  uint64_t recent = 0;
-  unsigned resolved = 0;
+  enum class State : uint8_t { Observe, Open, Block };
 
-  void resolve(bool useful) {
-    recent = (recent << 1) | uint64_t(useful);
-    if (resolved < historyLength) ++resolved;
+  State state = State::Observe;
+  uint8_t useful = 0;
+  uint8_t unused = 0;
+  uint8_t resolved = 0;
+
+  void updateState() {
+    if (state == State::Observe && useful + unused < minObservations) return;
+    const int limit = unusedPerUseful * useful;
+    if (state == State::Block) {
+      if (unused + hysteresis <= limit) state = State::Open;
+    } else {
+      state = unused >= limit + hysteresis ? State::Block : State::Open;
+    }
+  }
+
+  void resolve(bool wasUseful) {
+    if (wasUseful) ++useful;
+    else ++unused;
+    updateState();
+
+    // CQF evaluates the last outcome before decay, then rechecks the rounded counts.
+    if (++resolved == decayInterval) {
+      useful >>= 1;
+      unused >>= 1;
+      resolved = 0;
+      updateState();
+    }
   }
 
   bool blocked() const {
-    return resolved == historyLength && __builtin_popcountll(recent) < minimumUseful;
+    return state == State::Block;
   }
 };
 
