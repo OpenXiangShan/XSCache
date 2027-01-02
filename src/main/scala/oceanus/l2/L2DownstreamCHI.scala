@@ -17,7 +17,8 @@ case class RNFLinkParams(
 )
 
 class L2DownstreamCHI(
-  linkParams: RNFLinkParams = RNFLinkParams()
+  linkParams: RNFLinkParams = RNFLinkParams(),
+  predecodeSnp: Boolean = false
 )(implicit val p: Parameters)
     extends Module
     with HasL2Params
@@ -27,6 +28,8 @@ class L2DownstreamCHI(
     val txrsp = Flipped(Decoupled(new CHIBundleRSP))
     val txdat = Flipped(Decoupled(new CHIBundleDAT))
     val rxsnp = Decoupled(new CHIBundleSNP)
+    val snpHomeHigh = Option.when(predecodeSnp)(Output(Bool()))
+    val snpProbeSetBit = Option.when(predecodeSnp)(Output(Bool()))
     val rxrsp = Valid(new CHIBundleRSP)
     val rxdat = Valid(new CHIBundleDAT)
     val pCrdGrant = Valid(new L2PCreditPool.Entry)
@@ -51,7 +54,12 @@ class L2DownstreamCHI(
   val txreqQueue = Module(new Queue(new CHIBundleREQ, entries = 2, pipe = false, flow = false))
   val txrspQueue = Module(new Queue(new CHIBundleRSP, entries = 2, pipe = false, flow = false))
   val txdatQueue = Module(new Queue(new CHIBundleDAT, entries = 2, pipe = false, flow = false))
-  val rxsnpQueue = Module(new Queue(new CHIBundleSNP, entries = 2, pipe = false, flow = false))
+  class SnoopEntry extends Bundle {
+    val flit = new CHIBundleSNP
+    val homeHigh = Option.when(predecodeSnp)(Bool())
+    val setBit = Option.when(predecodeSnp)(Bool())
+  }
+  val rxsnpQueue = Module(new Queue(new SnoopEntry, entries = 2, pipe = false, flow = false))
 
   txreqQueue.io.enq <> io.txreq
   txrspQueue.io.enq <> io.txrsp
@@ -101,8 +109,21 @@ class L2DownstreamCHI(
     blocking = false
   )
 
-  rxsnpQueue.io.enq <> rxsnpLink
-  io.rxsnp <> rxsnpQueue.io.deq
+  // The credit adapter has already buffered this flit. Store both Exchange
+  // parities with it so stalls and simultaneous enqueue/dequeue cannot skew them.
+  rxsnpQueue.io.enq.valid := rxsnpLink.valid
+  rxsnpLink.ready := rxsnpQueue.io.enq.ready
+  rxsnpQueue.io.enq.bits.flit := rxsnpLink.bits
+  io.rxsnp.valid := rxsnpQueue.io.deq.valid
+  rxsnpQueue.io.deq.ready := io.rxsnp.ready
+  io.rxsnp.bits := rxsnpQueue.io.deq.bits.flit
+  if (predecodeSnp) {
+    val addr = rxsnpLink.bits.Addr.get << 3
+    rxsnpQueue.io.enq.bits.homeHigh.get := L2AddressMapping.homeHigh(addr)
+    rxsnpQueue.io.enq.bits.setBit.get := L2AddressMapping.localBit(addr)
+    io.snpHomeHigh.get := rxsnpQueue.io.deq.bits.homeHigh.get
+    io.snpProbeSetBit.get := rxsnpQueue.io.deq.bits.setBit.get
+  }
 
   rxrspLink.ready := true.B
   rxdatLink.ready := true.B

@@ -115,7 +115,9 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   }
 
   // - Downstream CHI Link
-  val chiLink = withReset(managedReset) { Module(new L2DownstreamCHI()) }
+  val chiLink = withReset(managedReset) {
+    Module(new L2DownstreamCHI(predecodeSnp = layout.predecodeSnp))
+  }
 
   fastArb(slices.map(_.io.DnTXREQ), chiLink.io.txreq, Some("CHI_TXREQ"))
   fastArb(slices.map(_.io.DnTXRSP), chiLink.io.txrsp, Some("CHI_TXRSP"))
@@ -125,11 +127,20 @@ class L2Top(val config: L2Configuration)(implicit val p: Parameters) extends Mod
   // shared multi-slice interface assumes that slice NIDs equal indices.
   val snoopAddress = chiLink.io.rxsnp.bits.Addr.get << 3
   val rxsnpSliceId = Wire(UInt(log2Ceil(config.sliceNum).W))
-  rxsnpSliceId := (if (layout.affinity || config.sliceNum == 1) L2AddressMapping.homeIndex(snoopAddress, layout)
-                   else L2AddressMapping.homeNID(snoopAddress, layout))
+  if (layout.predecodeSnp) {
+    // Only the high home bit is hashed. PA[6] still identifies the DCache bank.
+    rxsnpSliceId := Cat(chiLink.io.snpHomeHigh.get, snoopAddress(6))
+    when (chiLink.io.rxsnp.valid) {
+      assert(rxsnpSliceId === L2AddressMapping.homeIndex(snoopAddress, layout))
+    }
+  } else {
+    rxsnpSliceId := (if (layout.affinity || config.sliceNum == 1) L2AddressMapping.homeIndex(snoopAddress, layout)
+                     else L2AddressMapping.homeNID(snoopAddress, layout))
+  }
 
   slices.zipWithIndex.foreach { case (slice, i) => {
     slice.io.DnRXSNP.bits := chiLink.io.rxsnp.bits
+    slice.io.snpProbeSetBit.foreach(_ := chiLink.io.snpProbeSetBit.get)
     slice.io.DnRXSNP.valid := chiLink.io.rxsnp.valid && rxsnpSliceId === i.U
   }}
   chiLink.io.rxsnp.ready := slices.map(_.io.DnRXSNP.ready)(rxsnpSliceId)

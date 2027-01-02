@@ -21,6 +21,8 @@ class L2UpstreamLayout(config: L2Configuration, params: L2Params) {
   val affinity = config.addressSelectedChannels && config.eSAM && slices.size == 4 &&
     dcNIDs.size == 2 && paired && params.blockBytes == 64 && params.physicalAddrWidth == 48
   val separateType4 = affinity && type4NIDs.nonEmpty
+  val predecodeReq = affinity && params.enableSpeculativeDirRead
+  val predecodeSnp = affinity && params.speculativeSnpDirRead
   require(!affinity || sliceNIDs.distinct.size == 4)
 
   // Exchange carries PA[6] in the low slice bit. Shared layouts allow every
@@ -39,6 +41,8 @@ class L2UpstreamLayout(config: L2Configuration, params: L2Params) {
 // REQ, EVT and downstream snoops must agree on the home of a physical line.
 // Only array accesses replace PA[6] by even parity; protocol addresses stay physical.
 object L2AddressMapping {
+  def homeHigh(addr: UInt): Bool = VecInit((7 until 48 by 2).map(i => addr(i))).asUInt.xorR
+
   def homeIndex(addr: UInt, layout: L2UpstreamLayout): UInt = layout.slices.size match {
     case 1 => 0.U
     case 2 => (addr >> 6).xorR
@@ -49,8 +53,7 @@ object L2AddressMapping {
                   line(13, 11) + line(16, 14) + line(19, 17) + line(21, 20)
       table(index)
     case 4 if layout.affinity =>
-      val odd = VecInit((7 until 48 by 2).map(i => addr(i))).asUInt.xorR
-      Cat(odd, addr(6))
+      Cat(homeHigh(addr), addr(6))
     case 4 =>
       // Keep the original full-address parity for the shared layout.
       val even = VecInit((0 until addr.getWidth by 2).map(i => addr(i))).asUInt.xorR
@@ -72,6 +75,7 @@ object L2AddressMapping {
 // are consumed unconditionally by the slice; only REQ/EVT can stall on entry.
 class L2SliceUpstreamPort(layout: L2UpstreamLayout)(implicit p: Parameters) extends Bundle {
   val UpRXREQ = Flipped(Decoupled(new FlitREQ))
+  val reqProbeSetBit = Option.when(layout.predecodeReq)(Input(Bool()))
   val UpRXEVT = Flipped(Decoupled(new FlitEVT))
   val UpRXRSP = Flipped(Valid(new FlitUpRSP))
   val UpRXDAT = Flipped(Valid(new FlitUpDAT))
@@ -143,7 +147,33 @@ class L2UpstreamFabric(layout: L2UpstreamLayout)(implicit p: Parameters) extends
   val events = io.t1p.map(_.UpEVT).map { port =>
     mapped[FlitEVT](port, port.bits.Addr, _.TgtID)
   }
-  route[FlitREQ]("UpRXREQ", requests, io.slice.map(_.UpRXREQ), layout.sliceNIDs, layout.reqSources, _.TgtID)
+  if (layout.predecodeReq) {
+    // Compute the Exchange set bit per source, in parallel with home selection.
+    // Carry it through the same arbiter as the physical flit, including Type-4.
+    class RoutedRequest extends Bundle {
+      val flit = new FlitREQ
+      val setBit = Bool()
+    }
+    val sources = requests.map { req =>
+      val lane = Wire(Decoupled(new RoutedRequest))
+      lane.valid := req.valid
+      req.ready := lane.ready
+      lane.bits.flit := req.bits
+      lane.bits.setBit := L2AddressMapping.localBit(req.bits.Addr)
+      lane
+    }
+    val sinks = io.slice.map { slice =>
+      val winner = Wire(Decoupled(new RoutedRequest))
+      winner.ready := slice.UpRXREQ.ready
+      slice.UpRXREQ.valid := winner.valid
+      slice.UpRXREQ.bits := winner.bits.flit
+      slice.reqProbeSetBit.get := winner.bits.setBit
+      winner
+    }
+    route[RoutedRequest]("UpRXREQ", sources, sinks, layout.sliceNIDs, layout.reqSources, _.flit.TgtID)
+  } else {
+    route[FlitREQ]("UpRXREQ", requests, io.slice.map(_.UpRXREQ), layout.sliceNIDs, layout.reqSources, _.TgtID)
+  }
   route[FlitEVT]("UpRXEVT", events, io.slice.map(_.UpRXEVT), layout.sliceNIDs, layout.dcSources, _.TgtID)
 
   // -- RSP and DAT: deliver the winning flit to its slice ----------------
