@@ -54,11 +54,11 @@ class MMIOBridge()(implicit p: Parameters) extends LazyModule
     managers = Seq(TLSlaveParameters.v1(
       address = peripheralRange,
       regionType = RegionType.UNCACHED,
-      supportsGet = TransferSizes(1, 8),
-      supportsPutFull = TransferSizes(1, 8),
-      supportsPutPartial = TransferSizes(1, 8)
+      supportsGet = TransferSizes(1, BE_WIDTH),
+      supportsPutFull = TransferSizes(1, BE_WIDTH),
+      supportsPutPartial = TransferSizes(1, BE_WIDTH)
     )),
-    beatBytes = 8,
+    beatBytes = BE_WIDTH,
     requestKeys = Seq(MemBackTypeMM, MemPageTypeNC)
   )))
 
@@ -123,13 +123,7 @@ class MMIOBridgeEntry(edge: TLEdgeIn)(implicit p: Parameters) extends CoupledL2M
   val isBackTypeMM = req.user.lift(MemBackTypeMM).getOrElse(false.B)
   val isPageTypeNC = req.user.lift(MemPageTypeNC).getOrElse(false.B)
 
-  require(io.req.bits.data.getWidth == wordBits)
-  val wordBytes = wordBits / 8
-  val words = DATA_WIDTH / wordBits
-  val wordIdxBits = log2Ceil(words)
-  require(wordBits == 64)
-  require(wordIdxBits == 2)
-  val reqWordIdx = (req.address >> log2Ceil(wordBytes))(wordIdxBits - 1, 0)
+  require(io.req.bits.data.getWidth == DATA_WIDTH)
 
   val txreq = io.chi.tx.req
   val txdat = io.chi.tx.dat
@@ -279,10 +273,7 @@ class MMIOBridgeEntry(edge: TLEdgeIn)(implicit p: Parameters) extends CoupledL2M
   io.resp.bits.sink := 0.U // ignored
   io.resp.bits.denied := denied
   io.resp.bits.corrupt := isRead && corrupt
-  io.resp.bits.data := ParallelLookUp(
-    reqWordIdx,
-    List.tabulate(words)(i => i.U -> rdata((i + 1) * wordBits - 1, i * wordBits))
-  )
+  io.resp.bits.data := rdata
 
   txdat.valid := !s_ncbwrdata && w_dbidresp
   txdat.bits := 0.U.asTypeOf(txdat.bits.cloneType)
@@ -291,11 +282,8 @@ class MMIOBridgeEntry(edge: TLEdgeIn)(implicit p: Parameters) extends CoupledL2M
   txdat.bits.opcode := NonCopyBackWrData
   txdat.bits.ccID := req.address(log2Ceil(beatBytes), log2Ceil(beatBytes) - CCID_WIDTH + 1)
   txdat.bits.dataID := Cat(req.address(log2Ceil(beatBytes)), 0.U(1.W))
-  txdat.bits.be := ParallelLookUp(
-    reqWordIdx,
-    List.tabulate(words)(i => i.U -> (ZeroExt(req.mask, BE_WIDTH) << (i * wordBytes)))
-  )
-  txdat.bits.data := Fill(words, req.data) & FillInterleaved(8, txdat.bits.be)
+  txdat.bits.be := req.mask
+  txdat.bits.data := req.data & FillInterleaved(8, txdat.bits.be)
   txdat.bits.traceTag := traceTag
 
   val txdata = txdat.bits.data
