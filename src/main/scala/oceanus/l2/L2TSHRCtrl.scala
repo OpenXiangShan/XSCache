@@ -453,7 +453,14 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     }).asUInt
     val reqAddr = if (affinity) indexed(dir_req_addr, setBitsBySource.get.head) else dir_req_addr
     val snpAddr = if (affinity) indexed(dir_snp_addr, setBitsBySource.get(2)) else dir_snp_addr
-    early.valid := ownerOH.orR
+
+    // Only the last cluster is guaranteed to have no later slot merges.
+    // Fixed SNP priority also identifies the winner when SNP reads are disabled.
+    require(tshrAlloc.config.cluster.last.toSet == Set(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.REQ) &&
+      !tshrAlloc.config.clusterRRArb)
+    early.valid := tshrAlloc.io.freshAlloc.last && (paramL2.earlySnpDirRead.B || !dnRxSnpEntry.valid)
+    assert(early.valid === ownerOH.orR, "Early Directory allocation disagrees with the TSHR grants")
+
     early.bits.snp := dir_snp_head
     early.bits.paddr := Mux(dir_snp_head, snpAddr, reqAddr)
     early.bits.ownerOH := ownerOH
