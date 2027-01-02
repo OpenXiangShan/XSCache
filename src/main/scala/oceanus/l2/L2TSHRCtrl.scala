@@ -49,6 +49,7 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     val upstream = new L2SliceUpstreamPort(layout)
 
     val DnRXSNP = Flipped(Decoupled(new CHIBundleSNP))
+    val snpProbeSetBit = Option.when(layout.predecodeSnp)(Input(Bool()))
     val DnTXREQ = Decoupled(new CHIBundleREQ)
     val DnRXRSP = Flipped(Valid(new CHIBundleRSP))
     val DnRXDAT = Flipped(Valid(new CHIBundleDAT))
@@ -415,11 +416,25 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     // A REQ enqueue into an empty SKID keeps its existing S1 opportunity,
     // even with a SNP at allocation. Probe SNP only into an empty SNP SKID.
     // The address mux never waits for the allocator to accept a REQ head.
-    def probeAddr(addr: UInt): UInt = if (affinity) indexed(addr, localBit(addr)) else addr
     probe.prefer := reqEmpty && (!dir_snp_head || req.fire)
     probe.valid := reqProbe || snpProbe
     probe.snp := snpProbe
-    probe.paddr := Mux(snpProbe, probeAddr(snp.bits.Addr.get << 3), probeAddr(req.bits.Addr))
+
+    // Every valid REQ probe has req.fire, and every SNP probe excludes it.
+    // Select the payload without waiting for SNP routing or SKID occupancy.
+    // Only speculative S1 uses the sideband. The SKIDs keep physical addresses;
+    // the allocation path independently derives its index from the stored head.
+    def probeAddr(addr: UInt, setBit: Option[Bool]): UInt = setBit.map(indexed(addr, _)).getOrElse(addr)
+    val reqProbeAddr = probeAddr(req.bits.Addr, io.upstream.reqProbeSetBit)
+    val snpProbeAddr = probeAddr(snp.bits.Addr.get << 3, io.snpProbeSetBit)
+    probe.paddr := (if (paramL2.speculativeSnpDirRead)
+      Mux(req.fire, reqProbeAddr, snpProbeAddr) else reqProbeAddr)
+    io.upstream.reqProbeSetBit.foreach { bit =>
+      when (req.valid) { assert(bit === localBit(req.bits.Addr)) }
+    }
+    io.snpProbeSetBit.foreach { bit =>
+      when (snp.valid) { assert(bit === localBit(snp.bits.Addr.get << 3)) }
+    }
 
     // Each source has a non-flowing queue. Its next head proves line
     // identity without putting a second PA comparison on the bind path.
@@ -448,7 +463,14 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     }).asUInt
     val reqAddr = if (affinity) indexed(dir_req_addr, setBitsBySource.get.head) else dir_req_addr
     val snpAddr = if (affinity) indexed(dir_snp_addr, setBitsBySource.get(2)) else dir_snp_addr
-    early.valid := ownerOH.orR
+
+    // Only the last cluster is guaranteed to have no later slot merges.
+    // Fixed SNP priority also identifies the winner when SNP reads are disabled.
+    require(tshrAlloc.config.cluster.last.toSet == Set(L2TSHRAllocTarget.SNP, L2TSHRAllocTarget.REQ) &&
+      !tshrAlloc.config.clusterRRArb)
+    early.valid := tshrAlloc.io.freshAlloc.last && (paramL2.earlySnpDirRead.B || !dnRxSnpEntry.valid)
+    assert(early.valid === ownerOH.orR, "Early Directory allocation disagrees with the TSHR grants")
+
     early.bits.snp := dir_snp_head
     early.bits.paddr := Mux(dir_snp_head, snpAddr, reqAddr)
     early.bits.ownerOH := ownerOH

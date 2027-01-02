@@ -123,6 +123,8 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     val toTSHR = Output(Vec(paramL2.mshrSize, new L2TSHRAlloc.PathToTSHR))
 
     val fromTSHRCtrl = new L2TSHRAlloc.PathFromTSHRCtrl
+    // This cluster consumes a new slot, excluding reuse and merges into earlier clusters.
+    val freshAlloc = Output(Vec(clusterCount, Bool()))
   })
 
   // -- The unified cluster bundle type to connect different channels into the same target Arbiter
@@ -267,7 +269,7 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
     val requestValid = postcluster(cluster).valid
     val activeMiss = requestValid && !paddr_hit_any(cluster)
 
-    val (grantChoices, nextCases) = cases.map { prior =>
+    val (grantChoices, nextCases, freshSelections) = cases.map { prior =>
       // Only the first allocation for an address owns a slot. A merge does
       // not add another owner, so at most one comparison can match in the
       // selected case. An illegal merge must stall rather than try a free slot.
@@ -290,8 +292,12 @@ class L2TSHRAlloc(val config: L2TSHRAllocConfig)(implicit val p: Parameters) ext
       val unchanged = prior.copy(selected = prior.selected && !takesNewSlot)
       val claimed = AllocationCase(prior.selected && takesNewSlot, prior.claimedMask | firstFreeSlotOH,
         prior.owners :+ SlotOwner(cluster, firstFreeSlotOH))
-      (freshChoice +: mergeChoices, Seq(unchanged, claimed))
-    }.unzip
+      (freshChoice +: mergeChoices, Seq(unchanged, claimed), claimed.selected)
+    }.unzip3
+
+    // Use the selected case directly, without reducing the encoded slot grants.
+    // Unlike allocationReady, this excludes a legal same-cycle merge.
+    io.freshAlloc(cluster) := ParallelOR(freshSelections)
 
     // ParallelMux gates even a single choice, so an idle or reusing first
     // cluster never grants the speculative winner. Ready bypasses the encoder.
