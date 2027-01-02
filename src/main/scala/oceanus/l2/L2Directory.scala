@@ -493,7 +493,8 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // Binding uses the previous command, leaving S1 free for another probe.
   // A different source can issue in S1 but cannot claim the S2 read.
   // Keep write arbitration off both the physical read enable and address.
-  val issueEarlyDirRd = io.earlyDirRead.map(_.valid && idleSlot && !selectProbe).getOrElse(false.B)
+  val issueAllowed = idleSlot && !selectProbe
+  val issueEarlyDirRd = io.earlyDirRead.map(_.valid && issueAllowed).getOrElse(false.B)
 
   val rrDirWbUpper = RegInit(0.U(idxW.W))
 
@@ -564,10 +565,13 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   val bindWithWrite = if (paramL2.enableSpeculativeDirRead) {
     val sameSet = VecInit(io.toDir.map(w => requestSet(w) === s2_set)).asUInt
     // Keep relaxed write overlap REQ-only. SNP requires a fully idle slot.
-    probeMatches && !s2_probe_snp && grantDirWb && !anyDirRd && !(winDirWbOH & sameSet).orR
+    !s2_probe_snp && grantDirWb && !anyDirRd && !(winDirWbOH & sameSet).orR
   } else false.B
+  // Resolve S2 ownership independently of S1 issue. The late allocation
+  // valid qualifies each path separately; ready acknowledges either path.
+  val bindAllowed = probeMatches && (idleSlot || bindWithWrite)
   io.earlyDirRead.foreach { early =>
-    early.ready := (idleSlot && (!selectProbe || probeMatches)) || bindWithWrite
+    early.ready := issueAllowed || bindAllowed
     when (early.fire) {
       assert(PopCount(early.bits.ownerOH) === 1.U)
       assert((early.bits.ownerOH & io.tshrIdle.asUInt) === early.bits.ownerOH)
@@ -577,7 +581,7 @@ class Directory(implicit val p: Parameters) extends Module with HasL2Params with
   // Only bindProbe assigns the current allocation's ownerOH to the S2 read.
   // For example, if SNP wins allocation after a REQ probe, an early SNP
   // grant must not make the speculative REQ row valid in S3.
-  val bindProbe = probeMatches && grantEarlyDirRd
+  val bindProbe = io.earlyDirRead.map(_.valid && bindAllowed).getOrElse(false.B)
   val anyGrant = grantReplRd || grantDirWb || grantDirRd || grantEarlyDirRd
 
   // Always perform the registered S2 access. Discard unowned rows before
