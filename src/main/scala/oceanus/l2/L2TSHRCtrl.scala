@@ -419,7 +419,12 @@ class L2TSHRCtrl(val sliceNum: Int, val sliceIdx: Int, val sliceNID: Int, val no
     probe.prefer := reqEmpty && (!dir_snp_head || req.fire)
     probe.valid := reqProbe || snpProbe
     probe.snp := snpProbe
-    probe.paddr := Mux(snpProbe, probeAddr(snp.bits.Addr.get << 3), probeAddr(req.bits.Addr))
+
+    // Every valid REQ probe has req.fire, and every SNP probe excludes it.
+    // Select the payload without waiting for SNP routing or SKID occupancy.
+    val reqProbeAddr = probeAddr(req.bits.Addr)
+    probe.paddr := (if (paramL2.speculativeSnpDirRead)
+      Mux(req.fire, reqProbeAddr, probeAddr(snp.bits.Addr.get << 3)) else reqProbeAddr)
 
     // Each source has a non-flowing queue. Its next head proves line
     // identity without putting a second PA comparison on the bind path.
